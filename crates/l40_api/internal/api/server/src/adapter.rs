@@ -1800,6 +1800,116 @@ impl ClusterApi for ClusterApiService {
         ClusterApiService::finalize_artifact_backup(self, request).await
     }
 
+    async fn report_saved_state_ended(
+        &self,
+        _request: Request<pplx_space_node_api_client::proto::SavedStateEndedReport>,
+    ) -> Result<Response<pplx_space_node_api_client::proto::SavedStateEndedAnswer>, Status> {
+        Err(Status::unimplemented(
+            "report_saved_state_ended is not implemented yet",
+        ))
+    }
+
+    async fn report_volumes_saved(
+        &self,
+        request: Request<pplx_space_node_api_client::proto::VolumesSavedReport>,
+    ) -> Result<Response<pplx_space_node_api_client::proto::VolumesSavedAnswer>, Status> {
+        // The server computes where a new layer lives, so a node that names a
+        // place is refused. A merged layer keeps the key the node recorded.
+        if request
+            .get_ref()
+            .volumes
+            .iter()
+            .flat_map(|volume| &volume.new_layers)
+            .any(|layer| !layer.s3_bucket.is_empty() || !layer.s3_key.is_empty())
+        {
+            return Err(Status::invalid_argument(
+                "VolumesSavedReport.new_layers.s3_bucket and s3_key must be empty from a node",
+            ));
+        }
+        Err(Status::unimplemented(
+            "report_volumes_saved is not implemented yet",
+        ))
+    }
+
+    async fn check_before_seal(
+        &self,
+        _request: Request<pplx_space_node_api_client::proto::CheckBeforeSealRequest>,
+    ) -> Result<Response<pplx_space_node_api_client::proto::CheckBeforeSealResponse>, Status> {
+        Err(Status::unimplemented(
+            "check_before_seal is not implemented yet",
+        ))
+    }
+
+    async fn attach_sandbox_volumes_for_start(
+        &self,
+        _request: Request<pplx_space_node_api_client::proto::AttachSandboxVolumesForStartRequest>,
+    ) -> Result<
+        Response<pplx_space_node_api_client::proto::AttachSandboxVolumesForStartResponse>,
+        Status,
+    > {
+        Err(Status::unimplemented(
+            "attach_sandbox_volumes_for_start is not implemented yet",
+        ))
+    }
+
+    async fn report_volume_mounts(
+        &self,
+        _request: Request<pplx_space_node_api_client::proto::ReportVolumeMountsRequest>,
+    ) -> Result<Response<pplx_space_node_api_client::proto::ReportVolumeMountsResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "report_volume_mounts is not implemented yet",
+        ))
+    }
+
+    async fn may_use_merged_layer(
+        &self,
+        _request: Request<pplx_space_node_api_client::proto::MayUseMergedLayerRequest>,
+    ) -> Result<Response<pplx_space_node_api_client::proto::MayUseMergedLayerResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "may_use_merged_layer is not implemented yet",
+        ))
+    }
+
+    async fn register_merged_layer(
+        &self,
+        _request: Request<pplx_space_node_api_client::proto::RegisterMergedLayerRequest>,
+    ) -> Result<Response<pplx_space_node_api_client::proto::RegisterMergedLayerResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "register_merged_layer is not implemented yet",
+        ))
+    }
+
+    async fn clear_merged_layer(
+        &self,
+        _request: Request<pplx_space_node_api_client::proto::ClearMergedLayerRequest>,
+    ) -> Result<Response<pplx_space_node_api_client::proto::ClearMergedLayerResponse>, Status> {
+        Err(Status::unimplemented(
+            "clear_merged_layer is not implemented yet",
+        ))
+    }
+
+    async fn report_layer_backed_up(
+        &self,
+        _request: Request<pplx_space_node_api_client::proto::LayerBackedUpReport>,
+    ) -> Result<Response<pplx_space_node_api_client::proto::LayerBackedUpAnswer>, Status> {
+        Err(Status::unimplemented(
+            "report_layer_backed_up is not implemented yet",
+        ))
+    }
+
+    async fn list_layers_to_back_up(
+        &self,
+        _request: Request<pplx_space_node_api_client::proto::ListLayersToBackUpRequest>,
+    ) -> Result<Response<pplx_space_node_api_client::proto::ListLayersToBackUpResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "list_layers_to_back_up is not implemented yet",
+        ))
+    }
+
     async fn touch_artifact_backup(
         &self,
         request: Request<TouchArtifactBackupRequest>,

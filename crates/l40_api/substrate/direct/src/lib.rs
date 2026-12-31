@@ -741,6 +741,7 @@ fn direct_wake_request(
     wake_activity: Option<ExecutionActivityKind>,
 ) -> pplx_space_sbx_mgr_client::proto::WakeRequest {
     pplx_space_sbx_mgr_client::proto::WakeRequest {
+        has_volumes: None,
         implicit_wake_source: wake_activity.map_or(0, ExecutionActivityKind::wake_source),
         sandbox_id: sandbox_id.to_string(),
         blocking: true,
@@ -3970,6 +3971,8 @@ impl DirectSubstrate {
                     let boot_mode = direct_create_boot_mode(request.template_ref.boot_mode)?;
                     let create_response = client
                         .create_sandbox(pplx_space_sbx_mgr_client::proto::CreateRequest {
+                            has_volumes: None,
+                            minimum_disk_slots: None,
                             expected_policy_ref: String::new(),
                             environment: None,
                             template: request.template_ref.template.as_str().to_string(),
@@ -4797,6 +4800,9 @@ impl SubstrateAdapter for DirectSubstrate {
         };
         let start_result = client
             .start_sandbox(pplx_space_sbx_mgr_client::proto::StartRequest {
+                expected_volumes: Vec::new(),
+                has_volumes: None,
+                minimum_disk_slots: None,
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,
                 restore_artifact_as_new: None,
@@ -4908,6 +4914,8 @@ impl SubstrateAdapter for DirectSubstrate {
         // teardown, whose enqueue failure relies on that retry.
         client
             .stop_sandbox(pplx_space_sbx_mgr_client::proto::StopRequest {
+                activation_attempt_id: None,
+                forced: false,
                 sandbox_id: sandbox_id.to_string(),
                 template_filter: None,
                 blocking: true,
@@ -4958,6 +4966,9 @@ impl SubstrateAdapter for DirectSubstrate {
         let vcpu = self.activation_vcpu(sandbox_id).await?;
         let response = client
             .start_sandbox(pplx_space_sbx_mgr_client::proto::StartRequest {
+                expected_volumes: Vec::new(),
+                has_volumes: None,
+                minimum_disk_slots: None,
                 activation_auto_lifecycle,
                 operation_activation_attempt_id: None,
                 restore_artifact_as_new: None,

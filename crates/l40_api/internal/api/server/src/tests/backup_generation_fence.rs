@@ -19,6 +19,7 @@ fn teardown_backup_request(
     execution_generation: i64,
 ) -> BeginArtifactBackupRequest {
     BeginArtifactBackupRequest {
+        empty_disk_slots: None,
         sandbox_id: sandbox_id.to_string(),
         local_artifact_id: local_artifact_id.to_string(),
         artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32,

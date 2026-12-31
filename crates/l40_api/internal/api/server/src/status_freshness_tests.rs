@@ -49,6 +49,7 @@ impl Node {
     async fn publish_status(&self, poll_interval: Duration) -> Result<(), tonic::Status> {
         self.publish(Some(PublishedNodeStatus {
             node_ctl: Some(NodeCtlStatus {
+                checks_expected_volumes: None,
                 reachable: true,
                 error: None,
                 reconciliations: vec![ReconciliationStatus {

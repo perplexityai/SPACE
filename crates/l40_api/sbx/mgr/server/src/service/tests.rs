@@ -6251,6 +6251,110 @@ pub(crate) mod service_tests {
     }
 
     #[tokio::test]
+    async fn requests_about_volumes_and_disk_slots_are_refused_by_name() {
+        let service = SandboxManagerService::for_test(crate::db::test_conn());
+        let sandbox_id = SandboxId::new().to_string();
+        let create = |has_volumes, minimum_disk_slots| CreateRequest {
+            has_volumes,
+            minimum_disk_slots,
+            ..Default::default()
+        };
+        let start = |has_volumes, minimum_disk_slots, expected_volumes| StartRequest {
+            sandbox_id: sandbox_id.clone(),
+            has_volumes,
+            minimum_disk_slots,
+            expected_volumes,
+            ..Default::default()
+        };
+        let wake = |has_volumes, minimum_disk_slots| WakeRequest {
+            sandbox_id: sandbox_id.clone(),
+            has_volumes,
+            start_context: Some(crate::proto::WakeStartContext {
+                minimum_disk_slots,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let refusals = [
+            (
+                "Create.has_volumes",
+                service
+                    .create(internal_request(create(Some(true), None)))
+                    .await
+                    .err(),
+            ),
+            (
+                "Create.minimum_disk_slots",
+                service
+                    .create(internal_request(create(None, Some(1))))
+                    .await
+                    .err(),
+            ),
+            (
+                "Start.expected_volumes",
+                service
+                    .start(internal_request(start(
+                        None,
+                        None,
+                        vec![Default::default()],
+                    )))
+                    .await
+                    .err(),
+            ),
+            (
+                "Start.has_volumes",
+                service
+                    .start(internal_request(start(Some(true), None, Vec::new())))
+                    .await
+                    .err(),
+            ),
+            (
+                "Start.minimum_disk_slots",
+                service
+                    .start(internal_request(start(None, Some(1), Vec::new())))
+                    .await
+                    .err(),
+            ),
+            (
+                "Wake.has_volumes",
+                service
+                    .wake(internal_request(wake(Some(true), None)))
+                    .await
+                    .err(),
+            ),
+            (
+                "Wake.start_context.minimum_disk_slots",
+                service
+                    .wake(internal_request(wake(None, Some(1))))
+                    .await
+                    .err(),
+            ),
+            (
+                "StopRequest.activation_attempt_id",
+                service
+                    .stop(internal_request(StopRequest {
+                        sandbox_id: sandbox_id.clone(),
+                        activation_attempt_id: Some("start".into()),
+                        ..Default::default()
+                    }))
+                    .await
+                    .err(),
+            ),
+        ];
+
+        for (field, refusal) in refusals {
+            let status = refusal.unwrap_or_else(|| panic!("{field} was served"));
+            assert_eq!(
+                status.code(),
+                tonic::Code::Unimplemented,
+                "{field}: {status}"
+            );
+            assert!(status.message().starts_with(field), "{field}: {status}");
+        }
+    }
+
+    #[tokio::test]
     async fn wake_rejects_a_generation_fence_without_policy() {
         let service = SandboxManagerService::for_test(crate::db::test_conn());
         let error = service
@@ -10331,6 +10435,9 @@ pub(crate) mod service_tests {
         route_identity: Option<crate::proto::SpaceApiRouteIdentity>,
     ) -> StartRequest {
         StartRequest {
+            expected_volumes: Vec::new(),
+            has_volumes: None,
+            minimum_disk_slots: None,
             activation_auto_lifecycle: None,
             operation_activation_attempt_id: None,
             sandbox_id: sandbox_id.into(),
@@ -12548,6 +12655,8 @@ pub(crate) mod service_tests {
                 } else {
                     service
                         .stop(internal_request(StopRequest {
+                            activation_attempt_id: None,
+                            forced: false,
                             sandbox_id: selector.to_string(),
                             template_filter: Some("seed".to_string()),
                             blocking: false,
@@ -17977,6 +18086,7 @@ pub(crate) mod service_tests {
         let wake = tokio::spawn(async move {
             wake_service
                 .wake(internal_request(WakeRequest {
+                    has_volumes: None,
                     implicit_wake_source: 0,
                     sandbox_id: wake_sandbox_id,
                     blocking: true,
@@ -18030,6 +18140,7 @@ pub(crate) mod service_tests {
 
         service
             .wake(internal_request(WakeRequest {
+                has_volumes: None,
                 implicit_wake_source: 0,
                 sandbox_id,
                 blocking: true,
@@ -18751,6 +18862,7 @@ pub(crate) mod service_tests {
         let before_access = last_access_at(&service, &sandbox_id);
         service
             .wake(internal_request(WakeRequest {
+                has_volumes: None,
                 implicit_wake_source: 0,
                 sandbox_id: sandbox_id.clone(),
                 blocking: true,
@@ -18792,6 +18904,7 @@ pub(crate) mod service_tests {
 
         let error = service
             .wake(internal_request(WakeRequest {
+                has_volumes: None,
                 implicit_wake_source: 0,
                 sandbox_id,
                 blocking: true,
@@ -18871,6 +18984,7 @@ pub(crate) mod service_tests {
         // Act.
         let error = service
             .wake(internal_request(WakeRequest {
+                has_volumes: None,
                 implicit_wake_source: 0,
                 sandbox_id,
                 blocking: true,
@@ -19466,6 +19580,7 @@ pub(crate) mod service_tests {
             let wake = tokio::spawn(async move {
                 wake_service
                     .wake(internal_request(WakeRequest {
+                        has_volumes: None,
                         implicit_wake_source: 0,
                         sandbox_id: wake_sandbox_id,
                         blocking: true,
@@ -20191,6 +20306,7 @@ pub(crate) mod service_tests {
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             service.wake(internal_request(WakeRequest {
+                has_volumes: None,
                 sandbox_id: sandbox_id.clone(),
                 blocking: true,
                 start_context: Some(pplx_space_sbx_mgr_client::proto::WakeStartContext {
@@ -20258,7 +20374,7 @@ pub(crate) mod service_tests {
 
             let outcome = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                service.wake(internal_request(WakeRequest {
+                service.wake(internal_request(WakeRequest { has_volumes: None,
                     sandbox_id: sandbox_id.clone(),
                     blocking: true,
                     start_context: Some(pplx_space_sbx_mgr_client::proto::WakeStartContext {
@@ -20527,6 +20643,7 @@ pub(crate) mod service_tests {
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             service.wake(internal_request(WakeRequest {
+                has_volumes: None,
                 sandbox_id: sandbox_id.clone(),
                 blocking: true,
                 start_context: None,
@@ -20618,6 +20735,7 @@ pub(crate) mod service_tests {
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             service.wake(internal_request(WakeRequest {
+                has_volumes: None,
                 sandbox_id: sandbox_id.clone(),
                 blocking: true,
                 start_context: Some(pplx_space_sbx_mgr_client::proto::WakeStartContext {
@@ -23714,6 +23832,9 @@ pub(crate) mod service_tests {
     #[test]
     fn start_path_classifies_request_shape() {
         let mut req = StartRequest {
+            expected_volumes: Vec::new(),
+            has_volumes: None,
+            minimum_disk_slots: None,
             activation_auto_lifecycle: None,
             operation_activation_attempt_id: None,
             restore_artifact_as_new: None,
@@ -23922,6 +24043,36 @@ pub(crate) mod service_tests {
         }
         assert_eq!(metrics.in_flight(), 0);
         assert_eq!(metrics.waiting(), 0);
+    }
+
+    #[tokio::test]
+    async fn attach_of_a_volume_to_a_running_sandbox_is_refused_by_name_to_an_operator() {
+        let service = SandboxManagerService::for_test(crate::db::test_conn());
+        let mut stranger = Request::new(Default::default());
+        stranger
+            .extensions_mut()
+            .insert(PeerIdentity::new(65533, 65533, None));
+
+        for (request, code) in [
+            (
+                Request::new(Default::default()),
+                tonic::Code::Unauthenticated,
+            ),
+            (stranger, tonic::Code::PermissionDenied),
+            (
+                internal_request(Default::default()),
+                tonic::Code::Unimplemented,
+            ),
+        ] {
+            let status = service.attach_sandbox_volume(request).await.unwrap_err();
+            assert_eq!(status.code(), code, "{status}");
+            if code == tonic::Code::Unimplemented {
+                assert_eq!(
+                    status.message(),
+                    "attach of a volume to a running sandbox is not served yet"
+                );
+            }
+        }
     }
 }
 

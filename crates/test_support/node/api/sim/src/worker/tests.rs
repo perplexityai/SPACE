@@ -28,6 +28,8 @@ fn fresh_pair(
 
 fn test_create_request(sandbox_id: &str) -> sbx::CreateRequest {
     sbx::CreateRequest {
+        has_volumes: None,
+        minimum_disk_slots: None,
         expected_policy_ref: String::new(),
         environment: None,
         template: "seed".into(),
@@ -121,6 +123,9 @@ async fn create_then_state_then_start() {
     assert_eq!(state_resp.missing_ids, vec!["missing".to_string()]);
 
     svc.start_sandbox(Request::new(sbx::StartRequest {
+        has_volumes: None,
+        expected_volumes: Vec::new(),
+        minimum_disk_slots: None,
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
         sandbox_id: "sbx-1".into(),
@@ -156,6 +161,8 @@ async fn stop_and_kill_reach_stopped() {
 
     let stop = svc
         .stop_sandbox(Request::new(sbx::StopRequest {
+            activation_attempt_id: None,
+            forced: false,
             sandbox_id: "sbx-stop".into(),
             template_filter: None,
             blocking: true,
@@ -215,6 +222,9 @@ async fn suspend_on_node_a_then_wake_on_node_b_restores() {
     svc_a.create_sandbox(Request::new(create)).await.unwrap();
     svc_a
         .start_sandbox(Request::new(sbx::StartRequest {
+            has_volumes: None,
+            expected_volumes: Vec::new(),
+            minimum_disk_slots: None,
             activation_auto_lifecycle: None,
             operation_activation_attempt_id: None,
             sandbox_id: "sbx-x".into(),
@@ -248,6 +258,7 @@ async fn suspend_on_node_a_then_wake_on_node_b_restores() {
     // node-b has no in-memory record; WakeSandbox restores from the shared dir.
     let wake = internal_b
         .wake_sandbox(Request::new(sbx::WakeRequest {
+            has_volumes: None,
             implicit_wake_source: 0,
             sandbox_id: "sbx-x".into(),
             blocking: true,
@@ -561,6 +572,9 @@ async fn generation_suspend_returns_exact_artifact_and_fences_older_requests() {
 
 fn start_request(sandbox_id: &str) -> sbx::StartRequest {
     sbx::StartRequest {
+        has_volumes: None,
+        expected_volumes: Vec::new(),
+        minimum_disk_slots: None,
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
         sandbox_id: sandbox_id.into(),
@@ -641,6 +655,8 @@ async fn stop_and_kill_end_the_sandbox_processes_before_a_restart() {
         match teardown {
             "stop" => {
                 svc.stop_sandbox(Request::new(sbx::StopRequest {
+                    activation_attempt_id: None,
+                    forced: false,
                     sandbox_id: sandbox_id.into(),
                     template_filter: None,
                     blocking: true,
@@ -804,6 +820,8 @@ async fn internal_wake_prefers_and_records_the_start_context_identity() {
         .await
         .unwrap();
     svc.stop_sandbox(Request::new(sbx::StopRequest {
+        activation_attempt_id: None,
+        forced: false,
         sandbox_id: "sbx-w".into(),
         template_filter: None,
         blocking: true,
@@ -815,6 +833,7 @@ async fn internal_wake_prefers_and_records_the_start_context_identity() {
 
     let wake = internal
         .wake_sandbox(Request::new(sbx::WakeRequest {
+            has_volumes: None,
             implicit_wake_source: 0,
             sandbox_id: "sbx-w".into(),
             blocking: true,
@@ -853,6 +872,7 @@ async fn internal_wake_prefers_and_records_the_start_context_identity() {
         .unwrap();
     let resume = internal
         .wake_sandbox(Request::new(sbx::WakeRequest {
+            has_volumes: None,
             implicit_wake_source: 0,
             sandbox_id: "sbx-w".into(),
             blocking: true,
@@ -901,6 +921,7 @@ async fn resident_kubernetes_wake_acknowledges_and_records_requested_identity() 
         };
         let wake = internal
             .wake_sandbox(Request::new(sbx::WakeRequest {
+                has_volumes: None,
                 implicit_wake_source: 0,
                 sandbox_id: "sbx-resident".into(),
                 blocking: true,
@@ -955,6 +976,7 @@ async fn internal_wakes_are_recorded_with_their_transitions() {
         .unwrap();
     let wake = || {
         internal.wake_sandbox(Request::new(sbx::WakeRequest {
+            has_volumes: None,
             implicit_wake_source: 0,
             sandbox_id: "sbx-counted".into(),
             blocking: true,
@@ -1020,6 +1042,8 @@ async fn wake_replays_the_recorded_activation_attempt() {
     );
 
     svc.stop_sandbox(Request::new(sbx::StopRequest {
+        activation_attempt_id: None,
+        forced: false,
         sandbox_id: "sbx-att".into(),
         template_filter: None,
         blocking: true,
@@ -1029,6 +1053,7 @@ async fn wake_replays_the_recorded_activation_attempt() {
     .unwrap();
     let wake = internal
         .wake_sandbox(Request::new(sbx::WakeRequest {
+            has_volumes: None,
             implicit_wake_source: 0,
             sandbox_id: "sbx-att".into(),
             blocking: true,
@@ -1135,4 +1160,16 @@ async fn wake_policy_fences_only_resident_resume() {
         }
         assert_eq!(after.execution_generation, before.execution_generation);
     }
+}
+
+#[tokio::test]
+async fn a_read_of_held_volumes_is_refused_until_it_is_built() {
+    let (_dir, service, _, _) = fresh_pair("node");
+
+    let status = service
+        .get_sandbox_volumes_held(Request::new(Default::default()))
+        .await
+        .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
 }

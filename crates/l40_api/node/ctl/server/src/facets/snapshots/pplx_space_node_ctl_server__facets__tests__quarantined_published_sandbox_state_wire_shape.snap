@@ -59,4 +59,8 @@ PublishedSandboxState {
     activation_attempt_id: None,
     next_auto_event_at: None,
     observed_network_policy_ref: "",
+    volumes_closed: None,
+    lost_volume_ids: [],
+    booted_disk_slots: None,
+    vm_run_id: "",
 }

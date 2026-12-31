@@ -109,6 +109,14 @@ const ALLOW_NODE_ADMIN_OR_SBXMGR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Role(LocalRole::Admin),
     UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR),
 ];
+/// The volume calls that node-api passes on from the control plane, which the
+/// sandbox manager makes too.
+const ALLOW_NODE_ADMIN_OR_SBXMGR_OR_NODEAPI: &[UdsPeerPrincipal] = &[
+    UdsPeerPrincipal::Root,
+    UdsPeerPrincipal::Role(LocalRole::Admin),
+    UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR),
+    UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
+];
 const ALLOW_NODE_ADMIN_OR_NODEAPI: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Admin),

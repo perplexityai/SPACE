@@ -1016,6 +1016,7 @@ pub async fn do_checkpoint(
     if previous_state == SandboxState::Started
         && let Err(e) = node_client
             .pause_sandbox(PauseSandboxRequest {
+                volume_ids_to_restore: Vec::new(),
                 execution_fence: execution_fence.clone(),
                 sandbox_id: sandbox_id.to_string(),
                 balloon_hint_timeout_ms: None,
@@ -1095,6 +1096,7 @@ pub async fn do_checkpoint(
     if let Err(e) = node_client
         .capture_vm_state(crate::service::snapshot_capture::bind(
             CaptureVmStateRequest {
+                volume_ids_to_restore: Vec::new(),
                 execution_fence: execution_fence.clone(),
                 sandbox_id: sandbox_id.to_string(),
                 artifacts: crate::service::snapshot_capture::artifacts(),

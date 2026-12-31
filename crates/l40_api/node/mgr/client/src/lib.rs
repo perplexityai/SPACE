@@ -16,6 +16,13 @@ pub const VCPU_ADMISSION_REFUSAL_PREFIX: &str = "node vcpu admission refused:";
 /// against this text, so it must not change.
 pub const SHUTTING_DOWN_MESSAGE: &str = "node-manager is shutting down";
 
+/// Metadata key that names why a start was refused. No node sends it yet.
+pub const START_REFUSAL_METADATA_KEY: &str = "x-space-start-refusal";
+
+/// The start names an activation attempt that has ended. The refusal's message
+/// begins with this word too, because some callers get only the message.
+pub const ACTIVATION_ATTEMPT_ENDED: &str = "activation_attempt_ended";
+
 pub use pplx_space_node_mgr_protocol::proto;
 
 pub mod environment_selection;

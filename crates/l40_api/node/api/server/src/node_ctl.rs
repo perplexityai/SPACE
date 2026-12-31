@@ -21,6 +21,7 @@ pub async fn reconciliation_status()
 pub async fn node_ctl_status() -> NodeCtlStatus {
     match reconciliation_status().await {
         Ok((reconciliations, sync_overrides)) => NodeCtlStatus {
+            checks_expected_volumes: None,
             reachable: true,
             error: None,
             reconciliations,
@@ -28,6 +29,7 @@ pub async fn node_ctl_status() -> NodeCtlStatus {
             reads_twin_metadata: None,
         },
         Err(error) => NodeCtlStatus {
+            checks_expected_volumes: None,
             reachable: false,
             error: Some(error.message().to_string()),
             reconciliations: Vec::new(),

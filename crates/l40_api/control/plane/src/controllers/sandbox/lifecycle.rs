@@ -932,6 +932,8 @@ async fn run_stop_or_kill(
         SandboxAction::Stop => {
             client
                 .stop_sandbox(StopRequest {
+                    activation_attempt_id: None,
+                    forced: false,
                     sandbox_id: id_str,
                     template_filter: None,
                     blocking: true,
@@ -2150,6 +2152,7 @@ impl super::lifecycle_controller::LifecycleController {
                     .await?
                     .internal_client()
                     .wake_sandbox(WakeRequest {
+                        has_volumes: None,
                         implicit_wake_source: action
                             .wake_activity()
                             .map_or(0, ExecutionActivityKind::wake_source),
@@ -2211,6 +2214,8 @@ impl super::lifecycle_controller::LifecycleController {
                     .await?;
                 client
                     .stop_sandbox(StopRequest {
+                        activation_attempt_id: None,
+                        forced: false,
                         sandbox_id: id_str.clone(),
                         template_filter: None,
                         blocking: true,

@@ -278,6 +278,7 @@ fn decoded_policy(encoded: &[u8]) -> Option<sbx::AutoLifecyclePolicy> {
 
 fn sandbox_info_from_record(rec: &crate::state::SandboxRecord) -> sbx::SandboxInfo {
     sbx::SandboxInfo {
+        stop_checks_run: None,
         lifecycle: Some(sim_lifecycle(&rec.status) as i32),
         sandbox_id: rec.sandbox_id.clone(),
         template: Some(rec.template.clone()),
@@ -324,6 +325,8 @@ fn sandbox_info_from_record(rec: &crate::state::SandboxRecord) -> sbx::SandboxIn
         external_address: rec.external_address.clone(),
         activation_attempt_id: None,
         spaced_version: None,
+        booted_disk_slots: None,
+        vm_run_id: String::new(),
         netgtw_git_sha: None,
         netgtw_stale: None,
         health_status: sbx::SandboxHealthStatus::Healthy as i32,
@@ -621,7 +624,11 @@ impl WorkerApi for SimWorkerApiService {
                 .map_err(map_state_error)?;
             teardown_sandbox_execution(&self.state, id).await;
         }
-        Ok(Response::new(sbx::StopResponse { stopped_ids: ids }))
+        Ok(Response::new(sbx::StopResponse {
+            volumes_closed: None,
+            lost_volume_ids: Vec::new(),
+            stopped_ids: ids,
+        }))
     }
 
     async fn kill_sandbox(
@@ -634,7 +641,9 @@ impl WorkerApi for SimWorkerApiService {
             .await
             .map_err(map_state_error)?;
         teardown_sandbox_execution(&self.state, &req.sandbox_id).await;
-        Ok(Response::new(sbx::KillResponse {}))
+        Ok(Response::new(sbx::KillResponse {
+            volumes_closed: None,
+        }))
     }
 
     async fn delete_sandbox(
@@ -689,16 +698,124 @@ impl WorkerApi for SimWorkerApiService {
 
     // ── Volumes ──────────────────────────────────────────────────────────────
 
+    async fn settle_volume_attachments(
+        &self,
+        _: Request<pplx_space_node_mgr_client::proto::SettleVolumeAttachmentsRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::SettleVolumeAttachmentsResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "settle_volume_attachments is not simulated",
+        ))
+    }
+
+    async fn list_held_volume_files(
+        &self,
+        _: Request<pplx_space_node_mgr_client::proto::ListHeldVolumeFilesRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::ListHeldVolumeFilesResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "list_held_volume_files is not simulated",
+        ))
+    }
+
+    async fn attach_running_sandbox_volume(
+        &self,
+        _: Request<sbx::AttachSandboxVolumeRequest>,
+    ) -> Result<Response<sbx::AttachSandboxVolumeResponse>, Status> {
+        Err(Status::unimplemented(
+            "attach_running_sandbox_volume is not simulated",
+        ))
+    }
+
+    async fn release_volume(
+        &self,
+        _: Request<pplx_space_node_mgr_client::proto::ReleaseVolumeRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::ReleaseVolumeResponse>, Status> {
+        Err(Status::unimplemented("release_volume is not simulated"))
+    }
+
+    async fn test_sandbox_save(
+        &self,
+        _: Request<pplx_space_node_mgr_client::proto::TestSandboxSaveRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::TestSandboxSaveResponse>, Status> {
+        Err(Status::unimplemented("test_sandbox_save is not simulated"))
+    }
+
+    async fn seal_sandbox_volumes(
+        &self,
+        _: Request<pplx_space_node_mgr_client::proto::SealSandboxVolumesRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::SealSandboxVolumesResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "seal_sandbox_volumes is not simulated",
+        ))
+    }
+
+    async fn sync_sandbox_devices(
+        &self,
+        _: Request<pplx_space_node_mgr_client::proto::SyncSandboxDevicesRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::SyncSandboxDevicesResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "sync_sandbox_devices is not simulated",
+        ))
+    }
+
+    async fn get_sandbox_save_rows(
+        &self,
+        _: Request<pplx_space_node_mgr_client::proto::GetSandboxSaveRowsRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::GetSandboxSaveRowsResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "get_sandbox_save_rows is not simulated",
+        ))
+    }
+
+    async fn record_volume_saved(
+        &self,
+        _: Request<pplx_space_node_mgr_client::proto::RecordVolumeSavedRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::RecordVolumeSavedResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "record_volume_saved is not simulated",
+        ))
+    }
+
+    async fn record_volume_save_refused(
+        &self,
+        _: Request<pplx_space_node_mgr_client::proto::RecordVolumeSaveRefusedRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::RecordVolumeSaveRefusedResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "record_volume_save_refused is not simulated",
+        ))
+    }
+
     async fn attach_volume(
         &self,
         request: Request<AttachVolumeRequest>,
     ) -> Result<Response<AttachVolumeResponse>, Status> {
         let request = request.into_inner();
+        if let Some(field) = request.unread_field() {
+            return Err(Status::unimplemented(format!(
+                "AttachVolume.{field} is not read yet"
+            )));
+        }
         let sandbox_id = request.sandbox_id.clone();
         let attach =
             |volumes: &mut crate::volumes::SimVolumes, running| volumes.attach(request, running);
         let reply = self.state.with_volumes(&sandbox_id, attach).await;
         reply.map(Response::new)
+    }
+
+    async fn get_sandbox_volumes_held(
+        &self,
+        _: Request<pplx_space_node_api_client::proto::GetSandboxVolumesHeldRequest>,
+    ) -> Result<Response<pplx_space_node_api_client::proto::GetSandboxVolumesHeldResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "get_sandbox_volumes_held is not implemented yet",
+        ))
     }
 
     async fn detach_volume(

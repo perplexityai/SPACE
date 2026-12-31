@@ -1130,11 +1130,13 @@ impl KubernetesSubstrate {
                     None,
                     |route_identity, activation_policy| {
                         pplx_space_sbx_mgr_client::proto::WakeRequest {
+                            has_volumes: None,
                             implicit_wake_source: 0,
                             sandbox_id: sandbox.id.to_string(),
                             blocking: true,
                             start_context: Some(
                                 pplx_space_sbx_mgr_client::proto::WakeStartContext {
+                                    minimum_disk_slots: None,
                                     memory_declared: false,
                                     activation_auto_lifecycle: Some(activation_policy),
                                     expected_execution_generation: route_identity
@@ -2474,12 +2476,14 @@ impl KubernetesSubstrate {
                     restore_dispatch,
                     |route_identity, activation_policy| {
                         pplx_space_sbx_mgr_client::proto::WakeRequest {
+                            has_volumes: None,
                             implicit_wake_source: wake_activity
                                 .map_or(0, ExecutionActivityKind::wake_source),
                             sandbox_id: sandbox.id.to_string(),
                             blocking: true,
                             start_context: Some(
                                 pplx_space_sbx_mgr_client::proto::WakeStartContext {
+                                    minimum_disk_slots: None,
                                     memory_declared: false,
                                     activation_auto_lifecycle: Some(activation_policy),
                                     expected_execution_generation: route_identity

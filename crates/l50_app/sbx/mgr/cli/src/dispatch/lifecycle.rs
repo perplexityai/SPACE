@@ -62,6 +62,7 @@ pub(super) async fn handle(
             let short_id = sandbox_label(sandbox_id.as_str());
             client
                 .wake(WakeRequest {
+                    has_volumes: None,
                     implicit_wake_source: 0,
                     sandbox_id: sandbox_id.to_string(),
                     blocking,

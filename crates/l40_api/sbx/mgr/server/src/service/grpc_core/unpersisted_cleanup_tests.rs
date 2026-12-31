@@ -44,6 +44,8 @@ impl Rpc {
             match self {
                 Self::Stop => {
                     let mut request = Request::new(StopRequest {
+                        activation_attempt_id: None,
+                        forced: false,
                         sandbox_id: id.to_owned(),
                         template_filter: None,
                         blocking,
