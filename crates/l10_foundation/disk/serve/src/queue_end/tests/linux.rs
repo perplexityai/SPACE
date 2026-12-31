@@ -1,7 +1,9 @@
 //! The wait for the stop of a device, and what its errors say.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use pplx_space_ublk_transport::{
@@ -9,7 +11,7 @@ use pplx_space_ublk_transport::{
     ServeFailureKind, SlotError, SlotTaskError,
 };
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::super::{AwaitStop, DeviceCall, clean_stop, end_process_if_device_stands, wait_within};
 use super::*;
@@ -662,4 +664,104 @@ fn every_error_but_a_few_says_that_the_device_still_stands() {
         })
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A thread of the test's own that stands for a queue worker, in a call of the
+/// target that is held until `release`. After that call it makes one more, as
+/// for a request that was already queued, and then tells the end of the queue.
+struct HeldCall {
+    /// Keeps the queues running for the look of the hand-over.
+    _running: [oneshot::Sender<&'static str>; 2],
+    release: mpsc::Sender<()>,
+    held_call_ended: Arc<AtomicBool>,
+    stop_returned: Arc<AtomicBool>,
+    calls_after_the_stop: Arc<AtomicUsize>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+/// A device whose stop waits, through [`clean_stop`], for the end that the
+/// thread of the [`HeldCall`] tells.
+fn with_a_held_call() -> (Stops<impl Future<Output = Result<(), DevError>>>, HeldCall) {
+    let (device, running) = two_queues();
+    let (release, held) = mpsc::channel::<()>();
+    let (tell, told) = oneshot::channel();
+    let held_call_ended = Arc::new(AtomicBool::new(false));
+    let stop_returned = Arc::new(AtomicBool::new(false));
+    let calls_after_the_stop = Arc::new(AtomicUsize::new(0));
+    let (ended, returned, late) = (
+        Arc::clone(&held_call_ended),
+        Arc::clone(&stop_returned),
+        Arc::clone(&calls_after_the_stop),
+    );
+    let worker = std::thread::spawn(move || {
+        if held.recv().is_err() {
+            return;
+        }
+        ended.store(true, Ordering::SeqCst);
+        // The next call of the target.
+        if returned.load(Ordering::SeqCst) {
+            late.fetch_add(1, Ordering::SeqCst);
+        }
+        // Nobody waits for it when the stop did not.
+        drop(tell.send(Ok(QueueEnd {
+            slots: 1,
+            failed: Vec::new(),
+            panicked: 0,
+        })));
+    });
+    // No failure is told: the ends alone decide.
+    let wait = clean_stop(watch::channel(None).1, async move {
+        Ok(vec![told.await.expect("the worker tells its end")])
+    });
+    let call = HeldCall {
+        _running: running,
+        release,
+        held_call_ended,
+        stop_returned,
+        calls_after_the_stop,
+        worker,
+    };
+    (Stops(device, wait), call)
+}
+
+#[test]
+fn a_stop_returns_only_after_a_held_target_call_has_ended() {
+    let name = "linux::a_stop_returns_only_after_a_held_target_call_has_ended";
+    if !is_child() {
+        let (code, stderr) = in_child(name);
+        assert_eq!(code, Some(0), "{stderr}");
+        return;
+    }
+    let (device, call) = with_a_held_call();
+    let release = call.release.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        release.send(()).expect("release the call");
+    });
+    run(async {
+        let serving = serving(device).await;
+        serving.stop_within(Duration::from_secs(2)).await;
+    });
+    call.stop_returned.store(true, Ordering::SeqCst);
+    let ended_first = call.held_call_ended.load(Ordering::SeqCst);
+    call.worker.join().expect("the worker");
+    let late = call.calls_after_the_stop.load(Ordering::SeqCst);
+    assert_eq!((ended_first, late), (true, 0));
+}
+
+#[test]
+fn a_target_call_that_never_ends_ends_the_process_at_the_limit_of_the_stop() {
+    let name = "linux::a_target_call_that_never_ends_ends_the_process_at_the_limit_of_the_stop";
+    if !is_child() {
+        return assert_ended_for(name, "the wait for the stop had no end");
+    }
+    let (device, call) = with_a_held_call();
+    run(async {
+        let serving = serving(device).await;
+        serving.stop_within(Duration::from_millis(200)).await;
+    });
+    // Held to here, so the call is never released.
+    drop(call.release);
+    // SAFETY: `_exit` takes any status and does not return.
+    unsafe { libc::_exit(0) }
 }
