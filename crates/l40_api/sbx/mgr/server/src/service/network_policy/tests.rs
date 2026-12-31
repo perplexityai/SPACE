@@ -751,7 +751,7 @@ async fn a_refusal_as_the_wait_ends_doesnt_let_the_cache_answer() {
         .expect("the default is cached");
 
     let deadline = tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
-    let Err(error) = cache.check_hint("seed", &served, deadline).await else {
+    let Err(error) = cache.check_hint("seed", &served, false, deadline).await else {
         panic!("the wait ended with the refusal");
     };
 
@@ -831,6 +831,7 @@ async fn a_cache_checked_hint_watches_changes_from_the_lookup_that_answered_it()
                 .check_hint(
                     "seed",
                     &served,
+                    false,
                     tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT,
                 )
                 .await

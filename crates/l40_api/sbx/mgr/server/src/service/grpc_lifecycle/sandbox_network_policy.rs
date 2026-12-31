@@ -191,14 +191,18 @@ impl SandboxManagerService {
     /// A default older than the expected one, or a fetch a change
     /// notification ended, gets one more check in what is left of the same
     /// five seconds. Refusals carry the
-    /// template-policy dependency marker; a malformed hint is invalid. Returns
-    /// the served default the hint was checked against, with the change
+    /// template-policy dependency marker; a malformed hint is invalid. An
+    /// update with an expected reference also needs the served default to
+    /// have the expected content, or to be deny-all: a newer or local default
+    /// with other content is refused and the row is unchanged. Returns the
+    /// served default the hint was checked against, with the change
     /// notifications since the check that passed asked for it, or `None`
     /// without a hint.
     async fn require_expected_template_default(
         &self,
         template: &str,
         req: &SetNetworkPolicyRequest,
+        guarded: bool,
     ) -> Result<
         Option<(
             crate::service::network_policy::EffectiveNetworkPolicy,
@@ -218,9 +222,14 @@ impl SandboxManagerService {
         // Both checks share one wait, so a slow Template Manager can't double it.
         let deadline = tokio::time::Instant::now()
             + crate::service::network_policy::TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
-        match policies.check_hint(template, &expected, deadline).await {
+        match policies
+            .check_hint(template, &expected, guarded, deadline)
+            .await
+        {
             Err(status) if status.code() == tonic::Code::Unavailable => {
-                policies.check_hint(template, &expected, deadline).await
+                policies
+                    .check_hint(template, &expected, guarded, deadline)
+                    .await
             }
             checked => checked,
         }
@@ -303,7 +312,11 @@ impl SandboxManagerService {
         let template_default_check =
             if update_checks_template_default(&sandbox, req, requested_authority) {
                 let checked = self
-                    .require_expected_template_default(&sandbox.template, req)
+                    .require_expected_template_default(
+                        &sandbox.template,
+                        req,
+                        expected_policy_ref.is_some(),
+                    )
                     .await?;
                 Some((sandbox.template.clone(), checked))
             } else {
