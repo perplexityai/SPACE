@@ -17,8 +17,8 @@ transport asks for more: it serves only a whole number of blocks of 4096 bytes.
 ## The end of a queue
 
 `ServingDevice::start` and `ServingDevice::resume` start the queues of a device
-and hold it. A drop of what holds it, or of a `stop` or `into_stopping` that
-was never polled, ends the process: nobody would watch its queues. The first
+and hold it. A drop of what holds it, or of a `stop` that was never polled,
+ends the process: nobody would watch its queues. The first
 failure or end of one of its queues that nobody asked for ends the process with
 `DEVICE_STANDS_EXIT_CODE`. So does a drop of `start` or `resume` before its
 end, once polled: workers can run by then with nobody to watch them. So does a
@@ -49,7 +49,7 @@ and with the same code, also a panic that would be caught. The block target of
 the transport catches its own panics: it then answers that request and the later
 ones with an error, and no queue ends. The panic hook runs before anything is
 unwound, so no destructor runs. `start` and `resume` set the panic hook of the
-process, so the program must not set another one after them. `into_stopping`
+process, so the program must not set another one after them. `stop`
 leaves the hook: the device still stands during the stop. The hook also stays
 after the device is deleted, so a later panic gives 75 too.
 
@@ -58,13 +58,13 @@ message whose own formatting panics (the process aborts), and `resume_unwind`,
 which runs no hook. The standard library makes the message of a panic before it
 runs the hook, so a message that is never made ends nothing.
 
-`start`, `resume`, `into_stopping`, `check_witness` and
+`start`, `resume`, `stop`, `check_witness` and
 `end_process_if_device_stands` do not return once the process is ending, also
 while the line that says why is still being written.
 
-To stop the device, call `stop`. It takes the device back with `into_stopping`
-and waits for another process to stop the device; the serving process stops and
-deletes nothing. The stop is clean only when every queue ended with no slot lost
+To stop the device, call `stop`. It looks at the queues once more and waits
+for another process to stop the device; the serving process stops and deletes
+nothing. The stop is clean only when every queue ended with no slot lost
 and no panic, and no queue has told a failure, also one told while the ends were
 taken. Anything else ends the process with 75. `stop` also does not return when
 a panic or another failure has already begun to end the process by the time the
@@ -74,11 +74,10 @@ apart from the ends that the stop causes.
 `stop` has `STOP_LIMIT`, 30 s, for the first look at the queues, the stop and
 the end of the queues. It has one deadline, set before that look, which can
 block: the transport logs a queue that ended with an error as it is looked at.
-`into_stopping` alone has no limit. An end of the wait at or after it is not a
-stop: the process ends with 75 and `stop` does not return, also while the line
-about the limit is still being written. A thread watches the time, so a wait
-that blocks its caller is ended too: only an end of the wait before the
-deadline calls the thread off. A dropped `stop` does not wait for that: see
+An end of the wait at or after it is not a stop: the process ends with 75 and
+`stop` does not return, also while the line about the limit is still being
+written. A thread watches the time, so a wait that blocks its caller is ended
+too: only an end of the wait before the deadline calls the thread off. A dropped `stop` does not wait for that: see
 above.
 
 For the errors of the transport the rule is to fail closed: once an add may have

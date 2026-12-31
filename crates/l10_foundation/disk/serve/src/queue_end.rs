@@ -353,10 +353,22 @@ impl<Q: QueueEnds + AwaitStop> AwaitStop for HandOverAndWait<Q> {
 
 #[cfg(target_os = "linux")]
 impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
-    /// The asked stop: [`Self::into_stopping`], then the wait for another
-    /// process to stop the device, both within [`STOP_LIMIT`]. It returns only
-    /// when the device is stopped, and only if the wait ended before the limit.
-    /// That process deletes it after this one ends.
+    /// The asked stop: a last look at the queues, where one that has failed or
+    /// ended ends the process, then the wait for another process to stop the
+    /// device, both within [`STOP_LIMIT`]. It returns only when the device is
+    /// stopped, and only if the wait ended before the limit. That process
+    /// deletes it after this one ends.
+    ///
+    /// The device is not handed out before it is stopped, so that no caller can
+    /// drop it while it stands:
+    ///
+    /// ```compile_fail,E0624
+    /// use pplx_space_disk_serve::{QueueEnds, ServingDevice};
+    ///
+    /// async fn take<Q: QueueEnds>(serving: ServingDevice<Q>) -> Q {
+    ///     serving.into_stopping().await
+    /// }
+    /// ```
     ///
     /// A drop of this future once it has been polled, before it is ready, ends
     /// the process at once: a caller that went on could end with success while
@@ -377,10 +389,9 @@ impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
 }
 
 /// A started device that nobody has asked to stop. Any failure or end of a
-/// queue here ends the process. [`Self::into_stopping`] gives the device back
-/// for the stop, so the ends that the stop causes are not taken for failures.
-/// A drop of this value, also inside a call that was never polled, ends the
-/// process.
+/// queue here ends the process. On Linux, `stop` asks for the stop, so the ends
+/// that the stop causes are not taken for failures. A drop of this value, also
+/// inside a call that was never polled, ends the process.
 ///
 /// The process ends with [`DEVICE_STANDS_EXIT_CODE`] and nothing of it runs
 /// further: no destructor, so nothing deletes the device, and no exit handler,
@@ -470,7 +481,11 @@ impl<Q: QueueEnds> ServingDevice<Q> {
     /// of the device is not told apart from the ends that the stop causes. It
     /// does not return once the process is ending. It has no time limit of its
     /// own: `stop` gives it one.
-    pub async fn into_stopping(mut self) -> Q {
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(dead_code, reason = "only a stop takes the device back")
+    )]
+    async fn into_stopping(mut self) -> Q {
         let ended = {
             // Unconstrained: a task that has used up its share of the runtime
             // would be told "not yet" for a queue that has ended.
