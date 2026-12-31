@@ -103,9 +103,9 @@ pub enum ReservedDnsUpstream {
     /// Both reserved resolvers ask these servers, in order, over plain DNS on
     /// port 53: UDP, then TCP for a truncated answer. Each server gets an
     /// equal part of the attempt timeout, so a server that does not answer
-    /// leaves time for the next. A server's answer, NXDOMAIN included, is
-    /// final. For a resolver that the sandbox uplink reaches but the public
-    /// internet does not.
+    /// leaves time for the next. A server's answer, NXDOMAIN and REFUSED
+    /// included, is final; a SERVFAIL goes to the next server. For a resolver
+    /// that the sandbox uplink reaches but the public internet does not.
     PlainDns(ReservedDnsUpstreams),
 }
 
@@ -284,6 +284,12 @@ impl ReservedDnsCore {
 
     pub fn resolver_for(&self, destination: IpAddr) -> Option<ReservedResolver> {
         ReservedResolver::from_ip(destination)
+    }
+
+    /// Whether this core sends reserved DNS to configured plain-DNS upstreams
+    /// rather than over DNS over TLS.
+    pub fn uses_plain_dns_upstreams(&self) -> bool {
+        !self.plain_dns_upstreams.is_empty()
     }
 
     /// Whether `destination` is a configured plain-DNS upstream on its DNS

@@ -246,8 +246,9 @@ columns cannot support a conclusion, while its CPU spread stays near 5% and its
 
 ## Listen backlogs bound the concurrency workloads
 
-`connection-limit` opens more connections than the proxy's 1712-permit admission
-semaphore allows, which is the one branch of the accept loop no other workload
+`connection-limit` opens more connections than the proxy's 1744-permit admission
+semaphore allows (1712 with plain-DNS reserved DNS upstreams, which the bench does
+not set), which is the one branch of the accept loop no other workload
 reaches. Three things make it a measurement rather than a coin flip:
 
 - **It opens every connection before any of them writes.** Driving the work
