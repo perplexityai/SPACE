@@ -375,7 +375,14 @@ async fn a_policy_that_misses_the_download_refuses_the_start_until_it_arrives() 
             .await
             .expect("the retry is accepted");
         remote.assert_launched(&response, 2);
+        if answer.is_none() {
+            // The unanswered request reaches its timeout on the paused clock.
+            tokio::time::pause();
+        }
         remote.finish().await;
+        if answer.is_none() {
+            tokio::time::resume();
+        }
     }
 }
 
