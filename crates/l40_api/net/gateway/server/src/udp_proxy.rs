@@ -30,12 +30,15 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
 use crate::UDP_MAPPING_TIMEOUT_SECS;
+use crate::dns::DnsAllowCache;
 use crate::egress::{
     EgressContext, EgressPhase, EgressProtocol, admit_udp as evaluate_udp_egress, evaluate_egress,
 };
 use crate::known_egress::KnownEgressState;
 use crate::orig_dst;
-use crate::reserved_dns::{ReservedDnsCore, ReservedResolver, ResolveOutcome, ResolverSlots};
+use crate::reserved_dns::{
+    PLAIN_DNS_UPSTREAM_GUARDRAIL, ReservedDnsCore, ReservedResolver, ResolveOutcome, ResolverSlots,
+};
 use crate::resource_budget::{
     MAX_ACTIVE_RESERVED_DNS_DATAGRAMS_PER_RESOLVER, MAX_ACTIVE_UDP_SESSIONS,
 };
@@ -58,6 +61,20 @@ fn evaluate_reserved_dns_egress(
         false,
         policy,
     )
+}
+
+/// Generic UDP admission, except that direct traffic to a configured
+/// plain-DNS upstream on its DNS port is always denied.
+fn evaluate_generic_udp_egress(
+    reserved_dns: &ReservedDnsCore,
+    dns_allow_cache: &DnsAllowCache,
+    destination: SocketAddr,
+    policy: &NetworkPolicyV1,
+) -> EgressDecision {
+    if reserved_dns.is_plain_dns_upstream(destination) {
+        return EgressDecision::platform_guardrail(PLAIN_DNS_UPSTREAM_GUARDRAIL);
+    }
+    evaluate_udp_egress(dns_allow_cache, destination, policy)
 }
 
 fn udp_datagram_route(destination: SocketAddr, is_reserved_dns: bool) -> UdpDatagramRoute {
@@ -664,7 +681,8 @@ impl UdpProxy {
         let decision = if reserved.is_some() {
             evaluate_reserved_dns_egress(flow.orig_dst, policy.as_ref())
         } else {
-            evaluate_udp_egress(
+            evaluate_generic_udp_egress(
+                &self.reserved_dns,
                 self.network_state.dns_allow_cache(),
                 flow.orig_dst,
                 policy.as_ref(),

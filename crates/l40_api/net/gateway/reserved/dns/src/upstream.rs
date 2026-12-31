@@ -37,9 +37,10 @@ use super::{
 pub(super) struct LoggingConnectionProvider {
     runtime: GatewayRuntimeProvider,
     resolver: ReservedResolver,
-    /// The longest exchange with one server: its part of Hickory's pool
+    /// The longest exchange on one connection: its part of Hickory's pool
     /// deadline (`ResolverOpts::timeout`). The pool stops at its deadline, so
     /// a server that takes the whole deadline leaves no time for the next.
+    /// A server's UDP and TCP exchanges together stay within its share.
     exchange_timeout: Duration,
     upstreams: Arc<Mutex<HashMap<UpstreamKey, Arc<Upstream>>>>,
 }
@@ -402,8 +403,9 @@ impl DnsHandle for LoggingDnsHandle {
 
     fn send(&self, request: DnsRequest) -> Self::Response {
         let connector = &self.0.upstream.connector;
+        // Count TCP too: after a UDP connection fails, Hickory sends later
+        // queries on a pooled TCP connection that it keeps for that server.
         if let Some(limits) = &connector.runtime.plain_dns
-            && matches!(connector.config.protocol, ProtocolConfig::Udp)
             && !limits.queries.try_acquire()
         {
             // Hickory gives up a connection after any error. Without this, the

@@ -54,14 +54,26 @@ pub const MAX_CONCURRENT_LOOKUPS: usize = 64;
 /// waits for a socket when all are in use. The gateway file-descriptor budget
 /// counts these (`resource_budget::MAX_RESERVED_DNS_UPSTREAM_UDP_SOCKETS`).
 pub const MAX_UPSTREAM_UDP_SOCKETS: usize = 64;
+/// TCP connections that one gateway holds open to plain-DNS upstreams at
+/// once, for both reserved resolvers together. Hickory keeps one pooled
+/// connection for each server and dials again only after a failure, so the
+/// cap is usually not reached. A dial waits for a free connection within its
+/// connect timeout. These stay in the gateway's descriptor headroom
+/// (`resource_budget::MAX_RESERVED_DNS_UPSTREAM_TCP_CONNECTIONS`).
+pub const MAX_UPSTREAM_TCP_CONNECTIONS: usize = 16;
+/// The platform guardrail that denies direct guest traffic to a configured
+/// plain-DNS upstream on its DNS port. Guests must use the reserved resolver
+/// addresses, which apply the domain policy and the query rate.
+pub const PLAIN_DNS_UPSTREAM_GUARDRAIL: &str = "reserved-dns-upstream";
 /// Plain-DNS queries that one gateway, and so one sandbox, sends each second
-/// to the configured resolvers, with a burst of as many. Many sandboxes share
-/// such a resolver, and a cloud resolver can accept only about 1,024 packets
-/// each second from one network interface. A query over the limit fails
-/// (SERVFAIL to the guest) and does not go to the next server, so a guest can
-/// not move its private-zone questions to a server that does not know them.
-/// A TCP query is not counted: it only follows a truncated UDP answer, which
-/// was counted.
+/// to the configured resolvers, with a burst of as many. Each query to an
+/// upstream costs one, over UDP or TCP, so a truncated answer and its TCP
+/// retry cost two. Many sandboxes share such a resolver, and a resolver can
+/// limit the packets it accepts from one source. This limit keeps one sandbox
+/// to a fixed part of that capacity. It does not limit the total of all the
+/// sandboxes on one node. A query over the limit fails (SERVFAIL to the guest)
+/// and does not go to the next server, so a guest can not move its
+/// private-zone questions to a server that does not know them.
 const PLAIN_DNS_QUERIES_PER_SECOND: u32 = 128;
 const MAX_POSITIVE_TTL: u32 = 300;
 const MAX_NEGATIVE_TTL: Duration = Duration::from_secs(5);
@@ -160,6 +172,8 @@ pub struct ReservedDnsCore {
     /// Concurrent identical questions share one upstream lookup.
     inflight: Arc<InflightLookups>,
     domain_is_allowed: fn(&NetworkPolicyV1, &DomainName) -> bool,
+    /// The configured plain-DNS upstreams, which guests can not use directly.
+    plain_dns_upstreams: Arc<[IpAddr]>,
 }
 
 impl fmt::Debug for ReservedDnsCore {
@@ -180,6 +194,14 @@ impl ReservedDnsCore {
             ReservedDnsUpstream::PublicDnsOverTls => None,
             ReservedDnsUpstream::PlainDns(_) => Some(Arc::new(PlainDnsLimits::new())),
         };
+        let plain_dns_upstreams = match upstream {
+            ReservedDnsUpstream::PublicDnsOverTls => Arc::default(),
+            ReservedDnsUpstream::PlainDns(upstreams) => upstreams
+                .servers()
+                .iter()
+                .map(|server| IpAddr::V4(server.ip()))
+                .collect(),
+        };
         let servers = |resolver| match upstream {
             ReservedDnsUpstream::PublicDnsOverTls => vec![public_dns_over_tls_server(resolver)],
             ReservedDnsUpstream::PlainDns(upstreams) => {
@@ -197,6 +219,7 @@ impl ReservedDnsCore {
             lookup_slots,
             inflight: Arc::default(),
             domain_is_allowed,
+            plain_dns_upstreams,
         })
     }
 
@@ -211,7 +234,16 @@ impl ReservedDnsCore {
             lookup_slots: ResolverSlots::new(lookup_capacity),
             inflight: Arc::default(),
             domain_is_allowed,
+            plain_dns_upstreams: Arc::default(),
         }
+    }
+
+    /// The same core, with `upstreams` as its configured plain-DNS servers
+    /// for [`Self::is_plain_dns_upstream`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_plain_dns_upstreams(mut self, upstreams: &[IpAddr]) -> Self {
+        self.plain_dns_upstreams = upstreams.into();
+        self
     }
 
     async fn resolve_a(
@@ -251,6 +283,15 @@ impl ReservedDnsCore {
 
     pub fn resolver_for(&self, destination: IpAddr) -> Option<ReservedResolver> {
         ReservedResolver::from_ip(destination)
+    }
+
+    /// Whether `destination` is a configured plain-DNS upstream on its DNS
+    /// port. Guest traffic there would skip the domain policy and the query
+    /// rate, so the gateway denies it as [`PLAIN_DNS_UPSTREAM_GUARDRAIL`],
+    /// whatever the policy allows.
+    pub fn is_plain_dns_upstream(&self, destination: SocketAddr) -> bool {
+        destination.port() == RESERVED_DNS_UPSTREAM_PORT
+            && self.plain_dns_upstreams.contains(&destination.ip())
     }
 
     pub fn udp_capacity_response(
@@ -655,7 +696,10 @@ fn build_hickory_resolver(
     let config = ResolverConfig::from_parts(None, Vec::new(), servers);
     let mut options = ResolverOpts::default();
     options.timeout = ATTEMPT_TIMEOUT;
-    options.attempts = 1;
+    // Hickory retries a failed pool attempt this many times. A plain-DNS
+    // retry would ask every server again, so a silent server would get a
+    // second datagram for the same query.
+    options.attempts = if runtime.plain_dns.is_some() { 0 } else { 1 };
     options.cache_size = CACHE_ENTRIES_PER_RESOLVER;
     options.use_hosts_file = ResolveHosts::Never;
     options.positive_min_ttl = None;
@@ -676,6 +720,7 @@ fn build_hickory_resolver(
 /// Plain-DNS limits that one gateway applies to both reserved resolvers.
 struct PlainDnsLimits {
     udp_sockets: Arc<Semaphore>,
+    tcp_connections: Arc<Semaphore>,
     queries: QueryRate,
 }
 
@@ -683,7 +728,8 @@ impl PlainDnsLimits {
     fn new() -> Self {
         Self {
             udp_sockets: Arc::new(Semaphore::new(MAX_UPSTREAM_UDP_SOCKETS)),
-            queries: QueryRate::new(PLAIN_DNS_QUERIES_PER_SECOND),
+            tcp_connections: Arc::new(Semaphore::new(MAX_UPSTREAM_TCP_CONNECTIONS)),
+            queries: QueryRate::new(PLAIN_DNS_QUERIES_PER_SECOND, Instant::now()),
         }
     }
 }
@@ -700,19 +746,23 @@ struct QueryRate {
 }
 
 impl QueryRate {
-    fn new(per_second: u32) -> Self {
+    fn new(per_second: u32, now: Instant) -> Self {
         let per_second = f64::from(per_second);
         Self {
-            state: parking_lot::Mutex::new((per_second, Instant::now())),
+            state: parking_lot::Mutex::new((per_second, now)),
             per_second,
         }
     }
 
     fn try_acquire(&self) -> bool {
+        self.try_acquire_at(Instant::now())
+    }
+
+    fn try_acquire_at(&self, now: Instant) -> bool {
         let mut state = self.state.lock();
         let (tokens, refilled_at) = &mut *state;
-        let now = Instant::now();
-        *tokens = (*tokens + now.duration_since(*refilled_at).as_secs_f64() * self.per_second)
+        *tokens = (*tokens
+            + now.saturating_duration_since(*refilled_at).as_secs_f64() * self.per_second)
             .min(self.per_second);
         *refilled_at = now;
         if *tokens >= 1.0 {
@@ -733,7 +783,7 @@ struct GatewayRuntimeProvider {
     handle: TokioHandle,
     outbound_mark: Option<u32>,
     lookup_slots: Arc<Semaphore>,
-    /// `None` for public DNS-over-TLS, which uses no UDP sockets.
+    /// `None` for public DNS-over-TLS, which has no plain-DNS limits.
     plain_dns: Option<Arc<PlainDnsLimits>>,
 }
 
@@ -776,11 +826,46 @@ impl DnsUdpSocket for UpstreamUdpSocket {
     }
 }
 
+/// An upstream TCP connection that holds its [`MAX_UPSTREAM_TCP_CONNECTIONS`]
+/// permit until Hickory drops it.
+struct UpstreamTcpStream {
+    stream: TcpStream,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl tokio::io::AsyncRead for UpstreamTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for UpstreamTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 impl RuntimeProvider for GatewayRuntimeProvider {
     type Handle = TokioHandle;
     type Timer = TokioTime;
     type Udp = UpstreamUdpSocket;
-    type Tcp = AsyncIoTokioAsStd<TcpStream>;
+    type Tcp = AsyncIoTokioAsStd<UpstreamTcpStream>;
 
     fn create_handle(&self) -> Self::Handle {
         self.handle.clone()
@@ -793,18 +878,35 @@ impl RuntimeProvider for GatewayRuntimeProvider {
         timeout: Option<Duration>,
     ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Tcp, io::Error>>>> {
         let outbound_mark = self.outbound_mark;
+        let tcp_connections = self
+            .plain_dns
+            .as_ref()
+            .map(|limits| limits.tcp_connections.clone());
         Box::pin(async move {
-            let socket = tcp_socket(server_addr, outbound_mark)?;
-            if let Some(bind_addr) = bind_addr {
-                socket.bind(bind_addr)?;
-            }
-            socket.set_nodelay(true)?;
-            let stream = tokio::time::timeout(
-                timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
-                socket.connect(server_addr),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS connect timed out"))??;
+            // The connect timeout also bounds the wait for a free connection.
+            let connect = async {
+                let permit = match tcp_connections {
+                    Some(tcp_connections) => {
+                        Some(tcp_connections.acquire_owned().await.map_err(|_| {
+                            io::Error::other("upstream TCP connection budget closed")
+                        })?)
+                    }
+                    None => None,
+                };
+                let socket = tcp_socket(server_addr, outbound_mark)?;
+                if let Some(bind_addr) = bind_addr {
+                    socket.bind(bind_addr)?;
+                }
+                socket.set_nodelay(true)?;
+                let stream = socket.connect(server_addr).await?;
+                io::Result::Ok(UpstreamTcpStream {
+                    stream,
+                    _permit: permit,
+                })
+            };
+            let stream = tokio::time::timeout(timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT), connect)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS connect timed out"))??;
             Ok(AsyncIoTokioAsStd(stream))
         })
     }

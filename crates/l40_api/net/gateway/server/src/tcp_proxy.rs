@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::metrics::TcpConnectionFault;
 use pplx_space_connection_admission::AcceptErrors;
-use pplx_space_net_common::DomainName;
+use pplx_space_net_common::{DenyReason, DomainName};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 use crate::debug::GatewayDebugState;
 use crate::egress::{EgressPhase, EgressProtocol};
 use crate::known_egress::KnownEgressState;
-use crate::reserved_dns::ReservedDnsCore;
+use crate::reserved_dns::{PLAIN_DNS_UPSTREAM_GUARDRAIL, ReservedDnsCore};
 use crate::resource_budget::MAX_ACTIVE_TCP_CONNECTIONS;
 use crate::sniff;
 use crate::state::{GatewayNetworkState, PolicyNotReady, TrafficPolicy};
@@ -488,6 +488,19 @@ impl TcpProxy {
                     &policy_cancellation,
                 )
                 .await,
+            );
+        }
+
+        if self.reserved_dns.is_plain_dns_upstream(dst) {
+            // No policy can admit it, so do not wait for one.
+            let reason = DenyReason::PlatformGuardrail {
+                guardrail_id: PLAIN_DNS_UPSTREAM_GUARDRAIL,
+            };
+            return (
+                None,
+                FlowOutcome::Rejected(Rejection::Admission(TcpAdmissionDenial::DnsAttribution(
+                    reason,
+                ))),
             );
         }
 

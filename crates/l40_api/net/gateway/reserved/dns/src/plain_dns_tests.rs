@@ -61,11 +61,32 @@ async fn a_silent_first_server_leaves_time_for_the_next() {
         );
     }
     assert!(started.elapsed() < 2 * ATTEMPT_TIMEOUT);
-    assert_eq!(silent.datagrams.load(Ordering::SeqCst), 2);
+    assert_eq!(silent.names.lock().len(), 2);
+}
+
+// A server that truncates its UDP answer and then does not answer over TCP
+// must leave time for the next server: its UDP and TCP exchanges together
+// stay within its share of the pool's single attempt deadline.
+#[tokio::test]
+async fn a_server_that_stalls_after_truncating_leaves_time_for_the_next() {
+    let stalling = StallingTcpUpstream::start().await;
+    let healthy = PlainDnsUpstream::start().await;
+    let core = plain_dns_core(&[stalling.addr, healthy.addr]);
+
+    let started = Instant::now();
+    assert_eq!(
+        answers(&core, ReservedResolver::Cloudflare, TRUNCATED_ON_UDP).await,
+        vec![TCP_ANSWER]
+    );
+    let elapsed = started.elapsed();
+    assert!(elapsed < ATTEMPT_TIMEOUT / 2, "answered after {elapsed:?}");
+    assert_eq!(stalling.tcp_connections.load(Ordering::SeqCst), 1);
 }
 
 // A guest that keeps every lookup slot busy on a silent upstream must not
 // open more upstream sockets than the gateway's file-descriptor budget counts.
+// Each socket must come back when its query times out, and a silent server
+// gets one datagram for each query.
 #[tokio::test]
 async fn upstream_udp_sockets_stay_within_their_budget() {
     let silent = SilentUpstream::start().await;
@@ -75,22 +96,58 @@ async fn upstream_udp_sockets_stay_within_their_budget() {
         [ReservedResolver::Cloudflare, ReservedResolver::Google]
             .map(|resolver| response_code(&core, resolver, format!("host-{index}.example.")))
     });
-    let _ = tokio::time::timeout(Duration::from_millis(1_500), join_all(lookups)).await;
+    let (codes, ports) = tokio::join!(join_all(lookups), async {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        silent.ports.lock().len()
+    });
+    assert_eq!(ports, MAX_UPSTREAM_UDP_SOCKETS);
+    assert!(codes.iter().all(|code| *code == ResponseCode::ServFail));
 
-    assert_eq!(silent.ports.lock().len(), MAX_UPSTREAM_UDP_SOCKETS);
+    let lookups = (0..MAX_UPSTREAM_UDP_SOCKETS).map(|index| {
+        let resolver = if index % 2 == 0 {
+            ReservedResolver::Cloudflare
+        } else {
+            ReservedResolver::Google
+        };
+        response_code(&core, resolver, format!("again-{index}.example."))
+    });
+    join_all(lookups).await;
+    let mut again: Vec<_> = silent
+        .names
+        .lock()
+        .iter()
+        .filter(|name| name.starts_with("again-"))
+        .cloned()
+        .collect();
+    let sent = again.len();
+    again.sort();
+    again.dedup();
+    // Every query was sent, so every socket came back, and none twice.
+    assert_eq!(
+        (sent, again.len()),
+        (MAX_UPSTREAM_UDP_SOCKETS, MAX_UPSTREAM_UDP_SOCKETS)
+    );
 }
 
-// One sandbox must not send a shared resolver more than its query rate. A
-// query over the rate fails instead of moving to the next server, which may
-// not know the first server's private zones.
+// One sandbox must not send a shared resolver more than its query rate, over
+// UDP or TCP. After a rate refusal fails a UDP connection, Hickory sends the
+// next queries on the TCP connection that a truncated answer opened. A query
+// over the rate fails instead of moving to the next server, which may not
+// know the first server's private zones.
 #[tokio::test]
 async fn plain_dns_queries_stay_within_the_query_rate() {
     let first = PlainDnsUpstream::start().await;
     let second = PlainDnsUpstream::start().await;
     let core = plain_dns_core(&[first.addr, second.addr]);
 
-    // Each batch fits in the lookup slots, so only the rate can refuse it.
     let started = Instant::now();
+    for resolver in [ReservedResolver::Cloudflare, ReservedResolver::Google] {
+        assert_eq!(
+            answers(&core, resolver, TRUNCATED_ON_UDP).await,
+            vec![TCP_ANSWER]
+        );
+    }
+    // Each batch fits in the lookup slots, so only the rate can refuse it.
     let mut codes = Vec::new();
     for batch in 0..16 {
         codes.extend(
@@ -107,21 +164,35 @@ async fn plain_dns_queries_stay_within_the_query_rate() {
     }
     let elapsed = started.elapsed().as_secs_f64();
 
-    let queries = first.udp_queries.load(Ordering::SeqCst);
+    let queries = first.udp_queries.load(Ordering::SeqCst) + first.tcp_queries.lock().len();
     let allowed = f64::from(PLAIN_DNS_QUERIES_PER_SECOND) * (1.0 + elapsed);
     assert!(
         queries as f64 <= allowed,
         "{queries} queries in {elapsed} s"
     );
     assert_eq!(second.udp_queries.load(Ordering::SeqCst), 0);
+    assert!(second.tcp_queries.lock().is_empty());
+    // Each truncated lookup sent two queries; each answered batch lookup one.
     assert_eq!(
         codes
             .iter()
             .filter(|code| **code == ResponseCode::NoError)
-            .count(),
+            .count()
+            + 4,
         queries
     );
     assert!(codes.contains(&ResponseCode::ServFail));
+}
+
+#[test]
+fn the_query_rate_refills_at_its_rate_up_to_its_burst() {
+    let start = Instant::now();
+    let rate = QueryRate::new(4, start);
+    let acquired = |at| (0..8).filter(|_| rate.try_acquire_at(at)).count();
+
+    assert_eq!(acquired(start), 4);
+    assert_eq!(acquired(start + Duration::from_millis(500)), 2);
+    assert_eq!(acquired(start + Duration::from_secs(60)), 4);
 }
 
 /// A core whose two reserved resolvers ask `servers` over plain DNS, built as
@@ -189,10 +260,11 @@ async fn reply(core: &ReservedDnsCore, resolver: ReservedResolver, name: &str) -
     Message::from_vec(&reply).unwrap()
 }
 
-/// A UDP resolver that never answers, and counts what it receives.
+/// A UDP resolver that never answers, and records what it receives.
 struct SilentUpstream {
     addr: SocketAddr,
-    datagrams: Arc<AtomicUsize>,
+    /// The question name of each datagram, in arrival order.
+    names: Arc<parking_lot::Mutex<Vec<String>>>,
     /// The distinct source ports, one for each gateway socket.
     ports: Arc<parking_lot::Mutex<HashSet<u16>>>,
 }
@@ -201,21 +273,59 @@ impl SilentUpstream {
     async fn start() -> Self {
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = udp.local_addr().unwrap();
-        let datagrams = Arc::<AtomicUsize>::default();
+        let names: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
         let ports: Arc<parking_lot::Mutex<HashSet<u16>>> = Arc::default();
-        let (count, seen) = (datagrams.clone(), ports.clone());
+        let (received, seen) = (names.clone(), ports.clone());
         tokio::spawn(async move {
             let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
             loop {
-                let (_, peer) = udp.recv_from(&mut buffer).await.unwrap();
-                count.fetch_add(1, Ordering::SeqCst);
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                let query = Message::from_vec(&buffer[..length]).unwrap();
+                received.lock().push(query.queries[0].name.to_ascii());
                 seen.lock().insert(peer.port());
+            }
+        });
+        Self { addr, names, ports }
+    }
+}
+
+/// A resolver that truncates every UDP answer, and accepts TCP connections
+/// but never answers on them.
+struct StallingTcpUpstream {
+    addr: SocketAddr,
+    tcp_connections: Arc<AtomicUsize>,
+}
+
+impl StallingTcpUpstream {
+    async fn start() -> Self {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let tcp = TcpListener::bind(addr).await.unwrap();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                let mut response = Message::from_vec(&buffer[..length])
+                    .unwrap()
+                    .into_response();
+                response.metadata.truncation = true;
+                udp.send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let tcp_connections = Arc::<AtomicUsize>::default();
+        let count = tcp_connections.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                open.push(tcp.accept().await.unwrap().0);
+                count.fetch_add(1, Ordering::SeqCst);
             }
         });
         Self {
             addr,
-            datagrams,
-            ports,
+            tcp_connections,
         }
     }
 }
