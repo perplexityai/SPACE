@@ -167,6 +167,11 @@ fn directory_key(directory: &Path) -> PathBuf {
 /// those of the folder that the path names, and those that were started with
 /// the same spelling of the path. Until an [`open_helper`], none starts in those
 /// folders, and none is started by this path, whatever it names by then.
+///
+/// One case is not waited for. When the runtime of a build is shut down, the
+/// task that watches its helper is dropped: the helper is sent `SIGKILL` and is
+/// not waited for, so this can return before its process has exited. A helper
+/// that is being started just then may be sent it only after this returned.
 pub async fn end_helper(directory: &Path) {
     let key = directory_key(directory);
     let ends: Vec<_> = {
@@ -202,7 +207,8 @@ pub async fn end_helper(directory: &Path) {
 /// Lifts the ends that were asked before this call by the same spelling of
 /// `directory`, or by a path that still names the folder it ended. When a
 /// helper of such an end is not reaped, it first waits for that: an end that
-/// was asked for is not taken back before its helper has seen it.
+/// was asked for is not taken back before its helper has seen it. A helper
+/// whose runtime was shut down is not waited for, as said at [`end_helper`].
 pub async fn open_helper(directory: &Path) {
     let key = directory_key(directory);
     let asked = {
@@ -288,7 +294,8 @@ fn enter_gate(spelled: &Path, resolved: &Path) -> Option<Place> {
 struct Unreaped {
     /// Gone once nobody waits for the build.
     waiter: Weak<()>,
-    /// Its sender is dropped once the process is reaped.
+    /// Its sender is dropped once the process is reaped, or with the task that
+    /// watches it, when the runtime of that task is shut down.
     reaped: watch::Receiver<()>,
 }
 
@@ -299,7 +306,8 @@ fn unreaped() -> MutexGuard<'static, Vec<Unreaped>> {
 
 /// Waits until no helper of a dropped build is left. Such a build has freed its
 /// place at the gate while its process may still run, so a helper that starts
-/// then would be one more than the gate lets run.
+/// then would be one more than the gate lets run. A helper whose runtime was
+/// shut down is not waited for: it is sent `SIGKILL` and may not have exited.
 async fn reaped_the_dropped() {
     loop {
         let dropped = {
@@ -326,6 +334,9 @@ async fn reaped_the_dropped() {
 /// waits for that; a start that is already past this wait is not held. The path
 /// of the folder is resolved once for each build, and the helper and the
 /// cleanup after it use what it resolved to.
+///
+/// The reaps and the waits for them hold while the runtime of the build runs.
+/// When it is shut down, the helper is sent `SIGKILL` and is not waited for.
 #[derive(Clone)]
 pub struct HelperProcess {
     program: PathBuf,
@@ -458,7 +469,7 @@ impl HelperProcess {
             });
         };
         // A task of its own holds the child, so that it is also reaped when
-        // nobody waits for the build any more.
+        // nobody waits for the build any more, while the runtime runs.
         let (answer, answered) = oneshot::channel();
         let helper = self.clone();
         // Dropped with this future, and so before the act frees its place.
