@@ -90,7 +90,7 @@ impl RecoveringResolver {
     ) -> Result<Lookup, NetError> {
         let lookup = resolver.lookup(question.name.clone(), question.query_type);
         if self.plain_dns {
-            with_server_deadlines(deadlines.clone(), lookup).await
+            with_server_deadlines(deadlines.clone(), question.clone(), lookup).await
         } else {
             lookup.await
         }

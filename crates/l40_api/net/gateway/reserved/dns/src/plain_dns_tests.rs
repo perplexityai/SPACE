@@ -1017,6 +1017,20 @@ async fn shared_cname_followers_both_see_upstream_servfail() {
     }
     assert_eq!(server1.shared_queries.load(Ordering::SeqCst), 1);
 
+    // An unrelated query hitting a transport I/O error (UDP truncation into a
+    // refused TCP port) must not poison the shared CNAME query's SERVFAIL
+    // classification for waiter B.
+    let unrelated_io = tokio::time::timeout(
+        Duration::from_secs(5),
+        core.resolver.lookup(
+            ReservedResolver::Cloudflare,
+            Query::query(Name::from_ascii("io-fail.example.").unwrap(), RecordType::A),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(unrelated_io, Err(ResolverFailure::Transport(_))));
+
     // Release server 1's SERVFAIL and drive only waiter A to completion; waiter B
     // never polls the failing wire stages on its own task.
     release_servfail.notify_one();
@@ -1038,6 +1052,273 @@ async fn shared_cname_followers_both_see_upstream_servfail() {
         Ok(_) => panic!("waiter B got unexpected answer"),
     }
     assert_eq!(server2.shared_queries.load(Ordering::SeqCst), 1);
+}
+
+// A real Busy -> NoConnections wedge on one query must still trigger
+// RecoveringResolver rebuild even when unrelated queries concurrently receive
+// SERVFAIL from upstream.
+#[tokio::test]
+async fn wedged_resolver_rebuilds_while_unrelated_names_servfail() {
+    let other_received = Arc::new(tokio::sync::Notify::new());
+    let release_other = Arc::new(tokio::sync::Notify::new());
+    let blocker1_received = Arc::new(tokio::sync::Notify::new());
+    let blocker2_received = Arc::new(tokio::sync::Notify::new());
+    let release_blockers = Arc::new(tokio::sync::Notify::new());
+    let cached_queries = Arc::new(AtomicUsize::new(0));
+
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    {
+        let other_received = Arc::clone(&other_received);
+        let release_other = Arc::clone(&release_other);
+        let blocker1_received = Arc::clone(&blocker1_received);
+        let blocker2_received = Arc::clone(&blocker2_received);
+        let release_blockers = Arc::clone(&release_blockers);
+        let cached_queries = Arc::clone(&cached_queries);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = tcp.accept().await else {
+                    break;
+                };
+                let (mut reader, writer) = stream.into_split();
+                let writer = Arc::new(tokio::sync::Mutex::new(writer));
+                let other_received = Arc::clone(&other_received);
+                let release_other = Arc::clone(&release_other);
+                let blocker1_received = Arc::clone(&blocker1_received);
+                let blocker2_received = Arc::clone(&blocker2_received);
+                let release_blockers = Arc::clone(&release_blockers);
+                let cached_queries = Arc::clone(&cached_queries);
+                tokio::spawn(async move {
+                    while let Ok(length) = reader.read_u16().await {
+                        let mut wire = vec![0; usize::from(length)];
+                        if reader.read_exact(&mut wire).await.is_err() {
+                            break;
+                        }
+                        let writer = Arc::clone(&writer);
+                        let other_received = Arc::clone(&other_received);
+                        let release_other = Arc::clone(&release_other);
+                        let blocker1_received = Arc::clone(&blocker1_received);
+                        let blocker2_received = Arc::clone(&blocker2_received);
+                        let release_blockers = Arc::clone(&release_blockers);
+                        let cached_queries = Arc::clone(&cached_queries);
+                        tokio::spawn(async move {
+                            let request = Message::from_vec(&wire).unwrap();
+                            let name = request.queries[0].name.to_string();
+                            let mut response = request.into_response();
+                            match name.as_str() {
+                                "cached.example." => {
+                                    cached_queries.fetch_add(1, Ordering::SeqCst);
+                                    answer(&mut response, TCP_ANSWER);
+                                }
+                                "other.example." => {
+                                    other_received.notify_one();
+                                    release_other.notified().await;
+                                    response.metadata.response_code = ResponseCode::ServFail;
+                                }
+                                "blocker1.example." => {
+                                    blocker1_received.notify_one();
+                                    release_blockers.notified().await;
+                                    answer(&mut response, TCP_ANSWER);
+                                }
+                                "blocker2.example." => {
+                                    blocker2_received.notify_one();
+                                    release_blockers.notified().await;
+                                    answer(&mut response, TCP_ANSWER);
+                                }
+                                _ => {
+                                    answer(&mut response, TCP_ANSWER);
+                                }
+                            }
+                            let wire = response.to_vec().unwrap();
+                            let mut frame =
+                                u16::try_from(wire.len()).unwrap().to_be_bytes().to_vec();
+                            frame.extend_from_slice(&wire);
+                            let _ = writer.lock().await.write_all(&frame).await;
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    let limits = Arc::new(PlainDnsLimits::new());
+    let mut tcp_config = ConnectionConfig::tcp();
+    tcp_config.port = addr.port();
+    let servers = vec![NameServerConfig::new(addr.ip(), true, vec![tcp_config])];
+    let mut options = ResolverOpts::default();
+    options.timeout = Duration::from_secs(2);
+    options.attempts = 0;
+    options.cache_size = CACHE_ENTRIES_PER_RESOLVER;
+    options.use_hosts_file = ResolveHosts::Never;
+    options.num_concurrent_reqs = 1;
+    // Cap the pooled TCP multiplexer to two active requests so two held queries
+    // force a third concurrent lookup into Busy -> NoConnections.
+    options.max_active_requests = 2;
+    options.preserve_intermediates = true;
+    options.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
+    let resolver = RecoveringResolver::new(
+        ResolverConfig::from_parts(None, Vec::new(), servers),
+        options,
+        GatewayRuntimeProvider {
+            handle: TokioHandle::default(),
+            outbound_mark: None,
+            lookup_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)),
+            plain_dns: Some(limits),
+        },
+        ReservedResolver::Cloudflare,
+    )
+    .unwrap();
+
+    // 1. Warm the resolver cache so a rebuild is observable via cache eviction.
+    let cached_query = Query::query(Name::from_ascii("cached.example.").unwrap(), RecordType::A);
+    resolver
+        .lookup(ReservedResolver::Cloudflare, &cached_query)
+        .await
+        .unwrap();
+    assert_eq!(cached_queries.load(Ordering::SeqCst), 1);
+
+    // 2. Fill both active-request slots on the pooled TCP connection with an
+    // unrelated query that will return SERVFAIL and a held blocker query.
+    let other_query = Query::query(Name::from_ascii("other.example.").unwrap(), RecordType::A);
+    let mut other_fut = Box::pin(resolver.lookup(ReservedResolver::Cloudflare, &other_query));
+    let other_seen = other_received.notified();
+    tokio::pin!(other_seen);
+    loop {
+        assert!(poll_once(&mut other_fut).await.is_none());
+        tokio::select! {
+            _ = &mut other_seen => break,
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+
+    let blocker1_query = Query::query(
+        Name::from_ascii("blocker1.example.").unwrap(),
+        RecordType::A,
+    );
+    let mut blocker1_fut = Box::pin(resolver.lookup(ReservedResolver::Cloudflare, &blocker1_query));
+    let blocker1_seen = blocker1_received.notified();
+    tokio::pin!(blocker1_seen);
+    loop {
+        assert!(poll_once(&mut blocker1_fut).await.is_none());
+        tokio::select! {
+            _ = &mut blocker1_seen => break,
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+
+    // 3. Start wedged.example.: both TCP slots are full, so it hits Busy and
+    // enters Hickory's backoff loop.
+    let wedged_query = Query::query(Name::from_ascii("wedged.example.").unwrap(), RecordType::A);
+    let mut wedged_fut = Box::pin(resolver.lookup(ReservedResolver::Cloudflare, &wedged_query));
+    assert!(poll_once(&mut wedged_fut).await.is_none());
+
+    // 4. Release other.example.'s SERVFAIL while wedged.example. is in flight,
+    // then immediately refill the freed slot with blocker2.example. so every
+    // Busy retry of wedged.example. still hits Busy -> NoConnections.
+    release_other.notify_one();
+    let other_res = tokio::time::timeout(Duration::from_secs(2), other_fut)
+        .await
+        .unwrap();
+    assert!(matches!(
+        other_res,
+        Err(NetError::Dns(DnsError::ResponseCode(
+            ResponseCode::ServFail
+        )))
+    ));
+
+    let blocker2_query = Query::query(
+        Name::from_ascii("blocker2.example.").unwrap(),
+        RecordType::A,
+    );
+    let mut blocker2_fut = Box::pin(resolver.lookup(ReservedResolver::Cloudflare, &blocker2_query));
+    let blocker2_seen = blocker2_received.notified();
+    tokio::pin!(blocker2_seen);
+    loop {
+        assert!(poll_once(&mut blocker2_fut).await.is_none());
+        tokio::select! {
+            _ = &mut blocker2_seen => break,
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+
+    let wedged_res = tokio::time::timeout(Duration::from_secs(5), wedged_fut)
+        .await
+        .unwrap();
+    assert!(
+        matches!(wedged_res, Err(NetError::NoConnections)),
+        "expected wedged lookup to surface NoConnections rather than unrelated ServFail, got {wedged_res:?}"
+    );
+
+    release_blockers.notify_waiters();
+    blocker1_fut.await.unwrap();
+    blocker2_fut.await.unwrap();
+
+    // Rebuilding the resolver dropped its cache, so cached.example. hits
+    // upstream a second time.
+    resolver
+        .lookup(ReservedResolver::Cloudflare, &cached_query)
+        .await
+        .unwrap();
+    assert_eq!(
+        cached_queries.load(Ordering::SeqCst),
+        2,
+        "RecoveringResolver must rebuild on NoConnections even after an unrelated SERVFAIL"
+    );
+}
+
+// When an earlier server times out and the final server answers SERVFAIL,
+// Hickory's pool keeps Timeout over the synthetic SERVFAIL I/O error; report
+// Upstream(ServFail) instead, while still reporting Timeout when the final
+// server times out after an earlier SERVFAIL.
+#[tokio::test]
+async fn timeout_then_terminal_servfail_reports_upstream_servfail() {
+    let silent = SilentUpstream::start().await;
+    let servfail = ResponseCodeUpstream::start(ResponseCode::ServFail).await;
+
+    let timeout_then_servfail =
+        plain_dns_core_with_timeout(&[silent.addr, servfail.addr], Duration::from_millis(400));
+    let failure = tokio::time::timeout(
+        Duration::from_secs(5),
+        timeout_then_servfail.resolver.lookup(
+            ReservedResolver::Cloudflare,
+            Query::query(
+                Name::from_ascii("timeout-then-servfail.example.").unwrap(),
+                RecordType::A,
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            failure,
+            Err(ResolverFailure::Upstream(ResponseCode::ServFail))
+        ),
+        "expected Upstream(ServFail), got {:?}",
+        failure.err()
+    );
+    assert_eq!(servfail.queries.load(Ordering::SeqCst), 1);
+
+    let servfail_then_timeout =
+        plain_dns_core_with_timeout(&[servfail.addr, silent.addr], Duration::from_millis(400));
+    let failure = tokio::time::timeout(
+        Duration::from_secs(5),
+        servfail_then_timeout.resolver.lookup(
+            ReservedResolver::Cloudflare,
+            Query::query(
+                Name::from_ascii("servfail-then-timeout.example.").unwrap(),
+                RecordType::A,
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(failure, Err(ResolverFailure::Timeout)),
+        "expected Timeout when final server timed out, got {:?}",
+        failure.err()
+    );
+    assert_eq!(servfail.queries.load(Ordering::SeqCst), 2);
 }
 
 /// A core whose two reserved resolvers ask `servers` over plain DNS, built as
@@ -1364,6 +1645,12 @@ impl SharedCnameServFailUpstream {
                                 .await
                                 .unwrap();
                         });
+                    }
+                    "io-fail.example." => {
+                        response.metadata.truncation = true;
+                        udp.send_to(&response.to_vec().unwrap(), peer)
+                            .await
+                            .unwrap();
                     }
                     other => panic!("unexpected query: {other}"),
                 }

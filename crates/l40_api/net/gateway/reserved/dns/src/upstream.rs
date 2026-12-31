@@ -22,7 +22,8 @@ use hickory_resolver::net::udp::UdpClientStream;
 use hickory_resolver::net::xfer::{DnsExchange, DnsHandle, Protocol};
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::{DnsRequest, DnsResponse, Query, ResponseCode};
-use hickory_resolver::proto::rr::RecordType;
+use hickory_resolver::proto::rr::rdata::CNAME;
+use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::{ConnectionProvider, PoolContext, TlsConfig};
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, oneshot};
@@ -128,6 +129,7 @@ impl ConnectionProvider for LoggingConnectionProvider {
                 upstream.plain_dns_deadline(active_plain_dns_query());
             if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
                 if let Some(mut guard) = deadline_guard {
+                    guard.record_outcome(QueryOutcome::OtherFailure);
                     guard.clear_server();
                 }
                 tracing::warn!(
@@ -160,9 +162,11 @@ impl ConnectionProvider for LoggingConnectionProvider {
                     set_active_plain_dns_query(Some(guard.query.clone()));
                     if result.is_ok() {
                         guard.keep();
+                    } else {
+                        guard.record_outcome(QueryOutcome::OtherFailure);
                     }
                 }
-                let exchange = result.inspect_err(record_transport_failure)?;
+                let exchange = result?;
                 Ok(LoggingDnsHandle(Arc::new(PooledConnection {
                     upstream,
                     exchange: Mutex::new(exchange),
@@ -173,9 +177,16 @@ impl ConnectionProvider for LoggingConnectionProvider {
         // request failed on each. Dial rather than alias a connection Hickory
         // has given up on. Plain-DNS UDP constructs an in-memory stream without
         // I/O, and DNS-over-TLS keeps separate connect and answer budgets.
-        let connection = upstream.connector.connect()?;
+        let connection = upstream
+            .connector
+            .connect()
+            .inspect_err(|_| record_current_query_outcome(QueryOutcome::OtherFailure))?;
         Ok(Box::pin(async move {
-            let exchange = Arc::new(connection.await?);
+            let exchange = Arc::new(
+                connection
+                    .await
+                    .inspect_err(|_| record_current_query_outcome(QueryOutcome::OtherFailure))?,
+            );
             upstream.state.lock().add(exchange.clone());
             Ok(LoggingDnsHandle(Arc::new(PooledConnection {
                 upstream,
@@ -378,15 +389,10 @@ impl Report {
 struct PlainDnsLookupScope {
     id: u64,
     deadlines: Arc<ServerDeadlines>,
+    /// The wire query this lookup is currently resolving (starts at the
+    /// lookup's question and advances across CNAME hops).
+    query: Query,
     active_query: Option<Query>,
-    /// A server answered SERVFAIL on the current wire query, which went to the
-    /// next server.
-    server_failed: bool,
-    /// A server answered with a truncated TCP response on the current wire query.
-    tcp_truncated: bool,
-    /// A server failed with a transport error (not synthetic SERVFAIL) on the
-    /// current wire query.
-    transport_failed: bool,
 }
 
 tokio::task_local! {
@@ -402,20 +408,22 @@ tokio::task_local! {
 /// Run one resolver lookup with one deadline per server across all stages
 /// (UDP answer, TCP connect, and TCP answer).
 ///
-/// When no server answered and one answered SERVFAIL, Hickory's pool reports
-/// `NoConnections` (or `Truncated` after an earlier UDP truncation), which
-/// would rebuild the resolver or classify the failure as transport. Report the
-/// server's SERVFAIL instead, including for concurrent lookups sharing an
-/// in-flight CNAME wire query.
+/// When no server answered and the terminal server answered SERVFAIL, Hickory's
+/// pool reports `NoConnections`, `Truncated` (after an earlier UDP truncation),
+/// or `Timeout` (after an earlier server timed out), which would rebuild the
+/// resolver or classify the failure as transport/timeout. Report the server's
+/// SERVFAIL instead, keyed per wire query so concurrent lookups sharing an
+/// in-flight CNAME target agree without cross-talk from unrelated queries.
 pub(super) async fn with_server_deadlines<F>(
     deadlines: Arc<ServerDeadlines>,
+    question: Query,
     lookup: F,
 ) -> Result<Lookup, NetError>
 where
     F: Future<Output = Result<Lookup, NetError>>,
 {
     let id = deadlines.next_lookup_id();
-    let baseline = deadlines.outcome_counts();
+    deadlines.register_waiter(id, &question);
     // Declared before `lookup` so `lookup` (and any stage guard it owns) drops
     // before releasing this waiter from `deadlines`.
     let _release = DropGuard::new(deadlines.clone(), move |deadlines| {
@@ -426,36 +434,17 @@ where
             RefCell::new(PlainDnsLookupScope {
                 id,
                 deadlines: deadlines.clone(),
+                query: question,
                 active_query: None,
-                server_failed: false,
-                tcp_truncated: false,
-                transport_failed: false,
             }),
             async {
                 let result = lookup.await;
-                let (server_failed, tcp_truncated, transport_failed) = ACTIVE_PLAIN_DNS_LOOKUP
-                    .with(|scope| {
-                        let scope = scope.borrow();
-                        (
-                            scope.server_failed,
-                            scope.tcp_truncated,
-                            scope.transport_failed,
-                        )
-                    });
-                let after = deadlines.outcome_counts();
-                let shared_server_failed = !transport_failed
-                    && after.server_failures > baseline.server_failures
-                    && after.transport_failures == baseline.transport_failures;
-                let rewrite_to_servfail = match &result {
-                    Err(NetError::NoConnections) => server_failed || shared_server_failed,
-                    Err(NetError::Truncated) => {
-                        !tcp_truncated
-                            && (server_failed
-                                || (shared_server_failed
-                                    && after.tcp_truncations == baseline.tcp_truncations))
-                    }
-                    _ => false,
-                };
+                let rewrite_to_servfail = matches!(
+                    &result,
+                    Err(NetError::NoConnections | NetError::Truncated | NetError::Timeout)
+                ) && ACTIVE_PLAIN_DNS_LOOKUP.with(|scope| {
+                    deadlines.query_outcome(&scope.borrow().query) == QueryOutcome::ServerFailure
+                });
                 if rewrite_to_servfail {
                     Err(NetError::Dns(DnsError::ResponseCode(
                         ResponseCode::ServFail,
@@ -468,39 +457,11 @@ where
         .await
 }
 
-fn record_server_failure() {
+fn record_current_query_outcome(outcome: QueryOutcome) {
     let _ = ACTIVE_PLAIN_DNS_LOOKUP.try_with(|scope| {
-        let mut scope = scope.borrow_mut();
-        scope.server_failed = true;
-        scope.deadlines.record_server_failure();
-    });
-}
-
-fn record_tcp_truncation() {
-    let _ = ACTIVE_PLAIN_DNS_LOOKUP.try_with(|scope| {
-        let mut scope = scope.borrow_mut();
-        scope.tcp_truncated = true;
-        scope.deadlines.record_tcp_truncation();
-    });
-}
-
-fn record_transport_failure(error: &NetError) {
-    if !matches!(error, NetError::Io(_) | NetError::NoConnections) {
-        return;
-    }
-    let _ = ACTIVE_PLAIN_DNS_LOOKUP.try_with(|scope| {
-        let mut scope = scope.borrow_mut();
-        scope.transport_failed = true;
-        scope.deadlines.record_transport_failure();
-    });
-}
-
-fn reset_hop_outcome() {
-    let _ = ACTIVE_PLAIN_DNS_LOOKUP.try_with(|scope| {
-        let mut scope = scope.borrow_mut();
-        scope.server_failed = false;
-        scope.tcp_truncated = false;
-        scope.transport_failed = false;
+        let scope = scope.borrow();
+        let query = scope.active_query.as_ref().unwrap_or(&scope.query);
+        scope.deadlines.record_outcome(query, outcome);
     });
 }
 
@@ -532,36 +493,44 @@ fn set_active_plain_dns_query(query: Option<Query>) {
     });
 }
 
+fn set_plain_dns_query(query: Query, active: bool) {
+    let _ = ACTIVE_PLAIN_DNS_LOOKUP.try_with(|scope| {
+        let mut scope = scope.borrow_mut();
+        scope.active_query = active.then(|| query.clone());
+        scope.query = query;
+    });
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum QueryOutcome {
+    #[default]
+    None,
+    ServerFailure,
+    OtherFailure,
+}
+
 #[derive(Default)]
 struct QueryDeadlines {
     servers: HashMap<SocketAddr, tokio::time::Instant>,
-    /// Lookup scopes that have polled a stage of this wire query and have not
-    /// exited yet.
+    /// Lookup scopes waiting on this wire query (or its CNAME target) that have
+    /// not exited yet.
     waiters: HashSet<u64>,
     /// Live `new_connection` / `send` stage guards for this wire query, keeping
     /// the entry alive if its creating lookup is cancelled while another waiter
     /// still holds Hickory's shared lookup.
     active_stages: usize,
+    last_outcome: QueryOutcome,
+    next_query: Option<Query>,
 }
 
-#[derive(Clone, Copy)]
-struct OutcomeCounts {
-    server_failures: u64,
-    transport_failures: u64,
-    tcp_truncations: u64,
-}
-
-/// Per-server deadlines for in-flight plain-DNS wire queries on one resolver,
-/// keyed by `(query, server)` because Hickory's `NameServerPool` shares one
-/// in-flight wire query across concurrent waiters that may poll different
-/// stages on different tasks.
+/// Per-server deadlines and terminal failure outcomes for in-flight plain-DNS
+/// wire queries on one resolver, keyed by `Query` because Hickory's
+/// `NameServerPool` shares one in-flight wire query across concurrent waiters
+/// that may poll different stages on different tasks.
 #[derive(Default)]
 pub(super) struct ServerDeadlines {
     next_id: AtomicU64,
     queries: Mutex<HashMap<Query, QueryDeadlines>>,
-    server_failures: AtomicU64,
-    transport_failures: AtomicU64,
-    tcp_truncations: AtomicU64,
 }
 
 impl ServerDeadlines {
@@ -569,24 +538,47 @@ impl ServerDeadlines {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn outcome_counts(&self) -> OutcomeCounts {
-        OutcomeCounts {
-            server_failures: self.server_failures.load(Ordering::Acquire),
-            transport_failures: self.transport_failures.load(Ordering::Acquire),
-            tcp_truncations: self.tcp_truncations.load(Ordering::Acquire),
+    fn add_waiters(
+        queries: &mut HashMap<Query, QueryDeadlines>,
+        start: &Query,
+        waiters: impl IntoIterator<Item = u64> + Clone,
+    ) {
+        let mut current = start.clone();
+        for _ in 0..=16 {
+            let entry = queries.entry(current).or_default();
+            entry.waiters.extend(waiters.clone());
+            match &entry.next_query {
+                Some(next) => current = next.clone(),
+                None => break,
+            }
         }
     }
 
-    fn record_server_failure(&self) {
-        self.server_failures.fetch_add(1, Ordering::Release);
+    fn register_waiter(&self, lookup_id: u64, query: &Query) {
+        Self::add_waiters(&mut self.queries.lock(), query, [lookup_id]);
     }
 
-    fn record_transport_failure(&self) {
-        self.transport_failures.fetch_add(1, Ordering::Release);
+    fn record_outcome(&self, query: &Query, outcome: QueryOutcome) {
+        if let Some(entry) = self.queries.lock().get_mut(query) {
+            entry.last_outcome = outcome;
+        }
     }
 
-    fn record_tcp_truncation(&self) {
-        self.tcp_truncations.fetch_add(1, Ordering::Release);
+    fn query_outcome(&self, start: &Query) -> QueryOutcome {
+        let queries = self.queries.lock();
+        let mut current = start;
+        let mut outcome = QueryOutcome::None;
+        for _ in 0..=16 {
+            let Some(entry) = queries.get(current) else {
+                break;
+            };
+            outcome = entry.last_outcome;
+            match &entry.next_query {
+                Some(next) => current = next,
+                None => break,
+            }
+        }
+        outcome
     }
 
     fn acquire_stage(
@@ -604,9 +596,10 @@ impl ServerDeadlines {
             entry
                 .servers
                 .retain(|_, deadline| *deadline + timeout > now);
-            !entry.servers.is_empty() || entry.active_stages > 0
+            !entry.servers.is_empty() || !entry.waiters.is_empty() || entry.active_stages > 0
         });
         let entry = queries.entry(query.clone()).or_default();
+        entry.next_query = None;
         entry.waiters.insert(lookup_id);
         entry.active_stages += 1;
         *entry.servers.entry(server).or_insert_with(|| now + timeout)
@@ -627,14 +620,33 @@ impl ServerDeadlines {
         if let Some(entry) = queries.get_mut(query) {
             entry.active_stages = entry.active_stages.saturating_sub(1);
             entry.servers.remove(&server);
-            if entry.servers.is_empty() && entry.active_stages == 0 {
+            if entry.servers.is_empty() && entry.waiters.is_empty() && entry.active_stages == 0 {
                 queries.remove(query);
             }
         }
     }
 
-    fn clear_query(&self, query: &Query) {
-        self.queries.lock().remove(query);
+    fn finish_query(&self, query: &Query, next: Option<&Query>) {
+        let mut queries = self.queries.lock();
+        let waiters = if let Some(entry) = queries.get_mut(query) {
+            entry.active_stages = entry.active_stages.saturating_sub(1);
+            entry.servers.clear();
+            entry.last_outcome = QueryOutcome::None;
+            entry.next_query = next.cloned();
+            if next.is_some() && !entry.waiters.is_empty() {
+                Some(entry.waiters.iter().copied().collect::<Vec<_>>())
+            } else {
+                if entry.waiters.is_empty() && entry.active_stages == 0 {
+                    queries.remove(query);
+                }
+                None
+            }
+        } else {
+            None
+        };
+        if let (Some(next), Some(waiters)) = (next, waiters) {
+            Self::add_waiters(&mut queries, next, waiters);
+        }
     }
 
     fn release_lookup(&self, lookup_id: u64) {
@@ -644,6 +656,39 @@ impl ServerDeadlines {
             !entry.waiters.is_empty() || entry.active_stages > 0
         });
     }
+}
+
+/// Extract the follow-up query Hickory's `CachingClient` will issue when a
+/// response answers with a CNAME indirection rather than the requested type.
+fn cname_target(query: &Query, reply: &DnsResponse) -> Option<Query> {
+    if reply.response_code != ResponseCode::NoError
+        || query.query_type.is_any()
+        || query.query_type.is_cname()
+    {
+        return None;
+    }
+    let mut target = query.name();
+    let mut followed = false;
+    for record in &reply.answers {
+        if let RData::CNAME(CNAME(cname)) = &record.data
+            && &record.name == target
+        {
+            target = cname;
+            followed = true;
+        }
+    }
+    if !followed
+        || reply.all_sections().any(|r| {
+            r.dns_class == query.query_class
+                && r.record_type() == query.query_type
+                && (&r.name == target || &r.name == query.name())
+        })
+    {
+        return None;
+    }
+    let mut next = query.clone();
+    next.set_name(target.clone());
+    Some(next)
 }
 
 /// Clears a server's deadline on error or cancellation unless handed off to a
@@ -665,6 +710,10 @@ impl ServerDeadlineGuard {
         }
     }
 
+    fn record_outcome(&self, outcome: QueryOutcome) {
+        self.deadlines.record_outcome(&self.query, outcome);
+    }
+
     fn keep(&mut self) {
         if std::mem::replace(&mut self.armed, false) {
             self.deadlines
@@ -678,9 +727,9 @@ impl ServerDeadlineGuard {
         }
     }
 
-    fn clear_query(&mut self) {
+    fn finish_query(&mut self, next: Option<&Query>) {
         if std::mem::replace(&mut self.armed, false) {
-            self.deadlines.clear_query(&self.query);
+            self.deadlines.finish_query(&self.query, next);
         }
     }
 }
@@ -855,7 +904,7 @@ impl DnsHandle for LoggingDnsHandle {
         let query = request.queries.first().cloned();
         let query_type = query.as_ref().map(|query| query.query_type);
         if let Some(query) = &query {
-            set_active_plain_dns_query(Some(query.clone()));
+            set_plain_dns_query(query.clone(), true);
         }
         let (deadline, mut deadline_guard) = self.0.upstream.plain_dns_deadline(query);
         let mut timing = UpstreamTiming {
@@ -865,6 +914,7 @@ impl DnsHandle for LoggingDnsHandle {
         };
         if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
             if let Some(mut guard) = deadline_guard {
+                guard.record_outcome(QueryOutcome::OtherFailure);
                 guard.clear_server();
             }
             timing.record(ResponseOutcome::Timeout);
@@ -888,6 +938,7 @@ impl DnsHandle for LoggingDnsHandle {
                 self.0.exchange.lock().mark_failed();
             }
             if let Some(mut guard) = deadline_guard {
+                guard.record_outcome(QueryOutcome::OtherFailure);
                 guard.clear_server();
             }
             timing.recorded = true;
@@ -971,49 +1022,58 @@ impl DnsHandle for LoggingDnsHandle {
                 if protocol == Protocol::Udp {
                     connection.exchange.lock().mark_failed();
                 }
-                record_server_failure();
+                if let Some(guard) = &deadline_guard {
+                    guard.record_outcome(QueryOutcome::ServerFailure);
+                }
                 response = Some(Err(Failed {
                     error: server_failure(),
                     path: SendPath::ServerFailure,
                 }));
-            } else if plain_dns {
-                match &response {
-                    Some(Ok(reply)) if protocol == Protocol::Tcp && reply.truncation => {
-                        record_tcp_truncation();
-                    }
-                    Some(Ok(reply)) if !reply.truncation => {
-                        reset_hop_outcome();
-                    }
-                    Some(Err(Failed { error, .. })) => {
-                        record_transport_failure(error);
-                    }
-                    _ => {}
-                }
             }
             match &response {
-                Some(Ok(response)) if response.truncation && protocol == Protocol::Udp => {
+                Some(Ok(reply)) if reply.truncation && protocol == Protocol::Udp => {
                     if let Some(guard) = &mut deadline_guard {
+                        guard.record_outcome(QueryOutcome::OtherFailure);
                         guard.keep();
                         set_active_plain_dns_query(Some(guard.query.clone()));
                     }
                 }
-                Some(Ok(_)) => {
+                Some(Ok(reply)) if reply.truncation && protocol == Protocol::Tcp => {
                     if let Some(guard) = &mut deadline_guard {
-                        guard.clear_query();
+                        guard.record_outcome(QueryOutcome::OtherFailure);
+                        guard.clear_server();
                     }
                     set_active_plain_dns_query(None);
+                }
+                Some(Ok(reply)) => {
+                    let next = deadline_guard
+                        .as_ref()
+                        .and_then(|guard| cname_target(&guard.query, reply));
+                    if let Some(guard) = &mut deadline_guard {
+                        guard.finish_query(next.as_ref());
+                    }
+                    match next {
+                        Some(next) => set_plain_dns_query(next, false),
+                        None => set_active_plain_dns_query(None),
+                    }
                 }
                 Some(Err(Failed { error, .. }))
                     if matches!(error, NetError::Busy | NetError::QueryCaseMismatch)
                         || error.is_connection_closed() =>
                 {
                     if let Some(guard) = &mut deadline_guard {
+                        if !server_failed {
+                            guard.record_outcome(QueryOutcome::OtherFailure);
+                        }
                         guard.keep();
                         set_active_plain_dns_query(Some(guard.query.clone()));
                     }
                 }
                 Some(Err(_)) | None => {
                     if let Some(guard) = &mut deadline_guard {
+                        if !server_failed {
+                            guard.record_outcome(QueryOutcome::OtherFailure);
+                        }
                         guard.clear_server();
                         set_active_plain_dns_query(Some(guard.query.clone()));
                     }
