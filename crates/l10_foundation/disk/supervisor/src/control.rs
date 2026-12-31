@@ -650,8 +650,9 @@ pub enum ControlError {
     /// The socket was closed before a whole answer came.
     #[error("the socket was closed without an answer")]
     Closed,
-    /// The answer is longer than [`MAX_MESSAGE_BYTES`].
-    #[error("the answer is longer than {MAX_MESSAGE_BYTES} bytes")]
+    /// The request, which is then not sent, or the answer is longer than
+    /// [`MAX_MESSAGE_BYTES`].
+    #[error("a line of the call is longer than {MAX_MESSAGE_BYTES} bytes")]
     TooLarge,
     /// The answer is not a line of this protocol.
     #[error("the answer is malformed")]
@@ -897,6 +898,10 @@ enum AnsweredMerged {
 fn line(message: &impl Serialize) -> io::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(message)?;
     line.push(b'\n');
+    if line.len() > MAX_MESSAGE_BYTES {
+        let text = "the line is too long";
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, text));
+    }
     Ok(line)
 }
 

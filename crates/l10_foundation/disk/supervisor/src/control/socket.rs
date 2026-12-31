@@ -139,9 +139,12 @@ async fn exchange(
     limit: Duration,
 ) -> Result<Answer, ControlError> {
     let deadline = after(limit);
+    let line = encode_request(request.clone()).map_err(|error| match error.kind() {
+        io::ErrorKind::FileTooLarge => ControlError::TooLarge,
+        _ => ControlError::Io(error),
+    })?;
     let exchange = async {
         let mut stream = connect(socket, is_server, must_refuse).await?;
-        let line = encode_request(request.clone()).map_err(ControlError::Io)?;
         // The connect and its checks can take all of the limit in one poll.
         if expired(deadline) {
             return Err(ControlError::TimedOut);

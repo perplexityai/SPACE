@@ -1501,3 +1501,35 @@ fn a_request_with_a_file_name_that_leaves_the_folder_is_malformed() {
     let same = decode_request(&switch("data", "DATA", "merged"));
     assert_eq!(same, Err(Refusal::Malformed));
 }
+
+/// A line over the limit would only be refused by the other side.
+#[tokio::test]
+async fn a_line_over_the_limit_is_not_sent() {
+    let ask = |length: usize| SealHold {
+        seal: Uuid::from_u128(3),
+        write: Uuid::from_u128(1),
+        last: false,
+        merged: Some(SealMergedRun {
+            id: Uuid::from_u128(5),
+            file: "f".repeat(length),
+            run: Vec::new(),
+            size: 0,
+            below: Vec::new(),
+            meta_sha256: String::new(),
+            below_meta_sha256: Vec::new(),
+            stands_for: Vec::new(),
+        }),
+    };
+    let (_temp, socket, listener) = mute();
+    let got = SocketControl
+        .seal_hold(&socket, ask(MAX_MESSAGE_BYTES), SHORT)
+        .await;
+    assert!(matches!(got, Err(ControlError::TooLarge)), "{got:?}");
+    // The newline is a byte of the limit.
+    let bytes = encode_request(Request::SealHold(ask(1))).unwrap().len();
+    let most = MAX_MESSAGE_BYTES - bytes + 1;
+    let line = encode_request(Request::SealHold(ask(most))).unwrap();
+    assert_eq!(line.len(), MAX_MESSAGE_BYTES);
+    encode_request(Request::SealHold(ask(most + 1))).unwrap_err();
+    drop(listener);
+}
