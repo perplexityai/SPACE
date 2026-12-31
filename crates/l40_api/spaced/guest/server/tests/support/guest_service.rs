@@ -1,9 +1,15 @@
 use nix::unistd::{Uid, User};
 use pplx_space_guest_process::GuestUserName;
+use pplx_space_spaced_guest_protocol::proto::volumes::{
+    GetVolumeSlotRequest, GetVolumeSlotResponse, VolumeSlotContent,
+};
 use pplx_space_spaced_guest_server::{
     FilesystemExecutionMode, HostConnectorType, SpacedGuestService, SpacedGuestServiceConfig,
 };
 use pplx_space_spaced_protocol::proto::bridge_host::meta_server::{Meta, MetaServer};
+use pplx_space_spaced_protocol::proto::bridge_host::volume_slots_server::{
+    VolumeSlots, VolumeSlotsServer,
+};
 use pplx_space_spaced_protocol::proto::bridge_host::{
     RequestActiveForRequest, RequestActiveForResponse,
     RequestShutdownRequest as BridgeHostShutdownRequest, RequestShutdownResponse,
@@ -20,6 +26,7 @@ pub(crate) enum BridgeHostCall {
     Activity(SetActivityStateRequest),
     ActiveFor(RequestActiveForRequest),
     Shutdown(BridgeHostShutdownRequest),
+    VolumeSlot(GetVolumeSlotRequest),
 }
 
 type BridgeHostCalls = std::sync::Arc<std::sync::Mutex<Vec<BridgeHostCall>>>;
@@ -72,8 +79,51 @@ impl Meta for MockBridgeHost {
     }
 }
 
+/// What a mock bridge host holds in its volume slots. A slot that is not
+/// named holds nothing.
+pub(crate) type HostVolumeSlots =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, VolumeSlotContent>>>;
+
+struct MockVolumeSlots {
+    slots: HostVolumeSlots,
+    calls: BridgeHostCalls,
+}
+
+#[tonic::async_trait]
+impl VolumeSlots for MockVolumeSlots {
+    async fn get(
+        &self,
+        request: Request<GetVolumeSlotRequest>,
+    ) -> Result<Response<GetVolumeSlotResponse>, Status> {
+        let request = request.into_inner();
+        let content = self.slots.lock().unwrap().get(&request.slot).cloned();
+        self.calls
+            .lock()
+            .unwrap()
+            .push(BridgeHostCall::VolumeSlot(request));
+        Ok(Response::new(GetVolumeSlotResponse { content }))
+    }
+}
+
+/// A bridge host that cannot say what its volume slots hold, as a host from
+/// before that question.
 pub(crate) async fn start_mock_bridge_host(
     socket_path: std::path::PathBuf,
+) -> (tokio::task::JoinHandle<()>, BridgeHostCalls) {
+    start_mock_bridge_host_that_says(socket_path, None).await
+}
+
+/// A bridge host that also says what its volume slots hold.
+pub(crate) async fn start_mock_bridge_host_with_slots(
+    socket_path: std::path::PathBuf,
+    slots: HostVolumeSlots,
+) -> (tokio::task::JoinHandle<()>, BridgeHostCalls) {
+    start_mock_bridge_host_that_says(socket_path, Some(slots)).await
+}
+
+async fn start_mock_bridge_host_that_says(
+    socket_path: std::path::PathBuf,
+    slots: Option<HostVolumeSlots>,
 ) -> (tokio::task::JoinHandle<()>, BridgeHostCalls) {
     let listener = match UnixListener::bind(&socket_path) {
         Ok(listener) => listener,
@@ -84,9 +134,16 @@ pub(crate) async fn start_mock_bridge_host(
     };
     let calls = BridgeHostCalls::default();
     let mock = MockBridgeHost(calls.clone());
+    let volume_slots = slots.map(|slots| {
+        VolumeSlotsServer::new(MockVolumeSlots {
+            slots,
+            calls: calls.clone(),
+        })
+    });
     let task = tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
             .add_service(MetaServer::new(mock))
+            .add_optional_service(volume_slots)
             .serve_with_incoming(UnixListenerStream::new(listener))
             .await;
     });

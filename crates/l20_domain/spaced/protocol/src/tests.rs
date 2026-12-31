@@ -67,3 +67,13 @@ fn lifecycle_qualification_agrees_with_the_guest_operation_allowlist() {
         );
     }
 }
+
+/// A guest in a dormant snapshot asks a newer host what a volume slot holds,
+/// so the name it asks under cannot move.
+#[test]
+fn the_question_of_a_volume_slot_keeps_its_service_name() {
+    assert_eq!(
+        proto::bridge_host::volume_slots_server::SERVICE_NAME,
+        "space.spaced.bridge.host.v1.VolumeSlots"
+    );
+}

@@ -120,50 +120,92 @@ impl crate::proto::operations::ProcessExit {
 /// carries the reason under another code is not read as that reason.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VolumeFailure {
-    /// The request names no access, or one this guest does not know.
+    /// The request names no place to mount at, or more than the most one
+    /// request may name.
+    EntriesInvalid,
+    /// The entries are well formed, and this guest cannot mount them: it
+    /// mounts a volume only for writing.
+    EntriesUnsupported,
+    /// An entry names no access, or one this guest does not know.
     AccessInvalid,
     /// The mount path is not an absolute, bounded path free of `..`.
     PathInvalid,
     /// The mount path is the root, a protected path, or inside one.
     PathReserved,
+    /// A mount path of the request equals another of its paths, or is inside
+    /// one.
+    PathsOverlap,
     /// The subpath is not a relative, bounded path free of `..`.
     SubpathInvalid,
     /// The file-system UUID is missing, malformed or nil.
     FilesystemUuidInvalid,
+    /// The volume id is missing, too long, or not visible ASCII.
+    VolumeIdInvalid,
+    /// The counter is missing or zero.
+    CounterInvalid,
+    /// The host did not say what is in the slot. Nothing changed in the
+    /// guest; the same call may be sent again.
+    SlotUnconfirmed,
+    /// The host holds another volume or another counter in the slot than the
+    /// call names, or nothing. Nothing changed in the guest.
+    SlotMismatch,
+    /// The host holds the volume and the counter of the call in the slot and
+    /// says that the volume is leaving, so the guest does not mount it.
+    /// Nothing changed in the guest.
+    SlotLeaving,
     /// The mount path, or a part of it, exists and is not a directory.
     PathNotDirectory,
     /// The mount path is a directory that has entries.
     PathNotEmpty,
     /// Something else is already mounted at the mount path.
     PathIsMountPoint,
+    /// The volume is mounted in the guest already, and a path of the request
+    /// does not show it. Nothing changed in the guest.
+    PathsMismatch,
+    /// The subpath, or a part of it, is in the volume and is not a directory.
+    SubpathNotDirectory,
+    /// The guest has no account for its default user, so it cannot name the
+    /// owner of a new volume.
+    DefaultUserNotFound,
     /// The slot has no block device in this guest.
     DeviceNotFound,
     /// The slot's device does not carry the file system the request names.
     FilesystemMismatch,
-    /// The mount itself failed; nothing is left mounted.
+    /// The mount itself failed. What is left in the guest is in
+    /// [`VolumeMountAftermath`].
     MountFailed,
-    /// The slot's device is not mounted at the path.
-    NotMounted,
-    /// The mount is in use; it stays mounted.
+    /// A mount of the slot's device, or the device itself, is in use. The
+    /// volume stays in the guest; a mount of it may be gone.
     UnmountBusy,
-    /// The unmount failed for another reason; the mount may remain.
+    /// The unmount failed for another reason, or the guest could not tell
+    /// whether the device is free. A mount of the device may remain.
     UnmountFailed,
 }
 
 impl VolumeFailure {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 24] = [
+        Self::EntriesInvalid,
+        Self::EntriesUnsupported,
         Self::AccessInvalid,
         Self::PathInvalid,
         Self::PathReserved,
+        Self::PathsOverlap,
         Self::SubpathInvalid,
         Self::FilesystemUuidInvalid,
+        Self::VolumeIdInvalid,
+        Self::CounterInvalid,
+        Self::SlotUnconfirmed,
+        Self::SlotMismatch,
+        Self::SlotLeaving,
         Self::PathNotDirectory,
         Self::PathNotEmpty,
         Self::PathIsMountPoint,
+        Self::PathsMismatch,
+        Self::SubpathNotDirectory,
+        Self::DefaultUserNotFound,
         Self::DeviceNotFound,
         Self::FilesystemMismatch,
         Self::MountFailed,
-        Self::NotMounted,
         Self::UnmountBusy,
         Self::UnmountFailed,
     ];
@@ -171,38 +213,60 @@ impl VolumeFailure {
     /// The stable reason on the wire.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::EntriesInvalid => "volume-entries-invalid",
+            Self::EntriesUnsupported => "volume-entries-unsupported",
             Self::AccessInvalid => "volume-access-invalid",
             Self::PathInvalid => "volume-path-invalid",
             Self::PathReserved => "volume-path-reserved",
+            Self::PathsOverlap => "volume-paths-overlap",
             Self::SubpathInvalid => "volume-subpath-invalid",
             Self::FilesystemUuidInvalid => "volume-filesystem-uuid-invalid",
+            Self::VolumeIdInvalid => "volume-id-invalid",
+            Self::CounterInvalid => "volume-counter-invalid",
+            Self::SlotUnconfirmed => "volume-slot-unconfirmed",
+            Self::SlotMismatch => "volume-slot-mismatch",
+            Self::SlotLeaving => "volume-slot-leaving",
             Self::PathNotDirectory => "volume-path-not-directory",
             Self::PathNotEmpty => "volume-path-not-empty",
             Self::PathIsMountPoint => "volume-path-is-mount-point",
+            Self::PathsMismatch => "volume-paths-mismatch",
+            Self::SubpathNotDirectory => "volume-subpath-not-directory",
+            Self::DefaultUserNotFound => "volume-default-user-not-found",
             Self::DeviceNotFound => "volume-device-not-found",
             Self::FilesystemMismatch => "volume-filesystem-mismatch",
             Self::MountFailed => "volume-mount-failed",
-            Self::NotMounted => "volume-not-mounted",
             Self::UnmountBusy => "volume-unmount-busy",
             Self::UnmountFailed => "volume-unmount-failed",
         }
     }
 
-    /// A malformed request is INVALID_ARGUMENT, a guest state that refuses the
-    /// request is FAILED_PRECONDITION, and a failed system call is INTERNAL.
+    /// A request this guest cannot take is INVALID_ARGUMENT, a guest state that
+    /// refuses the request is FAILED_PRECONDITION, and a failed system call is
+    /// INTERNAL. A call the host did not confirm is ABORTED: it is the one
+    /// answer that asks for the same call again.
     pub fn code(self) -> Code {
         match self {
-            Self::AccessInvalid
+            Self::EntriesInvalid
+            | Self::EntriesUnsupported
+            | Self::AccessInvalid
             | Self::PathInvalid
             | Self::PathReserved
+            | Self::PathsOverlap
             | Self::SubpathInvalid
-            | Self::FilesystemUuidInvalid => Code::InvalidArgument,
-            Self::PathNotDirectory
+            | Self::FilesystemUuidInvalid
+            | Self::VolumeIdInvalid
+            | Self::CounterInvalid => Code::InvalidArgument,
+            Self::SlotUnconfirmed => Code::Aborted,
+            Self::SlotMismatch
+            | Self::SlotLeaving
+            | Self::PathNotDirectory
             | Self::PathNotEmpty
             | Self::PathIsMountPoint
+            | Self::PathsMismatch
+            | Self::SubpathNotDirectory
+            | Self::DefaultUserNotFound
             | Self::DeviceNotFound
             | Self::FilesystemMismatch
-            | Self::NotMounted
             | Self::UnmountBusy => Code::FailedPrecondition,
             Self::MountFailed | Self::UnmountFailed => Code::Internal,
         }
@@ -228,6 +292,58 @@ impl VolumeFailure {
         Self::ALL
             .into_iter()
             .find(|failure| failure.as_str() == reason && failure.code() == status.code())
+    }
+}
+
+/// Metadata key of a failed mount's answer to "was a path of the request
+/// bound?". Its value is `true` or `false`.
+pub const VOLUME_PATH_BOUND_METADATA_KEY: &str = "space-volume-path-bound";
+
+/// Metadata key of a failed mount's answer to "did the guest take back all it
+/// mounted?". Its value is `true` or `false`.
+pub const VOLUME_UNDO_COMPLETE_METADATA_KEY: &str = "space-volume-undo-complete";
+
+/// What a failed mount says it left in the guest. The two facts travel beside
+/// the reason, as metadata of the status.
+///
+/// `None` is "not known": the status does not carry the fact, or carries
+/// another word than `true` or `false`. It is never read as `false`, so a
+/// reader cannot take a silent guest for one that bound no path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VolumeMountAftermath {
+    /// Whether the guest made a path of the request a way to the disk.
+    pub path_bound: Option<bool>,
+    /// Whether no mount of the disk is left in the guest.
+    pub undo_complete: Option<bool>,
+}
+
+impl VolumeMountAftermath {
+    /// Writes each known fact on the status. A fact that is not known leaves
+    /// the status as it is.
+    pub fn write_to(self, status: &mut Status) {
+        for (key, fact) in [
+            (VOLUME_PATH_BOUND_METADATA_KEY, self.path_bound),
+            (VOLUME_UNDO_COMPLETE_METADATA_KEY, self.undo_complete),
+        ] {
+            if let Some(fact) = fact {
+                let word = if fact { "true" } else { "false" };
+                status
+                    .metadata_mut()
+                    .insert(key, MetadataValue::from_static(word));
+            }
+        }
+    }
+
+    pub fn from_status(status: &Status) -> Self {
+        let fact = |key| match status.metadata().get(key)?.to_str().ok()? {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        };
+        Self {
+            path_bound: fact(VOLUME_PATH_BOUND_METADATA_KEY),
+            undo_complete: fact(VOLUME_UNDO_COMPLETE_METADATA_KEY),
+        }
     }
 }
 

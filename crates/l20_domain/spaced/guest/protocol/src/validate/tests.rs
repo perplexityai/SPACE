@@ -100,15 +100,41 @@ fn duration_requires_presence() {
 }
 
 const FILESYSTEM_UUID: &str = "6f0a1c52-9d3e-4b7a-8c15-2e4d9b7f0a31";
+const VOLUME_ID: &str = "volume-a";
+const COUNTER: u64 = 7;
+
+/// The root of the volume at the path, for writing.
+fn entry(path: &str) -> VolumeMountEntry {
+    VolumeMountEntry {
+        path: path.to_string(),
+        subpath: None,
+        access: volumes::VolumeAccess::Write as i32,
+    }
+}
+
+fn subpath_entry(path: &str, subpath: &str) -> VolumeMountEntry {
+    VolumeMountEntry {
+        subpath: Some(subpath.to_string()),
+        ..entry(path)
+    }
+}
 
 fn mount_request() -> MountVolumeRequest {
+    mount_of(vec![entry("/data")])
+}
+
+fn mount_of(entries: Vec<VolumeMountEntry>) -> MountVolumeRequest {
     MountVolumeRequest {
         slot: 2,
-        path: "/data".to_string(),
-        access: volumes::VolumeAccess::Write as i32,
-        subpath: None,
         filesystem_uuid: FILESYSTEM_UUID.to_string(),
+        volume_id: VOLUME_ID.to_string(),
+        counter: COUNTER,
+        entries,
     }
+}
+
+fn check_of(entries: Vec<VolumeMountEntry>) -> CheckVolumeMountRequest {
+    CheckVolumeMountRequest { entries }
 }
 
 fn mount_refusal(request: MountVolumeRequest) -> (Option<VolumeFailure>, Status) {
@@ -118,85 +144,282 @@ fn mount_refusal(request: MountVolumeRequest) -> (Option<VolumeFailure>, Status)
 
 #[test]
 fn mount_request_becomes_a_checked_mount() {
-    let root = validate_mount_volume(mount_request()).unwrap();
-    assert_eq!(root.slot(), 2);
+    let mount = validate_mount_volume(mount_request()).unwrap();
+    assert_eq!(mount.slot(), 2);
+    assert_eq!(
+        mount.filesystem(),
+        uuid::Uuid::parse_str(FILESYSTEM_UUID).unwrap()
+    );
+    assert_eq!(mount.claim().volume_id(), VOLUME_ID);
+    assert_eq!(mount.claim().counter(), COUNTER);
+    let [root] = mount.places() else {
+        panic!("one entry is one place: {:?}", mount.places());
+    };
     assert_eq!(root.path().expose(), "/data");
     assert_eq!(root.access(), VolumeAccess::Write);
     assert_eq!(root.subpath(), None);
-    assert_eq!(
-        root.filesystem(),
-        uuid::Uuid::parse_str(FILESYSTEM_UUID).unwrap()
-    );
+}
 
-    let inner = validate_mount_volume(MountVolumeRequest {
-        path: "/data//cache/./".to_string(),
-        access: volumes::VolumeAccess::Read as i32,
-        subpath: Some("./models//v1/".to_string()),
-        ..mount_request()
-    })
+/// What a place says of its entry: the clean path, the clean subpath and the
+/// access, each entry its own, in the order of the request.
+fn places(places: &[VolumeMountPlace]) -> Vec<(&str, Option<&str>, VolumeAccess)> {
+    places
+        .iter()
+        .map(|place| {
+            (
+                place.path().expose(),
+                place.subpath().map(RelativeGuestPath::expose),
+                place.access(),
+            )
+        })
+        .collect()
+}
+
+/// The paths are not in sorted order, so a place that took the path, the
+/// subpath or the access of another entry shows.
+#[test]
+fn the_entries_of_a_request_become_its_places_in_their_order() {
+    let entries = vec![
+        entry("/work"),
+        VolumeMountEntry {
+            access: volumes::VolumeAccess::Read as i32,
+            ..subpath_entry("/data//cache/./", "./models//v1/")
+        },
+        subpath_entry("/home/user/models", "models/v2"),
+    ];
+    let expected = vec![
+        ("/work", None, VolumeAccess::Write),
+        ("/data/cache", Some("models/v1"), VolumeAccess::Read),
+        ("/home/user/models", Some("models/v2"), VolumeAccess::Write),
+    ];
+
+    let mount = validate_mount_volume(mount_of(entries.clone())).unwrap();
+    assert_eq!(places(mount.places()), expected);
+    let check = validate_check_volume_mount(check_of(entries)).unwrap();
+    assert_eq!(places(check.places()), expected);
+}
+
+/// The bounds are part of what a caller is told, by the comment of the wire
+/// message and by the words of the refusal, so the numbers stand here and
+/// not the constant.
+#[test]
+fn a_request_names_one_to_sixteen_entries() {
+    let entries = |count: usize| -> Vec<VolumeMountEntry> {
+        (0..count)
+            .map(|index| entry(&format!("/data/{index}")))
+            .collect()
+    };
+    for count in [1, 2, 16] {
+        let mount = validate_mount_volume(mount_of(entries(count))).unwrap();
+        assert_eq!(mount.places().len(), count);
+        let check = validate_check_volume_mount(check_of(entries(count))).unwrap();
+        assert_eq!(check.places().len(), count);
+    }
+    for count in [0, 17, 64] {
+        let (failure, mount) = mount_refusal(mount_of(entries(count)));
+        assert_eq!(failure, Some(VolumeFailure::EntriesInvalid), "{count}");
+        assert_eq!(mount.code(), tonic::Code::InvalidArgument, "{count}");
+        assert_eq!(
+            mount.message(),
+            "a volume is mounted at 1 to 16 paths",
+            "{count}"
+        );
+        let check = validate_check_volume_mount(check_of(entries(count))).expect_err("refused");
+        assert_eq!(
+            VolumeFailure::from_status(&check),
+            Some(VolumeFailure::EntriesInvalid),
+            "{count}"
+        );
+        assert_eq!(check.message(), mount.message(), "{count}");
+    }
+}
+
+/// Each row is two paths, given in both orders and with a third path between
+/// them, so the answer does not rest on where the two stand in the request.
+#[test]
+fn a_path_that_equals_another_or_is_inside_another_is_refused() {
+    let rows = [
+        ("equal", "/data", "/data"),
+        ("equal after cleaning", "/data", "/data/./"),
+        ("inside", "/data", "/data/cache"),
+        ("deep inside", "/data", "/data/a/b/c"),
+    ];
+    for (name, one, two) in rows {
+        for (first, last) in [(one, two), (two, one)] {
+            let entries = vec![entry(first), entry("/work"), entry(last)];
+            let (failure, mount) = mount_refusal(mount_of(entries.clone()));
+            assert_eq!(failure, Some(VolumeFailure::PathsOverlap), "{name}");
+            assert_eq!(mount.code(), tonic::Code::InvalidArgument, "{name}");
+            let check = validate_check_volume_mount(check_of(entries)).expect_err(name);
+            assert_eq!(
+                VolumeFailure::from_status(&check),
+                Some(VolumeFailure::PathsOverlap),
+                "{name}"
+            );
+            assert_eq!(check.message(), mount.message(), "{name}");
+        }
+    }
+}
+
+/// Paths are compared part by part: a path that only starts with the text of
+/// another, or differs in case, is beside it.
+#[test]
+fn paths_beside_each_other_are_accepted() {
+    let mount = validate_mount_volume(mount_of(vec![
+        entry("/data"),
+        entry("/database"),
+        entry("/Data"),
+        entry("/work/data"),
+        entry("/data-2/cache"),
+    ]))
     .unwrap();
-    assert_eq!(inner.path().expose(), "/data/cache");
-    assert_eq!(inner.access(), VolumeAccess::Read);
+    let paths: Vec<_> = mount
+        .places()
+        .iter()
+        .map(|place| place.path().expose())
+        .collect();
     assert_eq!(
-        inner.subpath().map(RelativeGuestPath::expose),
-        Some("models/v1")
+        paths,
+        ["/data", "/database", "/Data", "/work/data", "/data-2/cache"]
     );
+}
+
+/// Only the paths in the guest must be apart. Inside the volume, one
+/// directory may be mounted at two paths, the root may stand beside a
+/// directory, and a directory beside one inside it.
+#[test]
+fn one_part_of_the_volume_may_be_mounted_at_several_paths() {
+    let mount = validate_mount_volume(mount_of(vec![
+        subpath_entry("/one", "models"),
+        subpath_entry("/two", "models"),
+        entry("/all"),
+        entry("/all-again"),
+        subpath_entry("/inner", "models/v1"),
+    ]))
+    .unwrap();
+    assert_eq!(
+        places(mount.places()),
+        [
+            ("/one", Some("models"), VolumeAccess::Write),
+            ("/two", Some("models"), VolumeAccess::Write),
+            ("/all", None, VolumeAccess::Write),
+            ("/all-again", None, VolumeAccess::Write),
+            ("/inner", Some("models/v1"), VolumeAccess::Write),
+        ]
+    );
+}
+
+/// Each row spoils one field of the last of three entries. The request is
+/// refused as it is when the same field of its only entry is spoiled.
+#[test]
+fn a_bad_entry_is_refused_wherever_it_stands() {
+    use VolumeFailure::*;
+    type Change = fn(&mut VolumeMountEntry);
+    let rows: [(&str, Change, VolumeFailure); 6] = [
+        ("unspecified access", |e| e.access = 0, AccessInvalid),
+        ("unknown access", |e| e.access = 99, AccessInvalid),
+        ("relative path", |e| e.path = "data".into(), PathInvalid),
+        ("system tree", |e| e.path = "/etc".into(), PathReserved),
+        (
+            "parent subpath",
+            |e| e.subpath = Some("../models".into()),
+            SubpathInvalid,
+        ),
+        (
+            "empty subpath",
+            |e| e.subpath = Some(String::new()),
+            SubpathInvalid,
+        ),
+    ];
+    for (name, change, expected) in rows {
+        let mut entries = vec![entry("/work"), entry("/home/user/models"), entry("/data")];
+        change(&mut entries[2]);
+        let mut only = entry("/data");
+        change(&mut only);
+
+        let (failure, last) = mount_refusal(mount_of(entries.clone()));
+        let (_, alone) = mount_refusal(mount_of(vec![only]));
+        assert_eq!(failure, Some(expected), "{name}");
+        assert_eq!(last.code(), alone.code(), "{name}");
+        assert_eq!(last.message(), alone.message(), "{name}");
+
+        let check = validate_check_volume_mount(check_of(entries)).expect_err(name);
+        assert_eq!(VolumeFailure::from_status(&check), Some(expected), "{name}");
+        assert_eq!(check.message(), last.message(), "{name}");
+    }
 }
 
 #[test]
 fn mount_request_refusals_name_one_stable_reason() {
     use VolumeFailure::*;
     type Change = fn(&mut MountVolumeRequest);
-    let cases: [(&str, Change, VolumeFailure); 18] = [
-        ("unspecified access", |r| r.access = 0, AccessInvalid),
-        ("unknown access", |r| r.access = 99, AccessInvalid),
-        ("empty path", |r| r.path.clear(), PathInvalid),
-        ("relative path", |r| r.path = "data".into(), PathInvalid),
+    let cases: [(&str, Change, VolumeFailure); 25] = [
+        ("no entry", |r| r.entries.clear(), EntriesInvalid),
+        (
+            "unspecified access",
+            |r| r.entries[0].access = 0,
+            AccessInvalid,
+        ),
+        (
+            "unknown access",
+            |r| r.entries[0].access = 99,
+            AccessInvalid,
+        ),
+        ("empty path", |r| r.entries[0].path.clear(), PathInvalid),
+        (
+            "relative path",
+            |r| r.entries[0].path = "data".into(),
+            PathInvalid,
+        ),
         (
             "parent part",
-            |r| r.path = "/data/../etc".into(),
+            |r| r.entries[0].path = "/data/../etc".into(),
             PathInvalid,
         ),
         (
             "control character",
-            |r| r.path = "/da\nta".into(),
+            |r| r.entries[0].path = "/da\nta".into(),
             PathInvalid,
         ),
         (
             "path over the byte bound",
-            |r| r.path = format!("/{}", "a/".repeat(2048)),
+            |r| r.entries[0].path = format!("/{}", "a/".repeat(2048)),
             PathInvalid,
         ),
-        ("root", |r| r.path = "/".into(), PathReserved),
+        ("root", |r| r.entries[0].path = "/".into(), PathReserved),
         (
             "root after cleaning",
-            |r| r.path = "/./".into(),
+            |r| r.entries[0].path = "/./".into(),
             PathReserved,
         ),
-        ("system tree", |r| r.path = "/etc".into(), PathReserved),
+        (
+            "system tree",
+            |r| r.entries[0].path = "/etc".into(),
+            PathReserved,
+        ),
         (
             "inside a system tree",
-            |r| r.path = "/usr/local/data".into(),
+            |r| r.entries[0].path = "/usr/local/data".into(),
             PathReserved,
         ),
         (
             "kernel file system",
-            |r| r.path = "/proc/1".into(),
+            |r| r.entries[0].path = "/proc/1".into(),
             PathReserved,
         ),
         (
             "absolute subpath",
-            |r| r.subpath = Some("/models".into()),
+            |r| r.entries[0].subpath = Some("/models".into()),
             SubpathInvalid,
         ),
         (
             "parent subpath",
-            |r| r.subpath = Some("../models".into()),
+            |r| r.entries[0].subpath = Some("../models".into()),
             SubpathInvalid,
         ),
         (
             "empty subpath",
-            |r| r.subpath = Some(String::new()),
+            |r| r.entries[0].subpath = Some(String::new()),
             SubpathInvalid,
         ),
         (
@@ -214,6 +437,32 @@ fn mount_request_refusals_name_one_stable_reason() {
             |r| r.filesystem_uuid = uuid::Uuid::nil().to_string(),
             FilesystemUuidInvalid,
         ),
+        (
+            "missing volume id",
+            |r| r.volume_id.clear(),
+            VolumeIdInvalid,
+        ),
+        (
+            "volume id over the byte bound",
+            |r| r.volume_id = "a".repeat(129),
+            VolumeIdInvalid,
+        ),
+        (
+            "volume id with a space",
+            |r| r.volume_id = "volume a".into(),
+            VolumeIdInvalid,
+        ),
+        (
+            "volume id with a control character",
+            |r| r.volume_id = "volume\na".into(),
+            VolumeIdInvalid,
+        ),
+        (
+            "volume id outside ASCII",
+            |r| r.volume_id = "vol\u{fc}me".into(),
+            VolumeIdInvalid,
+        ),
+        ("zero counter", |r| r.counter = 0, CounterInvalid),
     ];
     for (name, change, expected) in cases {
         let mut request = mount_request();
@@ -225,26 +474,110 @@ fn mount_request_refusals_name_one_stable_reason() {
 }
 
 #[test]
-fn mount_paths_beside_a_protected_path_are_accepted() {
-    for path in ["/etcetera", "/home/user/etc", "/var/lib/data", "/Proc"] {
-        let mount = validate_mount_volume(MountVolumeRequest {
-            path: path.to_string(),
+fn a_file_system_uuid_in_any_form_but_the_canonical_one_is_refused() {
+    let canonical = uuid::Uuid::parse_str(FILESYSTEM_UUID).unwrap();
+    for (name, other) in [
+        ("upper case", FILESYSTEM_UUID.to_uppercase()),
+        (
+            "one upper-case letter",
+            FILESYSTEM_UUID.replacen('f', "F", 1),
+        ),
+        ("no hyphens", canonical.simple().to_string()),
+        ("braces", canonical.braced().to_string()),
+        ("urn", canonical.urn().to_string()),
+    ] {
+        // Each spelling names the same file system to a lenient parser.
+        assert_eq!(
+            uuid::Uuid::try_parse(&other).ok(),
+            Some(canonical),
+            "{name}"
+        );
+        let (failure, status) = mount_refusal(MountVolumeRequest {
+            filesystem_uuid: other,
             ..mount_request()
-        })
-        .unwrap();
-        assert_eq!(mount.path().expose(), path);
+        });
+        assert_eq!(
+            failure,
+            Some(VolumeFailure::FilesystemUuidInvalid),
+            "{name}"
+        );
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{name}");
+    }
+
+    let mount = validate_mount_volume(mount_request()).unwrap();
+    assert_eq!(mount.filesystem(), canonical);
+    assert_eq!(mount.filesystem().to_string(), FILESYSTEM_UUID);
+}
+
+#[test]
+fn the_longest_volume_id_and_the_largest_counter_pass() {
+    // The limit is part of what a caller is told, so the number stands here
+    // and not the constant.
+    let longest = "a".repeat(128);
+    let mount = validate_mount_volume(MountVolumeRequest {
+        volume_id: longest.clone(),
+        counter: u64::MAX,
+        ..mount_request()
+    })
+    .unwrap();
+    assert_eq!(mount.claim().volume_id(), longest);
+    assert_eq!(mount.claim().counter(), u64::MAX);
+}
+
+/// Each row has one bad path or subpath. The check refuses it with the
+/// reason, code and words a mount request with the same value gets.
+#[test]
+fn a_mount_check_refuses_a_path_and_a_subpath_as_a_mount_request_does() {
+    use VolumeFailure::*;
+    let rows: [(&str, &str, Option<&str>, VolumeFailure); 9] = [
+        ("empty path", "", None, PathInvalid),
+        ("relative path", "data", None, PathInvalid),
+        ("parent part", "/data/../etc", None, PathInvalid),
+        ("root", "/", None, PathReserved),
+        ("system tree", "/etc", None, PathReserved),
+        (
+            "inside a system tree",
+            "/usr/local/data",
+            None,
+            PathReserved,
+        ),
+        ("absolute subpath", "/data", Some("/models"), SubpathInvalid),
+        ("parent subpath", "/data", Some("../models"), SubpathInvalid),
+        ("empty subpath", "/data", Some(""), SubpathInvalid),
+    ];
+    for (name, path, subpath, expected) in rows {
+        let entries = vec![VolumeMountEntry {
+            subpath: subpath.map(str::to_string),
+            ..entry(path)
+        }];
+        let check = validate_check_volume_mount(check_of(entries.clone()))
+            .expect_err("check should be refused");
+        let (failure, mount) = mount_refusal(mount_of(entries));
+        assert_eq!(VolumeFailure::from_status(&check), Some(expected), "{name}");
+        assert_eq!(failure, Some(expected), "{name}");
+        assert_eq!(check.code(), mount.code(), "{name}");
+        assert_eq!(check.message(), mount.message(), "{name}");
     }
 }
 
 #[test]
+fn mount_paths_beside_a_protected_path_are_accepted() {
+    for path in ["/etcetera", "/home/user/etc", "/var/lib/data", "/Proc"] {
+        let mount = validate_mount_volume(mount_of(vec![entry(path)])).unwrap();
+        assert_eq!(mount.places()[0].path().expose(), path);
+    }
+}
+
+/// The protected path is the last of two entries, so the refusal does not
+/// rest on a request with one path.
+#[test]
 fn every_protected_path_refuses_itself_and_what_is_under_it() {
     for protected in PROTECTED_VOLUME_MOUNT_PATHS {
         for path in [protected.to_string(), format!("{protected}/volume")] {
-            let (failure, _) = mount_refusal(MountVolumeRequest {
-                path: path.clone(),
-                ..mount_request()
-            });
-            assert_eq!(failure, Some(VolumeFailure::PathReserved), "{path}");
+            for entries in [vec![entry(&path)], vec![entry("/data"), entry(&path)]] {
+                let (failure, _) = mount_refusal(mount_of(entries));
+                assert_eq!(failure, Some(VolumeFailure::PathReserved), "{path}");
+            }
         }
     }
 }
@@ -265,53 +598,88 @@ fn the_protected_paths_are_the_ones_written_in_this_test() {
 
 #[test]
 fn mount_refusals_do_not_repeat_guest_paths() {
-    for request in [
-        MountVolumeRequest {
-            path: "/customer-project/../etc".to_string(),
-            ..mount_request()
-        },
-        MountVolumeRequest {
-            path: "/etc/customer-project".to_string(),
-            ..mount_request()
-        },
-        MountVolumeRequest {
-            subpath: Some("../customer-project".to_string()),
-            ..mount_request()
-        },
+    for entries in [
+        vec![entry("/customer-project/../etc")],
+        vec![entry("/etc/customer-project")],
+        vec![subpath_entry("/data", "../customer-project")],
+        vec![
+            entry("/customer-project"),
+            entry("/customer-project/customer-project"),
+        ],
     ] {
-        let (_, status) = mount_refusal(request);
+        let (_, status) = mount_refusal(mount_of(entries));
         assert!(!status.message().contains("customer-project"));
+    }
+}
+
+fn unmount_request() -> UnmountVolumeRequest {
+    UnmountVolumeRequest {
+        slot: 3,
+        volume_id: VOLUME_ID.to_string(),
+        counter: COUNTER,
     }
 }
 
 #[test]
 fn unmount_request_becomes_a_checked_unmount() {
-    let unmount = validate_unmount_volume(UnmountVolumeRequest {
-        slot: 3,
-        path: "/data/cache/".to_string(),
-    })
-    .unwrap();
+    let unmount = validate_unmount_volume(unmount_request()).unwrap();
     assert_eq!(unmount.slot(), 3);
-    assert_eq!(unmount.path().expose(), "/data/cache");
+    assert_eq!(unmount.claim().volume_id(), VOLUME_ID);
+    assert_eq!(unmount.claim().counter(), COUNTER);
 }
 
+/// The volume id and the counter of an unmount are refused as those of a
+/// mount are, so the two calls name a volume in one way.
 #[test]
-fn unmount_request_refuses_a_path_no_volume_can_be_mounted_at() {
-    for (path, expected) in [
-        ("data", VolumeFailure::PathInvalid),
-        ("/data/..", VolumeFailure::PathInvalid),
-        ("/", VolumeFailure::PathReserved),
-        ("/proc", VolumeFailure::PathReserved),
-    ] {
-        let status = validate_unmount_volume(UnmountVolumeRequest {
-            slot: 3,
-            path: path.to_string(),
-        })
-        .expect_err(path);
+fn an_unmount_request_names_its_volume_and_counter_as_a_mount_does() {
+    use VolumeFailure::*;
+    type Change = fn(&mut String, &mut u64);
+    let rows: [(&str, Change, VolumeFailure); 4] = [
+        ("missing volume id", |id, _| id.clear(), VolumeIdInvalid),
+        (
+            "volume id over the byte bound",
+            |id, _| *id = "a".repeat(MAX_VOLUME_ID_BYTES + 1),
+            VolumeIdInvalid,
+        ),
+        (
+            "volume id with a space",
+            |id, _| *id = "volume a".into(),
+            VolumeIdInvalid,
+        ),
+        ("zero counter", |_, counter| *counter = 0, CounterInvalid),
+    ];
+    for (name, change, expected) in rows {
+        let mut unmount = unmount_request();
+        change(&mut unmount.volume_id, &mut unmount.counter);
+        let mut mount = mount_request();
+        change(&mut mount.volume_id, &mut mount.counter);
+
+        let unmount = validate_unmount_volume(unmount).expect_err(name);
+        let (failure, mount) = mount_refusal(mount);
+
         assert_eq!(
-            VolumeFailure::from_status(&status),
+            VolumeFailure::from_status(&unmount),
             Some(expected),
-            "{path}"
+            "{name}"
+        );
+        assert_eq!(failure, Some(expected), "{name}");
+        assert_eq!(unmount.code(), mount.code(), "{name}");
+        assert_eq!(unmount.message(), mount.message(), "{name}");
+    }
+}
+
+/// Each row is a subpath that is refused for another cause. The words are
+/// the same, so they say nothing of the subpath.
+#[test]
+fn every_refused_subpath_answers_the_same_words() {
+    for subpath in ["/models", "../models", "models/..", "", ".", "./", "a\nb"] {
+        let (failure, status) = mount_refusal(mount_of(vec![subpath_entry("/data", subpath)]));
+
+        assert_eq!(failure, Some(VolumeFailure::SubpathInvalid), "{subpath:?}");
+        assert_eq!(
+            status.message(),
+            "volume subpath must be relative, bounded, control-free, and traversal-free",
+            "{subpath:?}"
         );
     }
 }

@@ -75,6 +75,7 @@ tokio-vsock = { workspace = true, features = ["tonic014"] }
 tower = { workspace = true }
 
 # internal
+pplx-space-guest-capability = { workspace = true }
 pplx-space-guest-config = { workspace = true }
 pplx-space-guest-process = { workspace = true }
 pplx-space-pty = { workspace = true }
@@ -90,6 +91,7 @@ pplx-space-spaced-protocol = { workspace = true }
 pplx-space-spaced-client = { workspace = true }
 pplx-space-spaced-update = { workspace = true }
 pplx-space-spaced-guest-update = { workspace = true }
+pplx-space-spaced-guest-volume-mount = { workspace = true }
 pplx-space-test-hooks = { workspace = true, optional = true }
 
 [dev-dependencies]
