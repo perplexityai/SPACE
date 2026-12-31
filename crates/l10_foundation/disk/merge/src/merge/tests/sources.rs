@@ -88,17 +88,17 @@ async fn the_mappings_and_the_digest_reach_the_build_request() {
     list[3].file = None;
     let mut v = Volume::new(list);
     let run = request(&v.decide().unwrap()).run;
-    let got: Vec<(u64, Option<String>)> = run
+    let got: Vec<(Option<u64>, Option<String>)> = run
         .iter()
         .map(|layer| (layer.mappings, layer.digest.clone()))
         .collect();
     assert_eq!(
         got,
         [
-            (101, Some(digest_of(id(2)))),
-            (102, Some(digest_of(id(3)))),
-            (103, Some(digest_of(id(4)))),
-            (104, Some(digest_of(id(5)))),
+            (Some(101), Some(digest_of(id(2)))),
+            (Some(102), Some(digest_of(id(3)))),
+            (Some(103), Some(digest_of(id(4)))),
+            (Some(104), Some(digest_of(id(5)))),
         ]
     );
 }

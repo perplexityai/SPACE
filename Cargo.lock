@@ -6906,8 +6906,13 @@ dependencies = [
 name = "pplx-space-disk-merge"
 version = "0.8.4"
 dependencies = [
+ "async-trait",
+ "bytes",
  "hex",
+ "nix 0.31.3",
  "pplx-space-atomic-file",
+ "pplx-space-disk-engine",
+ "pplx-space-disk-pieces",
  "pplx-space-test-env",
  "rustix",
  "serde",
@@ -6917,6 +6922,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "uuid",
+ "zerocopy",
 ]
 
 [[package]]

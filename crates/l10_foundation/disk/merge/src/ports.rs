@@ -12,10 +12,11 @@ pub struct SourceLayer {
     pub id: Uuid,
     /// Bytes of the layer's file.
     pub size: u64,
-    /// Mappings in the layer's index, as the caller read them.
-    pub mappings: u64,
+    /// Mappings in the layer's index, as the caller read them, if known.
+    pub mappings: Option<u64>,
     /// SHA-256 of the whole layer file as the store's row has it, 64
-    /// lower-case hex characters, if the row has one.
+    /// lower-case hex characters, if the row has one: of the whole file, or of
+    /// its piece list.
     pub digest: Option<String>,
     /// Plain name of the file in the volume's directory, if there is one.
     pub file: Option<String>,
@@ -33,9 +34,17 @@ pub struct BuildRequest {
     pub file: String,
     /// The layer just under the run, if there is one.
     pub under: Option<Uuid>,
+    /// The ids that the layer under the run answers to besides its own.
+    pub under_stands_for: Vec<Uuid>,
+    /// The ids that the merged layer answers to: the newest layer of the run,
+    /// then those that one answered to.
+    pub stands_for: Vec<Uuid>,
     /// Set when the run is merged for its mappings. The helper then writes no
     /// file unless [`crate::gains_enough`] says so of the plan.
     pub least_gain: Option<LeastGain>,
+    /// Name the merged layer by the SHA-256 of its piece list instead of that
+    /// of the whole file.
+    pub name_by_piece_list: bool,
 }
 
 /// What a merged layer must gain to be built.
@@ -49,11 +58,18 @@ pub struct LeastGain {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildOutcome {
+    /// The run can never be merged: a layer has a virtual size of 0, or the
+    /// sizes differ. The job counts it as a failed try.
+    Unmergeable { reason: String },
+    /// The disk could not hold space for the merged file, so nothing was
+    /// written. The try failed, as with [`Self::Failed`].
+    NoRoom { reason: String },
     /// The file is in place under its name and equals the run.
     Built {
         size: u64,
-        /// SHA-256 of the whole merged file as 64 lower-case hex characters,
-        /// as the helper gave it. Another form counts as a failed try. This
+        /// The SHA-256 that names the merged layer, as
+        /// [`BuildRequest::name_by_piece_list`] asked, as 64 lower-case hex
+        /// characters. Another form counts as a failed try. This
         /// crate does not check the value.
         digest: String,
     },

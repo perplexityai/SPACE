@@ -3,19 +3,22 @@
 //! the bytes of the run joined.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
+use pplx_space_disk_pieces::PieceList;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::{
     BuildOutcome, BuildRequest, EXIT_BAD_REQUEST, EXIT_BUILT, EXIT_FAILED, EXIT_LOW_GAIN,
-    EXIT_MISMATCH, HelperError, JOB_FILE, LayerFiles, LeastGain, MAX_LAYERS, SourceLayer,
-    build_outcome, merged_file_name, read_request, run_helper, write_request,
+    EXIT_MISMATCH, EXIT_NO_ROOM, EXIT_UNMERGEABLE, HeldBuild, HelperError, JOB_FILE, LayerFiles,
+    LeastGain, MAX_LAYERS, MergedIds, SourceLayer, build_outcome, merged_file_name, output_bound,
+    read_request, run_helper, write_request,
 };
 
 const OLDER: &[u8] = b"older layer;";
@@ -31,6 +34,15 @@ fn id(n: u128) -> Uuid {
 
 fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The SHA-256 of the piece list of `bytes`.
+fn root(bytes: &[u8]) -> String {
+    let list = PieceList::read_layer(bytes).unwrap();
+    list.root()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -53,6 +65,11 @@ struct Files {
     wrong_byte: bool,
     /// The build makes its target a link to `/dev/null`, which takes no sync.
     unsyncable: bool,
+    /// What the layers say their virtual sizes are, in the order asked.
+    virtual_sizes: Vec<u64>,
+    asked: Cell<usize>,
+    no_room: bool,
+    held: Cell<u64>,
     digests: Cell<u32>,
     builds: Cell<u32>,
 }
@@ -92,18 +109,35 @@ impl LayerFiles for Files {
         Ok(sha(&joined(std::slice::from_ref(source))?))
     }
 
+    fn list_sha256(&self, source: &PathBuf) -> Result<Option<String>, String> {
+        Ok(Some(root(&joined(std::slice::from_ref(source))?)))
+    }
+
+    fn virtual_size(&self, _source: &PathBuf) -> Result<Option<u64>, String> {
+        let asked = self.asked.replace(self.asked.get() + 1);
+        Ok(self.virtual_sizes.get(asked).copied())
+    }
+
+    fn build_held(
+        &self,
+        run: &[PathBuf],
+        target: &Path,
+        named: &MergedIds<'_>,
+        hold: u64,
+    ) -> Result<HeldBuild, String> {
+        self.held.set(hold);
+        if self.no_room {
+            return Ok(HeldBuild::NoRoom);
+        }
+        self.build(run, target, named).map(|()| HeldBuild::Built)
+    }
+
     fn plan(&self, _run: &[PathBuf]) -> Result<u64, String> {
         self.check(At::Plan)?;
         Ok(self.mappings)
     }
 
-    fn build(
-        &self,
-        run: &[PathBuf],
-        target: &Path,
-        _merged: Uuid,
-        _under: Option<Uuid>,
-    ) -> Result<(), String> {
+    fn build(&self, run: &[PathBuf], target: &Path, _named: &MergedIds<'_>) -> Result<(), String> {
         self.builds.set(self.builds.get() + 1);
         if self.unsyncable {
             return symlink("/dev/null", target).map_err(|error| error.to_string());
@@ -145,7 +179,7 @@ fn source(n: u128, file: Option<&str>, key: Option<&str>, bytes: &[u8]) -> Sourc
     SourceLayer {
         id: id(n),
         size: bytes.len() as u64,
-        mappings: 50,
+        mappings: Some(50),
         digest: Some(sha(bytes)),
         file: file.map(str::to_owned),
         key: key.map(str::to_owned),
@@ -159,6 +193,8 @@ impl Case {
         fs::write(directory.path().join("1.layer"), OLDER).unwrap();
         fs::write(store.path().join("key-2"), NEWER).unwrap();
         let request = BuildRequest {
+            under_stands_for: Vec::new(),
+            stands_for: vec![id(2)],
             directory: directory.path().to_owned(),
             run: vec![
                 source(1, Some("1.layer"), None, OLDER),
@@ -168,6 +204,7 @@ impl Case {
             file: MERGED.to_owned(),
             under: Some(id(8)),
             least_gain: None,
+            name_by_piece_list: false,
         };
         let files = Files {
             store: store.path().to_owned(),
@@ -176,6 +213,10 @@ impl Case {
             differs: false,
             wrong_byte: false,
             unsyncable: false,
+            virtual_sizes: Vec::new(),
+            asked: Cell::new(0),
+            no_room: false,
+            held: Cell::new(0),
             digests: Cell::new(0),
             builds: Cell::new(0),
         };
@@ -276,10 +317,7 @@ fn a_file_that_cannot_be_synced_is_not_put_in_place() {
     let mut case = Case::new();
     case.files.unsyncable = true;
     let reason = case.reason();
-    assert!(
-        reason.contains("cannot read the merged file back"),
-        "{reason}"
-    );
+    assert!(reason.contains("cannot sync the merged file"), "{reason}");
 }
 
 // Root opens a directory whatever its mode says, so run it by name as an
@@ -396,6 +434,38 @@ fn a_difference_removes_the_new_file_and_an_older_one() {
     }
 }
 
+/// A volume may be served from its directory while the helper runs.
+#[test]
+fn only_the_new_file_and_its_temporary_one_are_touched() {
+    for (differs, code) in [(false, EXIT_BUILT), (true, EXIT_MISMATCH)] {
+        let mut case = Case::new();
+        case.files.differs = differs;
+        for name in [
+            "write.data",
+            "write.index",
+            "merge-other.layer",
+            "merge-other.layer.tmp",
+        ] {
+            fs::write(case.path(name), name).unwrap();
+        }
+        let others = || {
+            let mut found = BTreeMap::new();
+            for entry in fs::read_dir(case.directory.path()).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                if name != MERGED && name != MERGED_TMP {
+                    let inode = entry.metadata().unwrap().ino();
+                    found.insert(name, (inode, fs::read(entry.path()).unwrap()));
+                }
+            }
+            found
+        };
+        let before = others();
+        assert_eq!(case.run().0, code);
+        assert_eq!(others(), before);
+    }
+}
+
 #[test]
 fn a_plan_that_gains_too_little_writes_no_file() {
     // Ten per cent fewer than 100 is 90 or fewer.
@@ -441,6 +511,27 @@ fn a_layer_from_the_store_must_have_its_digest() {
 }
 
 #[test]
+fn a_layer_from_the_store_may_be_named_by_its_piece_list() {
+    let mut case = Case::new();
+    case.request.run[1].digest = Some(root(NEWER));
+    case.assert_built();
+}
+
+#[test]
+fn the_merged_layer_is_named_by_its_piece_list_when_asked() {
+    let mut case = Case::new();
+    case.request.name_by_piece_list = true;
+    let (code, answer) = case.run();
+    assert_eq!(
+        build_outcome(Some(code), &answer),
+        BuildOutcome::Built {
+            size: JOINED.len() as u64,
+            digest: root(JOINED),
+        }
+    );
+}
+
+#[test]
 fn a_file_of_the_node_must_have_its_digest() {
     let case = Case::new();
     case.assert_built();
@@ -456,6 +547,7 @@ fn a_file_of_the_node_must_have_its_digest() {
 #[test]
 fn a_request_reads_back_as_written() {
     let mut request = Case::new().request;
+    request.name_by_piece_list = true;
     request.least_gain = Some(LeastGain {
         run_mappings: 100,
         per_cent: 100,
@@ -611,8 +703,8 @@ fn a_bad_request_is_refused_by_the_read_and_by_the_run() {
 fn mappings_that_sum_past_a_u64_are_refused_before_any_file_is_touched() {
     let mut case = Case::new();
     fs::write(case.path(MERGED_TMP), b"left over").unwrap();
-    case.request.run[0].mappings = u64::MAX;
-    case.request.run[1].mappings = 1;
+    case.request.run[0].mappings = Some(u64::MAX);
+    case.request.run[1].mappings = Some(1);
 
     let (code, answer) = case.run();
 
@@ -630,8 +722,8 @@ fn mappings_that_sum_past_a_u64_are_refused_before_any_file_is_touched() {
 fn a_gain_with_another_sum_than_the_run_is_refused_before_any_file_is_touched() {
     let mut case = Case::new();
     fs::write(case.path(MERGED_TMP), b"left over").unwrap();
-    assert_eq!(case.request.run[0].mappings, 50);
-    assert_eq!(case.request.run[1].mappings, 50);
+    assert_eq!(case.request.run[0].mappings, Some(50));
+    assert_eq!(case.request.run[1].mappings, Some(50));
     // Above the sum of 100, and below it.
     for run_mappings in [1000, 99] {
         case.request.least_gain = Some(LeastGain {
@@ -653,10 +745,28 @@ fn a_gain_with_another_sum_than_the_run_is_refused_before_any_file_is_touched() 
 }
 
 #[test]
+fn unknown_mappings_cross_the_request_and_allow_no_gain() {
+    let mut case = Case::new();
+    case.request.run[0].mappings = None;
+    let mut wire = Vec::new();
+    write_request(&case.request, &mut wire).unwrap();
+    assert_eq!(read_request(&mut wire.as_slice()).unwrap(), case.request);
+    case.assert_built();
+
+    case.request.least_gain = Some(LeastGain {
+        run_mappings: 50,
+        per_cent: 10,
+    });
+    let mut wire = Vec::new();
+    write_request(&case.request, &mut wire).unwrap();
+    assert!(refused(&wire).contains("least_gain: "));
+}
+
+#[test]
 fn mappings_that_sum_to_the_largest_u64_are_accepted() {
     let mut case = Case::new();
-    case.request.run[0].mappings = u64::MAX - 1;
-    case.request.run[1].mappings = 1;
+    case.request.run[0].mappings = Some(u64::MAX - 1);
+    case.request.run[1].mappings = Some(1);
     case.request.least_gain = Some(LeastGain {
         run_mappings: u64::MAX,
         per_cent: 10,
@@ -803,7 +913,7 @@ fn a_reason_is_one_short_line() {
         fn plan(&self, _: &[()]) -> Result<u64, String> {
             Err(String::new())
         }
-        fn build(&self, _: &[()], _: &Path, _: Uuid, _: Option<Uuid>) -> Result<(), String> {
+        fn build(&self, _: &[()], _: &Path, _: &MergedIds<'_>) -> Result<(), String> {
             Err(String::new())
         }
         fn equals_run(&self, _: &[()], _: &Path) -> Result<bool, String> {
@@ -838,5 +948,57 @@ fn an_answer_that_cannot_be_written_is_a_failure() {
     assert_eq!(
         run_helper(&case.request, &case.files, &mut Closed),
         EXIT_FAILED
+    );
+}
+
+#[test]
+fn a_run_that_can_never_be_merged_is_answered_as_such() {
+    for sizes in [[512, 1024], [0, 0]] {
+        let mut case = Case::new();
+        case.files.virtual_sizes = sizes.to_vec();
+        let mut answer = Vec::new();
+
+        let code = run_helper(&case.request, &case.files, &mut answer);
+
+        assert_eq!(code, EXIT_UNMERGEABLE, "{sizes:?}");
+        assert_eq!(case.files.builds.get(), 0);
+        assert_eq!(case.leftovers(), (None, false));
+        let outcome = build_outcome(Some(code), &answer);
+        assert!(
+            matches!(&outcome, BuildOutcome::Unmergeable { reason } if reason.contains("virtual size")),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn the_build_holds_the_bound_of_the_merged_file_or_says_no_room() {
+    // The files of the two layers, 16 bytes for each of 50 mappings of each,
+    // and 64 KiB. A layer of unknown mappings counts its file twice.
+    let (older, newer) = (OLDER.len() as u64, NEWER.len() as u64);
+    for (mappings, index) in [(Some(50), 800), (None, older)] {
+        let mut case = Case::new();
+        case.request.run[0].mappings = mappings;
+        let mut answer = Vec::new();
+        assert_eq!(
+            run_helper(&case.request, &case.files, &mut answer),
+            EXIT_BUILT
+        );
+        let newer_index = 800;
+        let held = older + index + newer + newer_index + (64 << 10);
+        assert_eq!(case.files.held.get(), held, "{mappings:?}");
+        assert_eq!(output_bound(&case.request.run), held, "{mappings:?}");
+    }
+
+    let mut case = Case::new();
+    case.files.no_room = true;
+    let mut answer = Vec::new();
+    let code = run_helper(&case.request, &case.files, &mut answer);
+    assert_eq!(code, EXIT_NO_ROOM);
+    assert_eq!(case.leftovers(), (None, false));
+    let outcome = build_outcome(Some(code), &answer);
+    assert!(
+        matches!(outcome, BuildOutcome::NoRoom { .. }),
+        "{outcome:?}"
     );
 }
