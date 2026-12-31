@@ -210,11 +210,14 @@ Manager and Template Manager, every shim and node-ctl that sends to them, and
 every `space-api` replica that adopts warm-pool slots, canaries and new
 capacity included, runs a release that supports the guarded methods and
 warm-pool `space.pplx.net/template-network-policy` annotations. A sender passes
-a policy that carries a reference through those methods only. Upgrading worker
-shims and adopting `space-api` replicas before `space-cluster-controller` emits
-annotated warm-pool slots ensures shims recognize the slot's template-policy
-annotation and adopting APIs clear or replace all five annotations on adoption
-instead of leaving an earlier template reference on an adopted Pod.
+a policy that carries a reference through those methods only. Upgrade worker
+shims before deploying adopting `space-api` replicas, and upgrade both before
+`space-cluster-controller` emits annotated warm-pool slots: when emission is
+already on, an upgraded `space-api` writes
+`space.pplx.net/template-network-policy` on adopted inheriting Pods before the
+controller emits new slots, so shims must already recognize that annotation and
+adopting APIs must clear or replace all five annotations on adoption instead of
+leaving an earlier template reference on an adopted Pod.
 
 A sandbox Pod is annotated when it is built, and its shim sends that reference
 on each `Create` or `Start`. Sandbox Manager starts the sandbox when the
@@ -229,10 +232,16 @@ stays unfinished.
 Rollback: turn the setting off and restart the three processes. Pods built
 from then on carry a reference only for a policy with egress forward rules.
 Existing Pods, warm-pool Pods built or adopted while it was on included, keep
-their annotations. Before rolling Sandbox Manager, a shim, or `space-api` back
-to a release without the guarded methods or warm-pool template-policy
-annotations, drain or rebuild warm-pool slots and Pods that carry those
-annotations.
+their annotations. For templates whose policy has egress forward rules,
+`space-cluster-controller` still writes `space.pplx.net/template-network-policy`
+on warm-pool slots even with the setting off; disable those templates' rolling
+policies and then their pool configs before draining annotated slots and Pods,
+and keep those pools disabled until compatible shims and `space-api` replicas
+are restored or `space-cluster-controller` runs a release that does not write
+`space.pplx.net/template-network-policy`. Before rolling Sandbox Manager, a
+shim, or `space-api` back to a release without the guarded methods or warm-pool
+template-policy annotations, drain or rebuild warm-pool slots and Pods that
+carry those annotations.
 
 ### Requiring guarded cluster policy writes
 

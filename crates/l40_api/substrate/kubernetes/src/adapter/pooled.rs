@@ -562,22 +562,21 @@ impl KubernetesSubstrate {
         // was built with are cleared, so a future shim Create sees nil
         // NetworkPolicy and sbx-mgr inherits the template default.
         //
-        // For a Pod that carries (or, on a cache miss, may carry) pre-built
-        // slot policy annotations, await the UID-fenced patch with retries on
-        // transient apiserver errors and roll back the adoption if it cannot
-        // be confirmed, so a stale template reference cannot remain on a Pod
-        // whose sandbox moved to an override or cleared its reference. For a
-        // Pod known from cache to carry no policy annotations, the patch stays
-        // best-effort. The patch names the claimed Pod's UID, so it changes no
-        // other Pod; a claim without one sends none.
+        // For a Pod that carries (or, on a cache miss or UID mismatch, may
+        // carry) policy annotations, or when keeping a newer cluster override,
+        // await the UID-fenced patch (retrying only 429 throttling) and roll
+        // back the adoption if it cannot be confirmed. For an exact-UID cached
+        // Pod known to carry no policy annotations on a normal apply, the patch
+        // stays best-effort. The patch names the claimed Pod's UID, so it
+        // changes no other Pod; a claim without one sends none.
         let is_override = keeps_newer_override || override_policy.is_some();
         let written = adopted_network_policy_annotations(
             is_override,
             installed_reference.as_ref(),
             &set_policy_response,
         );
-        let annotations =
-            written.and_then(|reference| match serde_json::to_string(installed_policy) {
+        let annotations = written
+            .map(|reference| match serde_json::to_string(installed_policy) {
                 Err(err) => {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
@@ -585,17 +584,22 @@ impl KubernetesSubstrate {
                         %err,
                         "pool adoption: failed to serialize network policy for pod annotation"
                     );
-                    None
+                    Err(ControllerError::service_unavailable(
+                        "pooled sandbox network policy could not be encoded for pod annotation; rolling back",
+                    ))
                 }
                 Ok(policy_json) if ensure_network_policy_annotation_size(&policy_json).is_err() => {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
                         pod_name = %claim.pod_name,
-                        "pool adoption: network policy too large for pod annotation, skipping"
+                        bytes = policy_json.len(),
+                        "pool adoption: network policy exceeds pod annotation size limit"
                     );
-                    None
+                    Err(ControllerError::service_unavailable(
+                        "pooled sandbox network policy exceeds pod annotation size limit; rolling back",
+                    ))
                 }
-                Ok(policy_json) => Some(AdoptedPolicyAnnotations {
+                Ok(policy_json) => Ok(AdoptedPolicyAnnotations {
                     policy_json,
                     inherited: !is_override,
                     generation: if keeps_newer_override {
@@ -612,41 +616,42 @@ impl KubernetesSubstrate {
                     },
                     reference,
                 }),
+            })
+            .transpose()?;
+        if let Some(pod_uid) = claim.pod_uid.as_ref() {
+            // A pod the cache doesn't hold, or whose cached UID differs from
+            // the claimed Pod's UID, may carry policy annotations.
+            let may_be_annotated = self.lookup_sandbox_pod(&claim.pod_name).is_none_or(|pod| {
+                pod.uid() != Some(pod_uid.as_str()) || pod.has_network_policy_annotations()
             });
-        // A pod the cache doesn't hold may have been built with annotations.
-        let may_be_annotated = self.lookup_sandbox_pod(&claim.pod_name).is_none_or(|pod| {
-            pod.annotation(SandboxPodKey::ExpectedNetworkPolicyRef)
-                .is_some()
-                || pod
-                    .annotation(SandboxPodKey::TemplateNetworkPolicy)
-                    .is_some()
-        });
-        if let Some(pod_uid) = claim.pod_uid.as_ref()
-            && (annotations.is_some() || may_be_annotated)
-        {
-            use kube::api::{Patch, PatchParams};
-            let patch = adopted_network_policy_patch(pod_uid, annotations);
-            let pods: Api<Pod> =
-                Api::namespaced(self.k8s.client.clone(), &self.k8s.sandbox_namespace);
-            if may_be_annotated {
-                self.patch_adopted_pod_network_policy_annotations(&pods, claim, sandbox_id, &patch)
+            let must_await_patch = may_be_annotated || keeps_newer_override;
+            if annotations.is_some() || must_await_patch {
+                use kube::api::{Patch, PatchParams};
+                let patch = adopted_network_policy_patch(pod_uid, annotations);
+                let pods: Api<Pod> =
+                    Api::namespaced(self.k8s.client.clone(), &self.k8s.sandbox_namespace);
+                if must_await_patch {
+                    self.patch_adopted_pod_network_policy_annotations(
+                        &pods, claim, sandbox_id, &patch,
+                    )
                     .await?;
-            } else {
-                let pod_name = claim.pod_name.clone();
-                let sandbox_id_bg = sandbox_id;
-                tokio::spawn(async move {
-                    if let Err(err) = pods
-                        .patch(&pod_name, &PatchParams::default(), &Patch::Merge(&patch))
-                        .await
-                    {
-                        tracing::warn!(
-                            sandbox_id = %sandbox_id_bg,
-                            pod_name = %pod_name,
-                            %err,
-                            "pool adoption: failed to update pod network policy annotation"
-                        );
-                    }
-                });
+                } else {
+                    let pod_name = claim.pod_name.clone();
+                    let sandbox_id_bg = sandbox_id;
+                    tokio::spawn(async move {
+                        if let Err(err) = pods
+                            .patch(&pod_name, &PatchParams::default(), &Patch::Merge(&patch))
+                            .await
+                        {
+                            tracing::warn!(
+                                sandbox_id = %sandbox_id_bg,
+                                pod_name = %pod_name,
+                                %err,
+                                "pool adoption: failed to update pod network policy annotation"
+                            );
+                        }
+                    });
+                }
             }
         }
 
@@ -683,8 +688,12 @@ impl KubernetesSubstrate {
             loop {
                 match pods.patch(&claim.pod_name, &params, &merge_patch).await {
                     Ok(_) => return Ok(()),
+                    // Only retry 429 throttling: 408/5xx/transport errors are
+                    // ambiguous as to whether the patch was applied, so
+                    // retrying blindly could overwrite a subsequent policy
+                    // update on the same Pod UID.
                     Err(err)
-                        if super::super::pod_ops::is_transient_kube_read_error(&err)
+                        if super::super::pod_ops::is_kube_api_throttling_error(&err)
                             && attempt + 1 < MAX_ATTEMPTS =>
                     {
                         attempt += 1;

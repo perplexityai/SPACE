@@ -1749,6 +1749,7 @@ pub mod pooled_adoption {
         let mut pod = k8s_openapi::api::core::v1::Pod::default();
         pod.metadata.name = Some(POOLED_POD_NAME.to_string());
         pod.metadata.namespace = Some("space".to_string());
+        pod.metadata.uid = Some(POOLED_POD_UID.to_string());
         substrate_with_store_client_proxy_port_and_pod(pool.clone(), client, worker_port, Some(pod))
     }
 
@@ -1800,6 +1801,7 @@ pub mod pooled_adoption {
         let mut pod = k8s_openapi::api::core::v1::Pod::default();
         pod.metadata.name = Some(POOLED_POD_NAME.to_string());
         pod.metadata.namespace = Some(substrate.k8s.sandbox_namespace.clone());
+        pod.metadata.uid = Some(POOLED_POD_UID.to_string());
         let (pod_store, _, mut writer) = crate::sandbox_pod_view::sandbox_pod_cache();
         writer.apply_watcher_event(&kube::runtime::watcher::Event::Apply(pod.into()));
         substrate.pod_store = pod_store;

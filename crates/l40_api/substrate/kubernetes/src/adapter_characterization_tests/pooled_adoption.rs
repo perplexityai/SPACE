@@ -926,7 +926,17 @@ mod policy_reference {
             }),
         )))
         .await?;
+        let (client, _requests) = scripted_kube_client(|request| match request.method {
+            axum::http::Method::PATCH => pod_reply(&sandbox_pod_on_node(
+                POOLED_POD_NAME,
+                "node-a",
+                1,
+                "Running",
+            )),
+            _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+        });
         let mut substrate = substrate_without_store(worker.port);
+        substrate.k8s.client = client;
         emit_policy_refs(&mut substrate);
 
         let outcome = prepare(&substrate, &inputs, false).await;
@@ -990,13 +1000,18 @@ mod policy_reference {
             }),
         )))
         .await?;
-        let (client, requests) = scripted_kube_client(|request| match request.method {
-            axum::http::Method::PATCH => pod_reply(&sandbox_pod_on_node(
-                POOLED_POD_NAME,
-                "node-a",
-                1,
-                "Running",
-            )),
+        let patch_seen = Arc::new(tokio::sync::Notify::new());
+        let patch_seen_in_client = Arc::clone(&patch_seen);
+        let (client, requests) = scripted_kube_client(move |request| match request.method {
+            axum::http::Method::PATCH => {
+                patch_seen_in_client.notify_one();
+                pod_reply(&sandbox_pod_on_node(
+                    POOLED_POD_NAME,
+                    "node-a",
+                    1,
+                    "Running",
+                ))
+            }
             _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
         });
         let mut substrate = substrate_without_store(worker.port);
@@ -1007,6 +1022,11 @@ mod policy_reference {
         let mut pod = k8s_openapi::api::core::v1::Pod::default();
         pod.metadata.name = Some(inputs.claim.pod_name.clone());
         pod.metadata.namespace = Some(substrate.k8s.sandbox_namespace.clone());
+        pod.metadata.uid = inputs
+            .claim
+            .pod_uid
+            .as_ref()
+            .map(|uid| uid.as_str().to_string());
         pod.metadata.annotations = annotated.then(|| {
             [
                 (
@@ -1024,12 +1044,15 @@ mod policy_reference {
         writer.apply_watcher_event(&kube::runtime::watcher::Event::Apply(pod.into()));
         substrate.pod_store = pod_store;
 
+        let notified = patch_seen.notified();
         prepare(&substrate, &inputs, false).await?;
 
-        // An unannotated Pod's patch is sent on a background task; wait briefly
-        // on this single-threaded runtime so it reaches the client.
-        if !annotated {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        // An unannotated Pod's normal-apply patch runs on a background task;
+        // await the handler notification with a bounded timeout.
+        if !annotated && !kept {
+            tokio::time::timeout(Duration::from_secs(2), notified)
+                .await
+                .expect("background Pod annotation patch timed out");
         }
         let patches: Vec<_> = requests
             .lock()
@@ -1051,16 +1074,19 @@ mod policy_reference {
     }
 
     /// A pre-annotated warm slot awaits its UID-fenced Pod annotation patch,
-    /// retrying transient apiserver errors and rolling back before wake if the
-    /// patch cannot be confirmed.
+    /// retrying only 429 throttling and rolling back before wake on exhausted
+    /// throttling or ambiguous 408/5xx errors without retrying them.
     #[rstest::rstest]
-    #[case::transient_429_recovers(1, StatusCode::TOO_MANY_REQUESTS, true)]
-    #[case::persistent_500_rolls_back(3, StatusCode::INTERNAL_SERVER_ERROR, false)]
+    #[case::transient_429_recovers(1, StatusCode::TOO_MANY_REQUESTS, true, 2)]
+    #[case::persistent_429_rolls_back(3, StatusCode::TOO_MANY_REQUESTS, false, 3)]
+    #[case::ambiguous_500_does_not_retry(1, StatusCode::INTERNAL_SERVER_ERROR, false, 1)]
+    #[case::ambiguous_408_does_not_retry(1, StatusCode::REQUEST_TIMEOUT, false, 1)]
     #[tokio::test(flavor = "current_thread")]
     async fn pre_annotated_pod_patch_retries_transient_errors_and_rolls_back_on_failure(
         #[case] fail_attempts: usize,
         #[case] fail_status: StatusCode,
         #[case] adopted: bool,
+        #[case] expected_attempts: usize,
     ) -> TestResult {
         use pplx_space_sandbox_pod::{
             SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
@@ -1116,6 +1142,11 @@ mod policy_reference {
         let mut pod = k8s_openapi::api::core::v1::Pod::default();
         pod.metadata.name = Some(inputs.claim.pod_name.clone());
         pod.metadata.namespace = Some(substrate.k8s.sandbox_namespace.clone());
+        pod.metadata.uid = inputs
+            .claim
+            .pod_uid
+            .as_ref()
+            .map(|uid| uid.as_str().to_string());
         pod.metadata.annotations = Some(
             [
                 (
@@ -1137,11 +1168,173 @@ mod policy_reference {
 
         if adopted {
             assert_adopted(&outcome, &worker);
-            assert_eq!(seen.load(Ordering::SeqCst), fail_attempts + 1);
         } else {
             assert_rolled_back(&outcome, &worker);
-            assert_eq!(seen.load(Ordering::SeqCst), 3);
         }
+        assert_eq!(seen.load(Ordering::SeqCst), expected_attempts);
+        Ok(())
+    }
+
+    /// An override (applied or kept newer cluster override) whose serialized
+    /// JSON exceeds the 128 KiB Pod annotation cap returns a fixed-text 503
+    /// before Wake instead of clearing all five Pod annotations.
+    #[rstest::rstest]
+    #[case::applied_override(false)]
+    #[case::kept_newer_override(true)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn oversized_override_policy_returns_service_unavailable_before_wake(
+        #[case] kept_newer_override: bool,
+    ) -> TestResult {
+        use pplx_space_net_common::EgressDestinationV1;
+        use pplx_space_net_common::proto::NetworkPolicyApplyDecision::{Apply, Skip};
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let mut oversized = NetworkPolicyV1::deny_all();
+        oversized.egress.allow = (0..3_000)
+            .map(|idx| {
+                EgressDestinationV1::Domain(
+                    format!("host-{idx:04}.oversized-policy-annotation.example.test")
+                        .parse()
+                        .expect("valid domain"),
+                )
+                .into()
+            })
+            .collect();
+        assert!(
+            serde_json::to_string(&oversized)?.len() > 128 * 1024,
+            "test fixture must exceed the 128 KiB Pod annotation cap"
+        );
+        let mut inputs = PooledInputs::new();
+        inputs.network_policy_override = Some(if kept_newer_override {
+            NetworkPolicyV1::allow_all()
+        } else {
+            oversized.clone()
+        });
+        let (decision, generation) = if kept_newer_override {
+            (Skip, 4)
+        } else {
+            (Apply, 3)
+        };
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: Some((&oversized).into()),
+                effective_generation: generation,
+                apply_decision: decision as i32,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                ..Default::default()
+            }),
+        )))
+        .await?;
+        let (client, requests) = scripted_kube_client(|_request| {
+            kube_status(StatusCode::INTERNAL_SERVER_ERROR, "UnexpectedPatch")
+        });
+        let mut substrate = substrate_without_store(worker.port);
+        substrate.k8s.client = client;
+
+        let outcome = prepare(&substrate, &inputs, false).await;
+
+        assert_rolled_back(&outcome, &worker);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            err.to_string(),
+            "pooled sandbox network policy exceeds pod annotation size limit; rolling back"
+        );
+        let patch_count = requests
+            .lock()
+            .expect("kube log mutex poisoned")
+            .iter()
+            .filter(|request| request.method == axum::http::Method::PATCH)
+            .count();
+        assert_eq!(
+            patch_count, 0,
+            "oversized override must roll back without clearing Pod annotations"
+        );
+        Ok(())
+    }
+
+    /// Adoption awaits the UID-fenced Pod annotation patch (rolling back on
+    /// PATCH failure) when the cached Pod has a differing UID, when the cached
+    /// Pod carries `space.pplx.net/network-policy`, or when keeping a newer
+    /// cluster override on an unannotated exact-UID Pod.
+    #[rstest::rstest]
+    #[case::differing_cached_uid(false, false, false)]
+    #[case::cached_network_policy_annotation(true, true, false)]
+    #[case::kept_newer_override_on_unannotated_pod(true, false, true)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn adoption_awaits_patch_on_uid_mismatch_policy_annotation_or_kept_override(
+        #[case] matching_uid: bool,
+        #[case] has_network_policy_annotation: bool,
+        #[case] kept_newer_override: bool,
+    ) -> TestResult {
+        use pplx_space_net_common::proto::NetworkPolicyApplyDecision::{Apply, Skip};
+        use pplx_space_sandbox_pod::SANDBOX_NETWORK_POLICY_ANNOTATION;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let mut inputs = PooledInputs::new();
+        let override_policy = NetworkPolicyV1::allow_all();
+        inputs.network_policy_override = Some(override_policy.clone());
+        let (decision, generation, held) = if kept_newer_override {
+            (Skip, 4, NetworkPolicyV1::deny_all())
+        } else {
+            (Apply, 3, override_policy.clone())
+        };
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: Some((&held).into()),
+                effective_generation: generation,
+                apply_decision: decision as i32,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                ..Default::default()
+            }),
+        )))
+        .await?;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_in_client = Arc::clone(&seen);
+        let (client, _requests) = scripted_kube_client(move |request| {
+            if request.method == axum::http::Method::PATCH {
+                seen_in_client.fetch_add(1, Ordering::SeqCst);
+            }
+            kube_status(StatusCode::INTERNAL_SERVER_ERROR, "PatchFailed")
+        });
+        let mut substrate = substrate_without_store(worker.port);
+        substrate.k8s.client = client;
+        let mut pod = k8s_openapi::api::core::v1::Pod::default();
+        pod.metadata.name = Some(inputs.claim.pod_name.clone());
+        pod.metadata.namespace = Some(substrate.k8s.sandbox_namespace.clone());
+        pod.metadata.uid = Some(if matching_uid {
+            inputs
+                .claim
+                .pod_uid
+                .as_ref()
+                .expect("claim carries pod_uid")
+                .as_str()
+                .to_string()
+        } else {
+            "other-pod-uid".to_string()
+        });
+        pod.metadata.annotations = has_network_policy_annotation.then(|| {
+            [(
+                SANDBOX_NETWORK_POLICY_ANNOTATION.to_string(),
+                serde_json::to_string(&NetworkPolicyV1::allow_all()).expect("policy encodes"),
+            )]
+            .into()
+        });
+        let (pod_store, _, mut writer) = super::super::super::sandbox_pod_view::sandbox_pod_cache();
+        writer.apply_watcher_event(&kube::runtime::watcher::Event::Apply(pod.into()));
+        substrate.pod_store = pod_store;
+
+        let outcome = prepare(&substrate, &inputs, false).await;
+
+        assert_rolled_back(&outcome, &worker);
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
         Ok(())
     }
 
