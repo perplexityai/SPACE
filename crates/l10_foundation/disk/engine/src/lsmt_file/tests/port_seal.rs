@@ -1,6 +1,7 @@
 //! Tests of `close_seal`: the order of the flag, the lock and the writes, each refusal,
 //! what the file holds after the call, and what it holds after a write of the seal fails.
 
+use super::sealed::{open_file_index, open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::Result;
 use crate::lsmt_file::helper::{load_index_and_reset_tags, verify_ht};
@@ -12,6 +13,7 @@ use crate::lsmt_file::{
     LSMTFile, LayerDescriptor, RwLayout, create_file_rw, read_rw_parent_uuid,
     read_sealed_parent_uuid,
 };
+use crate::lsmt_index::format::NO_PHYSICAL_OFFSET;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
 use async_trait::async_trait;
@@ -19,6 +21,7 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::future::Future;
+use std::io::Write;
 use std::mem::size_of;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1039,6 +1042,46 @@ async fn a_sealed_file_is_not_answered_as_stopped() {
     file.close_seal().await.unwrap();
     assert!(!file.stop_writes_if_unwritten().await.unwrap());
     assert_message(&refused(file.write_at(0, &[7u8; 512]).await), SEALED);
+}
+
+/// Every kind of sealed layer that a write file gives passes the checked load of its index
+/// and reads as the upper did: with no records, with data, and with zero mappings.
+#[tokio::test]
+async fn each_kind_of_sealed_upper_opens_and_reads_as_before() {
+    for layout in LAYOUTS {
+        for (writes, zeros) in [(false, false), (true, false), (true, true), (false, true)] {
+            let case = format!("{layout:?}, writes {writes}, zeros {zeros}");
+            let upper = Upper::created(layout, SIZE).await;
+            let file = upper.open(vec![]).await.unwrap();
+            if writes {
+                write_three(&file).await;
+            }
+            drop(file);
+            if zeros {
+                let mut index = fs::OpenOptions::new()
+                    .append(true)
+                    .open(upper.index_path())
+                    .unwrap();
+                for (sector, length) in [(10, 4), (100, 8)] {
+                    let zero = SegmentMapping::new(sector, length, NO_PHYSICAL_OFFSET, true, 0);
+                    let record = DiskSegmentMapping::from_memory(&zero).unwrap();
+                    index.write_all(record.as_bytes()).unwrap();
+                }
+            }
+            let file = upper.open(vec![]).await.unwrap();
+            let before = contents(&file).await;
+            let records = upper_mappings(&file).await;
+            assert_eq!(records.iter().any(|record| record.zeroed), zeros, "{case}");
+            file.close_seal().await.unwrap();
+
+            let data: Arc<dyn VirtualFile> = upper.data.clone();
+            let layer = open_file_ro(data.clone()).await.unwrap();
+            let read = layer.read_at(0, SIZE as usize).await.unwrap();
+            assert!(read[..] == before[..], "{case}");
+            open_files_ro(std::slice::from_ref(&data)).await.unwrap();
+            open_file_index(data).await.unwrap();
+        }
+    }
 }
 
 #[tokio::test]

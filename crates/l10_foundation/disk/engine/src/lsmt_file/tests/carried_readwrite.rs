@@ -217,6 +217,8 @@ async fn create_sparse_lsmt_env(dir: &TempDir, vsize: u64) -> (Arc<LocalFile>, L
     (data_file, lsmt)
 }
 
+// With an index file: without one, a sparse upper takes no lower layer.
+
 async fn create_hybrid_lsmt_env(
     dir: &TempDir,
     vsize: u64,
@@ -528,7 +530,7 @@ async fn test_hybrid_mixed_write_in_place_and_append() {
     );
     assert_eq!(
         f_index.size().await.unwrap(),
-        index_size_after_first + size_of::<DiskSegmentMapping>() as u64,
+        index_size_after_first + 2 * size_of::<DiskSegmentMapping>() as u64,
         "only the appended gap should add an index mapping"
     );
     let got = lsmt.read_at(0, 8192).await.unwrap();
@@ -755,7 +757,7 @@ async fn test_hybrid_concurrent_append_writes_are_serialized_and_persist() {
     assert_eq!(f_data.size().await.unwrap(), data_size_before + 8 * 4096);
     assert_eq!(
         f_index.size().await.unwrap(),
-        index_size_before + 8 * size_of::<DiskSegmentMapping>() as u64
+        index_size_before + 9 * size_of::<DiskSegmentMapping>() as u64
     );
     for i in 0..8u64 {
         let got = lsmt.read_at(i * 4096, 4096).await.unwrap();

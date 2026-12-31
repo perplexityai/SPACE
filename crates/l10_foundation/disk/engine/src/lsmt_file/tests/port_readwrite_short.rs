@@ -1,5 +1,7 @@
 //! Tests of a write that a file takes only part of: the file answers `Ok` with a smaller
-//! count. A `LocalFile` writes all bytes or fails, so a stand-in gives the short count.
+//! count. The call fails when the next write takes nothing or finds the disk full, and
+//! ends when the next one takes the rest. A `LocalFile` writes all bytes or fails, so a
+//! stand-in gives the short count.
 
 use super::port_readwrite_open::{BLOCK, MIB, RECORD, Upper, assert_message, refused};
 use super::port_readwrite_write::{data_len, data_mapping, index_len, pattern, records_of};
@@ -33,6 +35,11 @@ impl Short {
 
     fn next_takes(&self, count: usize) {
         *self.takes.lock().unwrap() = vec![Some(0), Some(count)];
+    }
+
+    /// The next write takes `count` bytes, and the ones after it all of theirs.
+    fn next_takes_once(&self, count: usize) {
+        *self.takes.lock().unwrap() = vec![Some(count)];
     }
 
     fn next_takes_and_is_full(&self, count: usize) {
@@ -89,6 +96,38 @@ async fn set(layout: RwLayout) -> Set {
 
 async fn block(file: &LSMTFile, number: u64) -> Bytes {
     file.read_at(number * BLOCK, LEN).await.unwrap()
+}
+
+/// A new block, with a short write of its data and of its record, and then a write over an
+/// old block, with a short write of its data.
+#[tokio::test]
+async fn a_short_write_that_the_next_write_completes_keeps_every_byte() {
+    for layout in [
+        RwLayout::LogStructured,
+        RwLayout::HybridLogStructured,
+        RwLayout::Sparse,
+    ] {
+        let set = set(layout).await;
+        set.data.next_takes_once(SECTOR);
+        set.index.next_takes_once(7);
+        let written = set.file.write_at(BLOCK, &pattern(LEN, 2)).await.unwrap();
+        assert_eq!(written, LEN, "{layout:?}");
+        assert!(set.data.takes.lock().unwrap().is_empty(), "{layout:?}");
+        assert!(set.index.takes.lock().unwrap().is_empty(), "{layout:?}");
+        assert_eq!(index_len(&set.upper), BLOCK + 3 * RECORD, "{layout:?}");
+
+        set.data.next_takes_once(SECTOR);
+        let written = set.file.write_at(0, &pattern(LEN, 3)).await.unwrap();
+        assert_eq!(written, LEN, "{layout:?}");
+        assert!(set.data.takes.lock().unwrap().is_empty(), "{layout:?}");
+
+        assert_eq!(block(&set.file, 0).await, pattern(LEN, 3), "{layout:?}");
+        assert_eq!(block(&set.file, 1).await, pattern(LEN, 2), "{layout:?}");
+        drop(set.file);
+        let file = set.upper.open(vec![]).await.unwrap();
+        assert_eq!(block(&file, 0).await, pattern(LEN, 3), "{layout:?}");
+        assert_eq!(block(&file, 1).await, pattern(LEN, 2), "{layout:?}");
+    }
 }
 
 /// The place of the append is taken before the write and is not given back.
@@ -153,8 +192,8 @@ async fn a_short_append_to_the_index_file_fails_and_ends_the_writes() {
         let set = set(layout).await;
         set.index.next_takes(7);
         let err = refused(set.file.write_at(BLOCK, &pattern(LEN, 2)).await);
-        assert_message(&err, "a write of 9 byte(s) at offset 4119 took 0");
-        assert_eq!(index_len(&set.upper), BLOCK + RECORD + 7, "{layout:?}");
+        assert_message(&err, "a write of 9 byte(s) at offset 4135 took 0");
+        assert_eq!(index_len(&set.upper), BLOCK + 2 * RECORD + 7, "{layout:?}");
         let err = refused(set.file.write_at(2 * BLOCK, &pattern(LEN, 3)).await);
         assert_message(
             &err,
@@ -164,7 +203,7 @@ async fn a_short_append_to_the_index_file_fails_and_ends_the_writes() {
         assert_eq!(block(&set.file, 1).await, vec![0u8; LEN], "{layout:?}");
         drop(set.file);
         let file = set.upper.open(vec![]).await.unwrap();
-        assert_eq!(index_len(&set.upper), BLOCK + RECORD, "{layout:?}");
+        assert_eq!(index_len(&set.upper), BLOCK + 2 * RECORD, "{layout:?}");
         assert_eq!(block(&file, 0).await, pattern(LEN, 1), "{layout:?}");
         assert_eq!(block(&file, 1).await, vec![0u8; LEN], "{layout:?}");
     }
@@ -192,7 +231,11 @@ async fn a_full_disk_after_a_part_of_a_write_fails_it() {
         index.index.next_takes_and_is_full(7);
         let err = refused(index.file.write_at(BLOCK, &pattern(LEN, 2)).await);
         assert_message(&err, FULL);
-        assert_eq!(index_len(&index.upper), BLOCK + RECORD + 7, "{layout:?}");
+        assert_eq!(
+            index_len(&index.upper),
+            BLOCK + 2 * RECORD + 7,
+            "{layout:?}"
+        );
         let err = refused(index.file.write_at(2 * BLOCK, &pattern(LEN, 3)).await);
         assert_message(
             &err,
@@ -202,7 +245,7 @@ async fn a_full_disk_after_a_part_of_a_write_fails_it() {
         assert_eq!(block(&index.file, 1).await, vec![0u8; LEN], "{layout:?}");
         drop(index.file);
         let file = index.upper.open(vec![]).await.unwrap();
-        assert_eq!(index_len(&index.upper), BLOCK + RECORD, "{layout:?}");
+        assert_eq!(index_len(&index.upper), BLOCK + 2 * RECORD, "{layout:?}");
         assert_eq!(block(&file, 0).await, pattern(LEN, 1), "{layout:?}");
         assert_eq!(block(&file, 1).await, vec![0u8; LEN], "{layout:?}");
     }

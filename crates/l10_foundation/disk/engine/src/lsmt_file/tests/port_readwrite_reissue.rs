@@ -42,7 +42,7 @@ async fn with_cut_write(layout: RwLayout, kept: &[u8], offset: u64, cut: &[u8]) 
     file.write_at(0, kept).await.unwrap();
     file.write_at(offset, cut).await.unwrap();
     drop(file);
-    assert_eq!(index_len(&upper), BLOCK + 2 * RECORD);
+    assert_eq!(index_len(&upper), BLOCK + 3 * RECORD);
     cut_last_record(&upper);
     upper
 }
@@ -193,7 +193,7 @@ async fn a_write_cut_before_its_record_is_appended_after_the_cut_bytes_in_a_log_
         file.write_at(8192, &cut).await.unwrap();
         assert_reads(&file, 8192, &cut).await;
         assert_eq!(data_len(&upper), BLOCK + (2 + times) * 4096);
-        assert_eq!(index_len(&upper), BLOCK + (1 + times) * RECORD);
+        assert_eq!(index_len(&upper), BLOCK + (2 + times) * RECORD);
     }
     assert_eq!(records_of(&upper).last(), Some(&data_mapping(16, 8, 32)));
     assert_reads(&file, 0, &kept).await;
@@ -236,7 +236,7 @@ async fn a_write_cut_before_its_record_reads_as_zeros_in_a_sparse_upper_until_se
     for times in 1..=2 {
         file.write_at(8192, &cut).await.unwrap();
         assert_reads(&file, 8192, &cut).await;
-        assert_eq!(index_len(&upper), BLOCK + (1 + times) * RECORD);
+        assert_eq!(index_len(&upper), BLOCK + (2 + times) * RECORD);
     }
     assert_eq!(records_of(&upper).last(), Some(&data_mapping(16, 8, 24)));
     assert_reads(&file, 0, &kept).await;

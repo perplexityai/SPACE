@@ -183,7 +183,7 @@ async fn one_sync_syncs_the_data_file_and_then_the_index_file() {
         upper.file.sync().await.unwrap();
         assert_eq!(
             upper.calls.take(),
-            ["sync data", "sync index"],
+            ["sync data", "write index", "sync index"],
             "{layout:?}"
         );
     }
@@ -209,10 +209,10 @@ async fn a_sync_writes_the_records_that_wait_before_it_syncs_the_files() {
     upper.file.sync().await.unwrap();
     assert_eq!(
         upper.calls.take(),
-        ["write index", "sync data", "sync index"]
+        ["write index", "sync data", "write index", "sync index"]
     );
     let index = fs::metadata(upper.upper.index_path()).unwrap();
-    assert_eq!(index.len(), BLOCK + 2 * RECORD);
+    assert_eq!(index.len(), BLOCK + 4 * RECORD);
 }
 
 #[tokio::test]
@@ -240,7 +240,10 @@ async fn a_failed_sync_of_the_index_file_comes_back() {
         &refused(upper.file.sync().await),
         "the stand-in fails this sync",
     );
-    assert_eq!(upper.calls.take(), ["sync data", "sync index"]);
+    assert_eq!(
+        upper.calls.take(),
+        ["sync data", "write index", "sync index"]
+    );
 }
 
 /// The job that seals a layer syncs it through the file after the seal.
@@ -277,7 +280,7 @@ async fn a_sync_of_a_stacked_file_syncs_no_lower_layer() {
     calls.take();
 
     file.sync().await.unwrap();
-    assert_eq!(calls.take(), ["sync data", "sync index"]);
+    assert_eq!(calls.take(), ["sync data", "write index", "sync index"]);
 }
 
 /// This shows that the call reaches the files and returns `Ok`. It does not show what is
@@ -294,7 +297,7 @@ async fn a_sync_of_a_file_on_disk_returns_ok_and_both_files_have_the_bytes() {
         let data = fs::read(upper.data_path()).unwrap();
         assert_eq!(data[BLOCK as usize..], [0x3cu8; 4096], "{layout:?}");
         let index = fs::read(upper.index_path()).unwrap();
-        assert_eq!(index.len() as u64, BLOCK + RECORD, "{layout:?}");
+        assert_eq!(index.len() as u64, BLOCK + 3 * RECORD, "{layout:?}");
     }
 }
 
@@ -443,7 +446,13 @@ async fn a_sync_that_starts_while_a_sync_runs_syncs_both_files_again() {
     second.await.unwrap();
     assert_eq!(
         upper.calls.take(),
-        ["sync data", "sync index", "sync data", "sync index"]
+        [
+            "sync data",
+            "write index",
+            "sync index",
+            "sync data",
+            "sync index"
+        ]
     );
 }
 
@@ -496,7 +505,11 @@ async fn a_sync_that_is_cut_between_its_two_files_gives_no_ok_and_leaves_the_fil
             _ = &mut cut => panic!("{layout:?}: an answer before the index sync ended"),
             () = upper.index.arrived.notified() => {}
         }
-        assert_eq!(upper.calls.take(), ["sync index"], "{layout:?}");
+        assert_eq!(
+            upper.calls.take(),
+            ["write index", "sync index"],
+            "{layout:?}"
+        );
         drop(cut);
 
         assert_stays_failed(&upper).await;

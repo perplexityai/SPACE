@@ -45,6 +45,26 @@ const APPENDED: Span = (16384, 4096, 4);
 /// The last write over sectors of the first.
 const OVER: Span = (0, 4096, 5);
 
+/// The seed of a last write whose bytes read as the trailer of a sealed layer.
+const AS_TRAILER: usize = usize::MAX;
+
+/// The bytes of a write. With [`AS_TRAILER`] they are one block: two fixed magic numbers
+/// and the flags of a sealed data file.
+fn bytes_of(len: usize, seed: usize) -> Vec<u8> {
+    if seed != AS_TRAILER {
+        return pattern(len, seed);
+    }
+    let mut block = vec![0; len];
+    block[..8].copy_from_slice(b"LSMT\0\x01\x02\0");
+    block[8..24].copy_from_slice(&[
+        0x65, 0x7e, 0x63, 0xd2, 0x94, 0x44, 0x08, 0x4c, 0xa2, 0xd2, 0xc8, 0xec, 0x4f, 0xcf, 0xae,
+        0x8a,
+    ]);
+    // A data file (2) that is sealed (4), in the trailer (the header bit is clear).
+    block[28..32].copy_from_slice(&6u32.to_le_bytes());
+    block
+}
+
 /// Where the signal is raised, in the last write.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Point {
@@ -140,7 +160,7 @@ async fn write_until_killed(case: Case, dir: &Path) {
     let target = if on_data { data } else { index };
     target.armed.store(true, Ordering::SeqCst);
     let (offset, len, seed) = case.last;
-    file.write_at(offset, &pattern(len, seed)).await.unwrap();
+    file.write_at(offset, &bytes_of(len, seed)).await.unwrap();
     writeln!(answered, "{offset} {len} {seed}").unwrap();
     // The signal ends the process. A process that is still here fails the parent.
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -202,7 +222,7 @@ async fn run(case: Case, number: usize, test: &str) {
             panic!("{case:?}: a line of the child: {line}");
         };
         let (len, seed) = (len as usize, seed as usize);
-        apply(&mut image, offset, &pattern(len, seed));
+        apply(&mut image, offset, &bytes_of(len, seed));
     }
     let lengths = fs::read_to_string(dir.path().join("lengths")).unwrap();
     let (data_before, index_before) = lengths.split_once(' ').unwrap();
@@ -213,7 +233,7 @@ async fn run(case: Case, number: usize, test: &str) {
     // What is there of the last write: all of it once its record is, its first bytes
     // where they went over sectors that have a record, and else nothing.
     let (offset, len, seed) = case.last;
-    let last = pattern(len, seed);
+    let last = bytes_of(len, seed);
     match case.point {
         Point::AfterRecord => apply(&mut image, offset, &last),
         Point::InData(kept) if case.last == OVER => apply(&mut image, offset, &last[..kept]),
@@ -312,4 +332,16 @@ fn every_answered_write_is_there_after_a_kill_inside_a_write_in_place() {
         .flat_map(|&layout| [1001, 1024].map(|n| case(layout, Point::InData(n), OVER)))
         .collect();
     each_case_is_killed(&cases);
+}
+
+/// A sealed file is known by its own id: an unindexed tail with another id leaves the write
+/// file open.
+#[test]
+fn a_kill_before_the_record_of_a_block_that_reads_as_a_trailer_leaves_the_file_open() {
+    let last = (APPENDED.0, APPENDED.1, AS_TRAILER);
+    each_case_is_killed(&[case(
+        RwLayout::HybridLogStructured,
+        Point::BeforeRecord,
+        last,
+    )]);
 }

@@ -5,7 +5,7 @@ use super::port_readwrite_open::{BLOCK, MIB, Upper};
 use super::sealed::{open_file_ro, open_files_ro};
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::stack::stack_files_from;
+use crate::lsmt_file::stack::stack_files_from_unchecked;
 use crate::lsmt_file::{
     LSMTFile, LSMTReadOnlyFile, LayerInfo, RwLayout, create_file_rw, open_file_rw,
 };
@@ -282,7 +282,7 @@ impl Set {
 #[tokio::test]
 async fn the_records_of_a_stacked_upper_have_the_tag_0() {
     let set = set(RwLayout::LogStructured).await;
-    let stacked = stack_files_from(&set.file, &lower().await, false)
+    let stacked = stack_files_from_unchecked(&set.file, &lower().await)
         .await
         .unwrap();
     put_block(&stacked, 0, 1).await.unwrap();

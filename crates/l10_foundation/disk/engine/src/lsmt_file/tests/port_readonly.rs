@@ -5,13 +5,17 @@
 //! bytes, and the trailer of 4096 bytes.
 
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
-use super::sealed::{layer_of, open_file_index, open_file_ro, open_files_ro};
+use super::sealed::{layer_of, layers_of, open_file_index, open_file_ro, open_files_ro};
+use crate::lsmt_file::SealedLayer;
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileErrorKind, Result, bail};
 use crate::lsmt_file::helper::{load_index_and_reset_tags, try_vec_with_capacity};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::readonly::read_step;
 use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
+use crate::lsmt_file::{
+    BoundedOpenError, MappingsRefused, open_files_ro_within, stack_on_files_ro,
+};
 use crate::lsmt_file::{
     DataStat, LSMTFile, LSMTFileType, LSMTReadOnlyFile, MAX_STACK_LAYERS, RwLayout, is_lsmt,
     stack_files, stack_files_unchecked,
@@ -547,6 +551,32 @@ async fn open_files_ro_refuses_no_file_and_too_many_files() {
     assert_eq!(read_all(&ro).await[..BLOCK], [1; BLOCK]);
 }
 
+#[tokio::test]
+async fn stack_on_files_ro_takes_no_layer_over_the_limit() {
+    let dir = TempDir::new().unwrap();
+    // Its own parent, so that it lies on itself, over a base that names none.
+    let id = Uuid::now_v7();
+    let base: Arc<dyn VirtualFile> = write_layer(&dir, "base", 8192, &[(0, 1)], id, None);
+    let one: Arc<dyn VirtualFile> = write_layer(&dir, "one", 8192, &[(0, 1)], id, Some(id));
+    let mut files = vec![one.clone(); MAX_STACK_LAYERS - 1];
+    files[0] = base;
+    let lower = open_files_ro(&files).await.unwrap();
+    let layer = layer_of(one.clone()).await;
+    let full = stack_on_files_ro(&lower, layer.clone()).await.unwrap();
+    assert_eq!(full.get_lower_files().len(), MAX_STACK_LAYERS);
+
+    let new = Arc::new(Counted(one, AtomicUsize::new(0)));
+    let top = SealedLayer {
+        file: new.clone(),
+        proof: layer.proof,
+    };
+    assert_message(
+        &refused(stack_on_files_ro(&full, top).await.map(drop)),
+        "too many layers: 256 > 255",
+    );
+    assert_eq!(new.1.load(Ordering::SeqCst), 0, "the new file was read");
+}
+
 /// Without the check of the list this call never ends, so it has a time limit.
 #[tokio::test]
 async fn open_files_ro_of_no_file_ends_with_an_error() {
@@ -923,10 +953,10 @@ async fn stack_files_without_check_order_takes_the_nil_uuid_as_a_parent() {
     }
 }
 
-/// The order check reads the parent from the last block of a layer. The open refuses a
-/// layer whose first block names another one, so no stack holds such a layer.
+/// The parent of a layer stands in its first and in its last block, and an open wants the two
+/// the same.
 #[tokio::test]
-async fn open_files_ro_refuses_a_layer_whose_two_blocks_name_another_parent() {
+async fn stack_files_with_check_order_compares_the_parent_of_the_last_block() {
     let dir = TempDir::new().unwrap();
     let [base_id, wrong_id] = [(); 2].map(|()| Uuid::now_v7());
     let base = write_layer(&dir, "base", MIB, &[(0, 1)], base_id, None);
@@ -937,20 +967,17 @@ async fn open_files_ro_refuses_a_layer_whose_two_blocks_name_another_parent() {
         file_of(&dir, name, &bytes)
     };
 
+    // An open refuses a layer whose two blocks name different parents, so the order check
+    // is never asked about one.
     for (name, first, last) in [
         ("right_last", wrong_id, base_id),
         ("wrong_last", base_id, wrong_id),
     ] {
         let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), top(name, first, last)];
-        let Err(err) = open_files_ro(&layers).await else {
-            panic!("{name}: the open must refuse the layer");
-        };
-        let got = chain(&err);
-        assert!(
-            got.contains("failed to read readonly layer 1 metadata")
-                && got
-                    .contains("the header and the trailer of the layer differ in the parent uuid"),
-            "{name}: {got}"
+        assert_eq!(
+            chain(&refused(open_files_ro(&layers).await.map(drop))),
+            "failed to read readonly layer 1 metadata: the header and the trailer of the \
+             layer differ in the parent uuid",
         );
     }
 }
@@ -1818,5 +1845,294 @@ async fn random_stacks_of_layers_of_different_sizes_agree_with_a_plain_model() {
             model_data(&model),
             "{kind:?} seek {round}"
         );
+    }
+}
+
+/// The records of an index of `records` blocks of the volume, all in one block of data.
+fn many_records(records: u64) -> Vec<SegmentMapping> {
+    (0..records)
+        .map(|block| SegmentMapping::new(block * 8, 8, 8, false, 0))
+        .collect()
+}
+
+/// A layer of a volume of `records` blocks with an index of 512 KiB.
+fn half_mebibyte_layer(loads: &Arc<Loads>, records: &[SegmentMapping]) -> Arc<dyn VirtualFile> {
+    let size = records.len() as u64 * BLOCK as u64;
+    let bytes = sealed_bytes(size, &[1; BLOCK], records, Uuid::now_v7(), None);
+    let loads = loads.clone();
+    Arc::new(MemLayer { bytes, loads })
+}
+
+#[tokio::test]
+async fn a_stack_reads_ahead_no_more_index_bytes_than_its_limit() {
+    let loads = Arc::new(Loads::default());
+    let records = many_records(1 << 15);
+    let files: Vec<_> = (0..8)
+        .map(|_| half_mebibyte_layer(&loads, &records))
+        .collect();
+    open_files_ro(&files).await.unwrap();
+    // The limit is 1 MiB, which is more than the index of a full layer here.
+    assert_eq!(loads.peak.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_layer_refused_after_others_were_folded_gives_no_map() {
+    let loads = Arc::new(Loads::default());
+    let records = many_records(1 << 15);
+    let mut outside = records.clone();
+    // A place past the data of the layer.
+    outside[7].moffset = 1 << 40;
+    let mut files: Vec<_> = (0..5)
+        .map(|_| half_mebibyte_layer(&loads, &records))
+        .collect();
+    files[3] = half_mebibyte_layer(&loads, &outside);
+    let message = chain(&open_files_ro(&files).await.err().unwrap());
+    assert!(message.contains("layer 3 index"), "{message}");
+    assert!(files.iter().all(|file| Arc::strong_count(file) == 1));
+}
+
+/// A layer of a volume of 16 blocks with these records, as sectors and lengths.
+fn small_layer(loads: &Arc<Loads>, records: &[(u64, u32)]) -> Arc<dyn VirtualFile> {
+    // Its own parent, so that any of these layers lies on any other but the oldest.
+    small_layer_naming(loads, records, Some(Uuid::from_u128(7)))
+}
+
+/// [`small_layer`] as the oldest of its list, which names no parent.
+fn small_base(loads: &Arc<Loads>, records: &[(u64, u32)]) -> Arc<dyn VirtualFile> {
+    small_layer_naming(loads, records, None)
+}
+
+fn small_layer_naming(
+    loads: &Arc<Loads>,
+    records: &[(u64, u32)],
+    parent: Option<Uuid>,
+) -> Arc<dyn VirtualFile> {
+    let records: Vec<_> = records
+        .iter()
+        .map(|&(at, length)| SegmentMapping::new(at, length, 8, false, 0))
+        .collect();
+    let data = [1; 4 * BLOCK];
+    let id = Uuid::from_u128(7);
+    let bytes = sealed_bytes(16 * BLOCK as u64, &data, &records, id, parent);
+    let loads = loads.clone();
+    Arc::new(MemLayer { bytes, loads })
+}
+
+async fn refusal(files: &[Arc<dyn VirtualFile>], volume_bytes: u64, top: u64) -> MappingsRefused {
+    match open_files_ro_within(&layers_of(files).await, volume_bytes, top).await {
+        Err(BoundedOpenError::Refused(refused)) => refused,
+        other => panic!("not refused: {:?}", other.map(|(_, mappings)| mappings)),
+    }
+}
+
+#[tokio::test]
+async fn a_bounded_open_gives_the_count_of_mappings_up_to_the_top() {
+    let loads = Arc::new(Loads::default());
+    let files = [
+        small_base(&loads, &[(0, 8), (8, 8)]),
+        small_layer(&loads, &[(64, 8)]),
+    ];
+    let (_, mappings) = open_files_ro_within(&layers_of(&files).await, 16 * BLOCK as u64, 4)
+        .await
+        .unwrap();
+    assert_eq!(mappings, 3);
+}
+
+#[tokio::test]
+async fn a_bounded_open_reads_no_index_when_a_count_is_too_large() {
+    let loads = Arc::new(Loads::default());
+    let files = [
+        small_base(&loads, &[(0, 8)]),
+        small_layer(&loads, &[(0, 8), (8, 8), (16, 8)]),
+    ];
+    assert_eq!(
+        refusal(&files, 2 * BLOCK as u64, 100).await,
+        MappingsRefused::LayerOverVolume {
+            layer: 1,
+            records: 3,
+            blocks: 2
+        }
+    );
+    assert_eq!(
+        refusal(&files, 16 * BLOCK as u64, 2).await,
+        MappingsRefused::LayerOverTop {
+            layer: 1,
+            records: 3,
+            top: 2
+        }
+    );
+    assert_eq!(loads.peak.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_bounded_open_stops_at_the_layer_that_would_pass_the_top() {
+    let loads = Arc::new(Loads::default());
+    let files = [
+        small_base(&loads, &[(0, 8), (8, 8)]),
+        small_layer(&loads, &[(64, 8), (72, 8)]),
+        small_layer(&loads, &[(96, 8)]),
+    ];
+    assert_eq!(
+        refusal(&files, 16 * BLOCK as u64, 3).await,
+        MappingsRefused::MapOverTop {
+            layer: 1,
+            mappings: 6,
+            top: 3
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_bounded_open_counts_a_record_that_a_newer_one_cuts_in_two() {
+    let loads = Arc::new(Loads::default());
+    // One record and one more are 2, and the newer one in the middle makes 3.
+    let files = [
+        small_base(&loads, &[(0, 24)]),
+        small_layer(&loads, &[(8, 8)]),
+    ];
+    assert_eq!(
+        refusal(&files, 16 * BLOCK as u64, 2).await,
+        MappingsRefused::MapOverTop {
+            layer: 1,
+            mappings: 3,
+            top: 2
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_bounded_open_adds_the_next_layer_to_the_map_before_it_puts_it_in() {
+    let loads = Arc::new(Loads::default());
+    // The newer layer writes the same two blocks, so the whole map has 2.
+    let files = [
+        small_base(&loads, &[(0, 8), (8, 8)]),
+        small_layer(&loads, &[(0, 8), (8, 8)]),
+    ];
+    assert_eq!(
+        refusal(&files, 16 * BLOCK as u64, 3).await,
+        MappingsRefused::MapOverTop {
+            layer: 1,
+            mappings: 6,
+            top: 3
+        }
+    );
+}
+
+/// Counts the reads of one file.
+struct Counted(Arc<dyn VirtualFile>, AtomicUsize);
+
+#[async_trait]
+impl VirtualFile for Counted {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.0.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.0.size().await
+    }
+}
+
+#[tokio::test]
+async fn a_layer_stacked_on_a_stack_gives_the_map_of_an_open_of_all() {
+    let dir = TempDir::new().unwrap();
+    let ids = [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)];
+    let block = BLOCK as u64;
+    let size = 8 * block;
+    let base = write_layer(&dir, "base", size, &[(0, 1), (block, 1)], ids[0], None);
+    let middle = [(block, 2), (2 * block, 2)];
+    let middle = write_layer(&dir, "middle", size, &middle, ids[1], Some(ids[0]));
+    let top = [(0, 3), (4 * block, 4)];
+    let top: Arc<dyn VirtualFile> = write_layer(&dir, "top", size, &top, ids[2], Some(ids[1]));
+    let counted = [base, middle].map(|file| Arc::new(Counted(file, AtomicUsize::new(0))));
+    let below: Vec<Arc<dyn VirtualFile>> = counted.iter().map(|file| file.clone() as _).collect();
+    let lower = open_files_ro(&below).await.unwrap();
+    let before = counted.each_ref().map(|file| file.1.load(Ordering::SeqCst));
+
+    let stacked = stack_on_files_ro(&lower, layer_of(top.clone()).await)
+        .await
+        .unwrap();
+
+    // One read of each lower layer, of its trailer for the parent it names: no index.
+    assert_eq!(
+        counted.each_ref().map(|file| file.1.load(Ordering::SeqCst)),
+        before.map(|reads| reads + 1)
+    );
+    let all = open_files_ro(&[below[0].clone(), below[1].clone(), top])
+        .await
+        .unwrap();
+    let map = |file: &LSMTReadOnlyFile| file.index_view().unwrap().mappings().to_vec();
+    assert_eq!(map(&stacked), map(&all));
+    assert_eq!(read_all(&stacked).await, read_all(&all).await);
+    for layer in 0..3 {
+        assert_eq!(
+            stacked.get_uuid(layer).unwrap(),
+            all.get_uuid(layer).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_files_ro_refuses_a_layer_whose_two_blocks_name_another_parent() {
+    let dir = TempDir::new().unwrap();
+    let [base_id, wrong_id] = [(); 2].map(|()| Uuid::now_v7());
+    let base = write_layer(&dir, "base", MIB, &[(0, 1)], base_id, None);
+    let top = |name, first: Uuid, last: Uuid| {
+        let mut bytes = sealed_bytes(MIB, &[], &[], Uuid::now_v7(), Some(last));
+        let at = std::mem::offset_of!(HeaderTrailer, parent_uuid);
+        bytes[at..at + 37].copy_from_slice(&uuid_field(first));
+        file_of(&dir, name, &bytes)
+    };
+
+    for (name, first, last) in [
+        ("right_last", wrong_id, base_id),
+        ("wrong_last", base_id, wrong_id),
+    ] {
+        let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), top(name, first, last)];
+        let Err(err) = open_files_ro(&layers).await else {
+            panic!("{name}: the open must refuse the layer");
+        };
+        let got = chain(&err);
+        assert!(
+            got.contains("failed to read readonly layer 1 metadata")
+                && got
+                    .contains("the header and the trailer of the layer differ in the parent uuid"),
+            "{name}: {got}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_layer_stacked_on_a_stack_keeps_the_size_of_each_layer() {
+    let dir = TempDir::new().unwrap();
+    let ids = [1, 2, 3, 4].map(Uuid::from_u128);
+    // Oldest first. No two are the same, so a size in another place is seen.
+    let sizes = [8, 12, 10, 16].map(|blocks: u64| blocks * BLOCK as u64);
+    let layers: Vec<Arc<dyn VirtualFile>> = (0..sizes.len())
+        .map(|n| {
+            let name = format!("layer{n}");
+            let parent = n.checked_sub(1).map(|below| ids[below]);
+            write_layer(&dir, &name, sizes[n], &[(0, 1)], ids[n], parent) as _
+        })
+        .collect();
+
+    let mut stacked = open_files_ro(&layers[..2]).await.unwrap();
+    for layer in &layers[2..] {
+        let layer = layer_of(layer.clone()).await;
+        stacked = stack_on_files_ro(&stacked, layer).await.unwrap();
+    }
+    let all = open_files_ro(&layers).await.unwrap();
+
+    for file in [&stacked, &all] {
+        // The newest layer is 0, as in the list of the IDs.
+        for (layer, n) in (0..4).rev().enumerate() {
+            assert_eq!(file.get_uuid(layer).unwrap(), ids[n]);
+            assert_eq!(file.get_layer_virtual_size(layer).unwrap(), sizes[n]);
+        }
+        file.get_layer_virtual_size(4).unwrap_err();
     }
 }

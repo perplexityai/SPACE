@@ -239,3 +239,13 @@ fn an_index_error_is_taken_over_with_its_text() {
     assert_eq!(err.kind(), FileErrorKind::Other);
     assert!(err.source().is_none());
 }
+
+/// A caller puts its own words in front of the error of a read, which is a
+/// [`FileError`] already: it is a read of a replaced file all the same.
+#[test]
+fn a_moved_read_is_still_told_under_a_message() {
+    let read: Result<()> = Err(FileError::moved());
+    assert!(read.context("read the layer").unwrap_err().is_moved());
+    let other: Result<()> = Err(FileError::msg("moved: use the returned object"));
+    assert!(!other.context("read the layer").unwrap_err().is_moved());
+}

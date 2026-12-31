@@ -118,6 +118,43 @@ pub enum ParentError {
     DataIndexMismatch,
 }
 
+/// Why ids are no [`StandIns`](crate::lsmt_file::StandIns), why a tag cannot be read, or
+/// why a read-only open does not take the stand-ins of a proof. `layer` is the merged
+/// layer, `None` where the call does not know it. [`FileError::downcast_ref`] gives it for
+/// the open of one layer, as [`SealError`].
+#[derive(Debug, thiserror::Error)]
+pub enum StandInError {
+    /// A set of no ids, or a tag that counts 0.
+    #[error("the stand-ins of layer {layer:?} name no id")]
+    Empty { layer: Option<Uuid> },
+    /// More ids than [`MAX_STAND_INS`](crate::lsmt_file::MAX_STAND_INS).
+    #[error("layer {layer:?} would stand in for {count} ids, over the limit")]
+    TooMany { layer: Option<Uuid>, count: usize },
+    /// The nil uuid as a stand-in, or as the layer that stands in.
+    #[error("the stand-ins of layer {layer:?} have a nil uuid")]
+    NilId { layer: Option<Uuid> },
+    /// An id twice, or the id of the layer itself.
+    #[error("the stand-ins of layer {layer:?} name {id} twice or are of {id} itself")]
+    Repeated { layer: Option<Uuid>, id: Uuid },
+    /// The user tag is not all zero and is no tag of this version.
+    #[error("the user tag of layer {layer} is not a stand-in tag")]
+    Malformed { layer: Uuid },
+    /// The proof and the trailer do not name the same ids in the same order.
+    #[error("layer {layer} is listed to stand in for {listed:?}, and its file says {in_file:?}")]
+    Differs {
+        layer: Uuid,
+        listed: Vec<Uuid>,
+        in_file: Vec<Uuid>,
+    },
+    /// The trailer of the file cannot be read.
+    #[error("the stand-ins of layer {layer:?} cannot be read")]
+    Read {
+        layer: Option<Uuid>,
+        #[source]
+        source: FileError,
+    },
+}
+
 /// Why the open of a sparse upper refuses a record of its index file that has a place in
 /// the data file. A sparse write goes to the place of its sector, whatever the index says,
 /// so a record of another place reads what a write of another sector put there. All the
@@ -153,6 +190,18 @@ pub enum SealError {
     /// A proof cannot name the nil uuid: it names no layer.
     #[error("the proof of a sealed layer cannot name the nil uuid")]
     NilUuid,
+    /// A proof cannot name a file of 0 bytes: a sealed layer has a header and a trailer.
+    #[error("the proof of a sealed layer cannot name a file of 0 bytes")]
+    ZeroSize,
+    /// The digest given to a proof is not 64 lowercase hex characters.
+    #[error("the meta_sha256 of a sealed layer is 64 lowercase hex characters")]
+    BadMetaSha256,
+    /// The record has no digest for a sealed layer that has a file, so it is not opened.
+    #[error("it has no meta_sha256")]
+    NoMetaSha256,
+    /// The header or the index of the file is not the one that was sealed.
+    #[error("the file does not have the meta_sha256 of the sealed layer {sealed}")]
+    MetaSha256Differs { sealed: Uuid },
     /// The file is longer or shorter than the layer was when it was sealed.
     #[error("the sealed layer had {sealed} bytes at its seal, the file has {found}")]
     FileSize { sealed: u64, found: u64 },
@@ -190,14 +239,6 @@ impl FileError {
     /// An error with a message and no cause.
     pub(crate) fn msg(message: impl Into<String>) -> Self {
         Self(Repr::Message(message.into()))
-    }
-
-    /// The error under this one, or under its message, where it is an `E`.
-    pub fn downcast_ref<E: StdError + 'static>(&self) -> Option<&E> {
-        match &self.0 {
-            Repr::Message(_) => None,
-            Repr::Wrapped(cause) | Repr::Context { source: cause, .. } => cause.downcast_ref(),
-        }
     }
 
     /// The error of a read of a replaced write file.
@@ -239,6 +280,14 @@ impl FileError {
         match self.0 {
             Repr::Wrapped(cause) | Repr::Context { source: cause, .. } => cause,
             message @ Repr::Message(_) => Box::new(Self(message)),
+        }
+    }
+
+    /// The error under this one, or under its message, where it is an `E`.
+    pub fn downcast_ref<E: StdError + 'static>(&self) -> Option<&E> {
+        match &self.0 {
+            Repr::Message(_) => None,
+            Repr::Wrapped(cause) | Repr::Context { source: cause, .. } => cause.downcast_ref(),
         }
     }
 
@@ -303,6 +352,12 @@ impl From<ParentError> for FileError {
 
 impl From<ReadBufferError> for FileError {
     fn from(err: ReadBufferError) -> Self {
+        Self(Repr::Wrapped(Box::new(err)))
+    }
+}
+
+impl From<StandInError> for FileError {
+    fn from(err: StandInError) -> Self {
         Self(Repr::Wrapped(Box::new(err)))
     }
 }

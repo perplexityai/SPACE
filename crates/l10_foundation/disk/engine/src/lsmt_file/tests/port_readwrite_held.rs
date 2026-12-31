@@ -103,6 +103,10 @@ impl VirtualFile for Held {
     async fn preallocate(&self, _offset: u64, _len: u64) -> Result<bool> {
         Ok(true)
     }
+
+    async fn sync(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Lets the tasks of the runtime work until none of them can go on without the test.

@@ -80,6 +80,13 @@ pub trait VirtualFile: Send + Sync {
         bail!("seek_hole is not supported")
     }
 
+    /// Not in the ported source. Whether a write of this range takes blocks of
+    /// the disk that the file does not hold yet. A file that cannot say answers
+    /// that it does.
+    async fn needs_new_blocks(&self, _offset: u64, _len: u64) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Discard a file range. Implementations may encode this as hole punching
     /// while preserving logical file size.
     async fn discard(&self, _offset: u64, _len: u64) -> Result<()> {
@@ -91,6 +98,13 @@ pub trait VirtualFile: Send + Sync {
     /// serialization. Returns `Ok(true)` if storage was preallocated and
     /// `Ok(false)` when preallocation is unsupported by the backend or platform.
     async fn preallocate(&self, _offset: u64, _len: u64) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Reserves storage for `[offset, offset + len)` without a change of the size, so
+    /// that a later write there does not fail for lack of space. `Ok(false)` when the
+    /// file cannot.
+    async fn reserve(&self, _offset: u64, _len: u64) -> Result<bool> {
         Ok(false)
     }
 

@@ -11,7 +11,7 @@ use crate::lsmt_file::error::{
     FileError, FileErrorKind, Result, SealError, SealedNotReopenedError, bail,
 };
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::stack::stack_files_from;
+use crate::lsmt_file::stack::{stack_files_from, stack_files_from_unchecked};
 use crate::lsmt_file::{
     self, LSMTFile, LSMTFileType, LSMTReadOnlyFile, LayerInfo, MAX_STACK_LAYERS, RwLayout,
     SealProof, SealedLayer, create_file_rw, open_file_rw, stack_files, stack_files_unchecked,
@@ -397,7 +397,7 @@ async fn each_refusal_of_close_seal_is_one_of_close_seal_onto_lowers() {
         let lower = open_file_ro(layer).await.unwrap();
         let upper = Upper::created(layout, MIB).await;
         let old = upper.open(vec![]).await.unwrap();
-        let new = stack_files_from(&old, &lower, false).await.unwrap();
+        let new = stack_files_from_unchecked(&old, &lower).await.unwrap();
         refused(old.close_seal_onto_lowers().await);
         refused(old.close_seal_and_reopen().await);
         new.write_at(0, &block(1)).await.unwrap();
@@ -686,7 +686,7 @@ async fn a_write_file_taken_up_again_is_sealed_onto_lowers_that_check_in_order()
     let wrong = open_files_ro(&[of_another_volume, top.clone()])
         .await
         .unwrap();
-    let error = refused(stack_files_from(&plain, &wrong, true).await.map(drop));
+    let error = refused(stack_files_from(&plain, &wrong).await.map(drop));
     assert_eq!(
         error.to_string(),
         "parent uuid mismatch at layer 1: got 00000000-0000-0000-0000-000000000003, expected \
@@ -1186,4 +1186,58 @@ async fn close_seal_onto_refuses_a_sparse_upper_without_an_index_file() {
     let wanted = "a sparse upper without an index file takes no lower layer";
     assert!(err.to_string().contains(wanted), "{err}");
     assert!(std::fs::read(&path).unwrap() == before);
+}
+
+/// The size that the trailer of `file` gives.
+async fn trailer_size(file: &Arc<dyn VirtualFile>) -> u64 {
+    let end = file.size().await.unwrap() - BLOCK_LEN as u64;
+    let block = file.read_at(end, BLOCK_LEN).await.unwrap();
+    let (trailer, _) = HeaderTrailer::read_from_prefix(&block).unwrap();
+    trailer.virtual_size.get()
+}
+
+/// The sizes of the returned layers are those of the given ones, not of the layers that
+/// the write file was on.
+#[tokio::test]
+async fn close_seal_onto_gives_the_sizes_and_uuids_of_the_given_layers() {
+    for layout in LAYOUTS {
+        let dir = tempfile::tempdir().unwrap();
+        let ids = [1, 2, 3].map(Uuid::from_u128);
+        let merged_id = Uuid::from_u128(9);
+        let old: [Arc<dyn VirtualFile>; 3] = [
+            write_layer(&dir, "first", MIB / 4, &[(0, 1)], ids[0], None),
+            write_layer(&dir, "second", MIB / 2, &[(4096, 2)], ids[1], Some(ids[0])),
+            write_layer(&dir, "third", MIB, &[(8192, 3)], ids[2], Some(ids[1])),
+        ];
+        let old = open_files_ro(&old).await.unwrap();
+        let writes = [(0, 1), (4096, 2), (8192, 3)];
+        let merged: [Arc<dyn VirtualFile>; 1] = [write_layer(
+            &dir,
+            "merged",
+            MIB / 2,
+            &writes,
+            merged_id,
+            None,
+        )];
+        let merged = open_files_ro(&merged).await.unwrap();
+        let upper = Upper::new();
+        let mut info = upper.info(layout, MIB);
+        let own = Uuid::now_v7();
+        info.uuid = own;
+        info.parent_uuid = Some(old.get_uuid(0).unwrap());
+        let plain = create_file_rw(info).await.unwrap();
+        let file = stack_files(plain, &old).await.unwrap();
+
+        let (stack, _) = file.close_seal_onto(&merged, merged_id).await.unwrap();
+
+        let files = stack.get_lower_files();
+        assert_eq!(files.len(), 2, "{layout:?}");
+        for (layer, (file, uuid)) in files.iter().zip([own, merged_id]).enumerate() {
+            assert_eq!(stack.get_uuid(layer).unwrap(), uuid, "{layout:?}");
+            let size = stack.get_layer_virtual_size(layer).unwrap();
+            assert_eq!(size, trailer_size(file).await, "{layout:?} {layer}");
+        }
+        assert!(stack.get_uuid(2).is_err(), "{layout:?}");
+        assert!(stack.get_layer_virtual_size(2).is_err(), "{layout:?}");
+    }
 }

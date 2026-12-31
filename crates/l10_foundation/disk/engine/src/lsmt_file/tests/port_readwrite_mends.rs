@@ -81,6 +81,10 @@ impl VirtualFile for Rigged {
         self.bytes.lock().resize(size, 0);
         Ok(())
     }
+
+    async fn sync(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -328,7 +332,7 @@ async fn create_refuses_files_that_are_not_empty() {
             SPARSE => BLOCK + MIB,
             _ => BLOCK + BLOCK,
         };
-        let index_size = BLOCK + RECORD;
+        let index_size = BLOCK + 2 * RECORD;
         assert_eq!(fs::metadata(upper.data_path()).unwrap().len(), data_size);
         assert_eq!(fs::metadata(upper.index_path()).unwrap().len(), index_size);
 
@@ -421,8 +425,9 @@ async fn an_open_for_writes_skips_a_record_of_an_unused_place() {
         .write(true)
         .open(upper.index_path())
         .unwrap();
+    // After the mark of the create and the record of the write.
     index
-        .write_all_at(record.as_bytes(), BLOCK + RECORD)
+        .write_all_at(record.as_bytes(), BLOCK + 2 * RECORD)
         .unwrap();
     let file = upper.open(vec![]).await.unwrap();
     assert_eq!(byte_at(&file, 0).await, 1);
@@ -699,6 +704,10 @@ mod under {
             self.bytes.lock().resize(usize::try_from(size).unwrap(), 0);
             Ok(())
         }
+
+        async fn sync(&self) -> Result<()> {
+            Ok(())
+        }
     }
 
     const LAYOUTS: [RwLayout; 3] = [
@@ -894,5 +903,47 @@ mod under {
                 assert!(read == want[..], "sector {sector}, reopening {reopening}");
             }
         }
+    }
+}
+
+/// An upper with no index record whose last block is a sealed trailer with `uuid`, or with
+/// the uuid of its own header.
+async fn ends_in_trailer_of(layout: RwLayout, uuid: Option<Uuid>) -> Upper {
+    let upper = Upper::created(layout, MIB).await;
+    let mut bytes = trailer_block(&upper.data_path());
+    if let Some(uuid) = uuid {
+        let (head, _) = bytes.split_at_mut(size_of::<HeaderTrailer>());
+        let mut trailer = HeaderTrailer::read_from_bytes(head).unwrap();
+        trailer.set_uuid(&uuid);
+        head.copy_from_slice(trailer.as_bytes());
+    }
+    let data = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.data_path())
+        .unwrap();
+    data.write_all_at(&bytes, BLOCK).unwrap();
+    upper
+}
+
+#[tokio::test]
+async fn a_trailer_with_another_uuid_leaves_the_write_file_open() {
+    // A hybrid upper appends after its last record, a log upper at the end of the file.
+    for (layout, at) in [(HYBRID, BLOCK), (LOG, 2 * BLOCK)] {
+        let upper = ends_in_trailer_of(layout, Some(Uuid::from_u128(7))).await;
+        let file = upper.open(vec![]).await.unwrap();
+        file.write_at(0, &block(1)).await.unwrap();
+        drop(file);
+        let data = fs::read(upper.data_path()).unwrap();
+        let at = usize::try_from(at).unwrap();
+        assert_eq!(data.get(at..at + 4096), Some(&block(1)[..]), "{layout:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_trailer_with_the_uuid_of_the_header_is_that_of_a_sealed_file() {
+    for layout in [HYBRID, LOG] {
+        let upper = ends_in_trailer_of(layout, None).await;
+        let err = refused(upper.open(vec![]).await);
+        assert_message(&err, "Cannot open a Sealed LSMT file in RW mode.");
     }
 }

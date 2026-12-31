@@ -8,7 +8,9 @@
 
 use super::carried_index_rw::{sm, sm_tag};
 use crate::lsmt_index::format::DiskSegmentMapping;
-use crate::lsmt_index::index::{IndexError, MutableIndex, ReadOnlyIndex, SegmentMapping};
+use crate::lsmt_index::index::{
+    ComboIndex, IndexError, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping,
+};
 
 /// The last offset that fits the 50 bits of a record.
 const LAST_OFFSET: u64 = (1 << 50) - 1;
@@ -86,4 +88,22 @@ fn insert_keeps_the_part_past_the_last_record_offset_and_from_memory_refuses_it(
     assert_eq!(kept, [newer(), sm(PAST_OFFSET, 1, 1)]);
     let answer = DiskSegmentMapping::from_memory(&kept[1]);
     assert_eq!(answer.unwrap_err(), refused());
+}
+
+/// The part that no record holds is counted, found, given a new tag and replaced
+/// as the others are.
+#[test]
+fn the_part_past_the_last_record_offset_is_found_retagged_and_replaced() {
+    let mut idx = MutableIndex::new();
+    idx.insert(older()).unwrap();
+    idx.insert(newer()).unwrap();
+    assert_eq!(idx.offset_after(0, 1), Some(PAST_OFFSET));
+    let mut found = Vec::new();
+    idx.lookup(Segment::new(LAST_OFFSET, 2), &mut found);
+    assert_eq!(found, [newer(), sm(PAST_OFFSET, 1, 1)]);
+    let mut combo = ComboIndex::new(idx, None, 1).unwrap();
+    let raised = [sm_tag(LAST_OFFSET, 1, 2, 1), sm_tag(PAST_OFFSET, 1, 1, 1)];
+    assert_eq!(combo.upper.dump(), raised);
+    combo.insert(sm(LAST_OFFSET, 2, 8)).unwrap();
+    assert_eq!(combo.upper.dump(), [sm(LAST_OFFSET, 2, 8)]);
 }

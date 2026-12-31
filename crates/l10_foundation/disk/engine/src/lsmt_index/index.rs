@@ -12,9 +12,12 @@
 // `ComboIndex::new` takes that count as a `usize` and refuses one above 255, and a lower index
 // with a tag at or above the count. `MutableIndex::insert` refuses a mapping that does not fit
 // its record, as `DiskSegmentMapping::from_memory` does.
+// `ReadOnlyIndex` holds its mappings as records of 16 bytes where all of them fit one, and
+// `MutableIndex` holds as one each mapping that fits.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use super::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
@@ -305,9 +308,246 @@ pub trait LogIndex: Send + Sync {
     fn lookup(&self, segment: Segment, dst: &mut Vec<SegmentMapping>) -> usize;
 }
 
+/// Not in the ported source: the mappings of a [`ReadOnlyIndex`], sorted and apart. They
+/// are held as records, which take half the memory. A cut can leave a mapping whose offset
+/// no record holds, and [`ReadOnlyIndex::new`] takes such mappings: a list with one of them
+/// is held as it is.
+#[derive(Debug, Clone)]
+enum Stored {
+    Records(Vec<DiskSegmentMapping>),
+    Mappings(Vec<SegmentMapping>),
+}
+
+impl Default for Stored {
+    fn default() -> Self {
+        Self::Records(Vec::new())
+    }
+}
+
+impl Stored {
+    fn of(mut list: Vec<SegmentMapping>) -> Self {
+        if list
+            .iter()
+            .all(|m| DiskSegmentMapping::from_memory(m).is_ok())
+        {
+            let mut records = Vec::new();
+            // Without the memory for the records the list stays as it is.
+            if records.try_reserve_exact(list.len()).is_ok() {
+                let each = list.iter().map(DiskSegmentMapping::from_memory);
+                records.extend(each.filter_map(Result::ok));
+                return Self::Records(records);
+            }
+        }
+        list.shrink_to_fit();
+        Self::Mappings(list)
+    }
+
+    /// [`Self::of`] for the `count` mappings of `list`, without a list of them first.
+    fn collect(
+        count: usize,
+        list: impl Iterator<Item = SegmentMapping> + Clone,
+    ) -> Result<Self, IndexError> {
+        let no_memory = |_| IndexError::NoMemory { mappings: count };
+        if list
+            .clone()
+            .all(|m| DiskSegmentMapping::from_memory(&m).is_ok())
+        {
+            let mut records = Vec::new();
+            records.try_reserve_exact(count).map_err(no_memory)?;
+            records.extend(list.filter_map(|m| DiskSegmentMapping::from_memory(&m).ok()));
+            return Ok(Self::Records(records));
+        }
+        let mut mappings = Vec::new();
+        mappings.try_reserve_exact(count).map_err(no_memory)?;
+        mappings.extend(list);
+        Ok(Self::Mappings(mappings))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Records(records) => records.len(),
+            Self::Mappings(mappings) => mappings.len(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = SegmentMapping> + Clone + '_ {
+        // One of the two lists is empty.
+        let (records, mappings): (&[DiskSegmentMapping], &[SegmentMapping]) = match self {
+            Self::Records(records) => (records, &[]),
+            Self::Mappings(mappings) => (&[], mappings),
+        };
+        records
+            .iter()
+            .map(DiskSegmentMapping::fields)
+            .chain(mappings.iter().copied())
+    }
+
+    /// Adds `mapping` after the last one. A list with a mapping that no record holds is
+    /// held as it is.
+    fn push(&mut self, mapping: SegmentMapping) {
+        match (self, DiskSegmentMapping::from_memory(&mapping)) {
+            (Self::Records(records), Ok(record)) => records.push(record),
+            (Self::Mappings(mappings), _) => mappings.push(mapping),
+            (stored, Err(_)) => {
+                let mut mappings: Vec<_> = stored.iter().collect();
+                mappings.push(mapping);
+                *stored = Self::Mappings(mappings);
+            }
+        }
+    }
+
+    /// Puts `upper`, sorted and apart, on this list, as [`overlay`] does. Records stay
+    /// records, unless a mapping of the result fits none.
+    fn overlay(
+        &mut self,
+        upper: impl Iterator<Item = SegmentMapping> + Clone,
+    ) -> Result<(), IndexError> {
+        match self {
+            Self::Records(records) => {
+                if !overlay(records, upper.clone())? {
+                    let mut mappings = Vec::new();
+                    mappings.try_reserve_exact(records.len()).map_err(|_| {
+                        IndexError::NoMemory {
+                            mappings: records.len(),
+                        }
+                    })?;
+                    mappings.extend(records.iter().map(DiskSegmentMapping::fields));
+                    overlay(&mut mappings, upper)?;
+                    *self = Self::Mappings(mappings);
+                }
+            }
+            Self::Mappings(mappings) => {
+                overlay(mappings, upper)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The list as [`Self::of`] holds it, without room to spare.
+    fn settled(self) -> Self {
+        match self {
+            Self::Records(mut records) => {
+                records.shrink_to_fit();
+                Self::Records(records)
+            }
+            Self::Mappings(mappings) => Self::of(mappings),
+        }
+    }
+
+    /// Drops all that lies at or past the sector `end`.
+    fn cut(&mut self, end: u64) {
+        // Sorted and apart: only the last one that starts below the end can pass it.
+        match self {
+            Self::Records(records) => {
+                records.truncate(records.partition_point(|r| r.fields().offset() < end));
+                if let Some(last) = records.last_mut() {
+                    let mut mapping = last.fields();
+                    if mapping.end() > end {
+                        mapping.backward_end_to(end);
+                        last.set_length(mapping.length());
+                    }
+                }
+            }
+            Self::Mappings(mappings) => {
+                mappings.truncate(mappings.partition_point(|m| m.offset() < end));
+                if let Some(last) = mappings.last_mut()
+                    && last.end() > end
+                {
+                    last.segment.backward_end_to(end);
+                }
+            }
+        }
+    }
+}
+
+/// The lookup of a [`ReadOnlyIndex`] in a list that `read` gives the mappings of.
+fn lookup_sorted<T>(
+    list: &[T],
+    read: impl Fn(&T) -> SegmentMapping,
+    query: Segment,
+    dst: &mut Vec<SegmentMapping>,
+) -> usize {
+    if query.length == 0 || list.is_empty() {
+        return 0;
+    }
+    let end_offset = query.saturating_end();
+
+    let idx = list.partition_point(|m| read(m).end() <= query.offset);
+
+    let start_len = dst.len();
+
+    for m in list.iter().skip(idx) {
+        let mut mp = read(m);
+        if mp.offset() >= end_offset {
+            break;
+        }
+
+        if mp.offset() < query.offset {
+            mp.forward_offset_to(query.offset);
+        }
+        if mp.end() > end_offset {
+            mp.backward_end_to(end_offset);
+        }
+
+        if mp.length() > 0 {
+            dst.push(mp);
+        }
+    }
+
+    dst.len() - start_len
+}
+
+/// Not in the ported source: makes a [`ReadOnlyIndex`] of a list that is not in memory,
+/// one mapping at a time, with the checks of [`ReadOnlyIndex::new`].
+pub(crate) struct ViewBuilder {
+    stored: Stored,
+    floor: u64,
+    count: usize,
+    /// The first mapping that was refused.
+    refused: Option<IndexError>,
+}
+
+impl ViewBuilder {
+    /// Room for `most` mappings.
+    pub(crate) fn with_room(most: usize) -> Result<Self, IndexError> {
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(most)
+            .map_err(|_| IndexError::NoMemory { mappings: most })?;
+        Ok(Self {
+            stored: Stored::Records(records),
+            floor: 0,
+            count: 0,
+            refused: None,
+        })
+    }
+
+    pub(crate) fn push(&mut self, mut mapping: SegmentMapping) {
+        if self.refused.is_some() {
+            return;
+        }
+        if let Err(refused) = admit(&mut mapping, &mut self.floor, self.count) {
+            self.refused = Some(refused);
+            return;
+        }
+        self.count += 1;
+        self.stored.push(mapping);
+    }
+
+    pub(crate) fn finish(self) -> Result<ReadOnlyIndex, IndexError> {
+        match self.refused {
+            Some(refused) => Err(refused),
+            None => Ok(ReadOnlyIndex {
+                stored: self.stored,
+                size: None,
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ReadOnlyIndex {
-    mappings: Vec<SegmentMapping>,
+    stored: Stored,
     /// Not in the ported source: the smallest size, in sectors, of the layers that the
     /// index is of, when one of them has a size. No layer under them shows through at or
     /// past it, in a merge or a stack made of this index.
@@ -372,7 +612,7 @@ impl ReadOnlyIndex {
             admit(mapping, &mut floor, position)?;
         }
         Ok(Self {
-            mappings,
+            stored: Stored::of(mappings),
             size: None,
         })
     }
@@ -386,23 +626,22 @@ impl ReadOnlyIndex {
         }
         // The mappings are cut at this size only: those of a merged index that lie past
         // its smallest size are of layers over the one that is that small.
-        self.mappings = self
-            .mappings
-            .into_iter()
-            .filter_map(|mapping| below(mapping, Some(sectors)))
-            .collect();
+        self.stored.cut(sectors);
         self.size = self.size.into_iter().chain([sectors]).min();
         self
     }
 
-    /// [`ReadOnlyIndex::with_size`] for a shared index, which is kept as it is when it
-    /// already has a size at or below `sectors` and no mapping of it reaches past
-    /// `sectors`. Otherwise the size is recorded, also where nothing is cut, and the
-    /// index is copied only when it is shared.
+    /// [`ReadOnlyIndex::with_size`] for a shared index, which is copied only when the
+    /// size gets smaller or a mapping of it reaches past the size. The smaller size is
+    /// kept also where no mapping is cut: it hides what a later stack puts under it.
     pub(crate) fn shared_with_size(self: Arc<Self>, sectors: u64) -> Arc<Self> {
-        let bounded = self.size.is_some_and(|size| size <= sectors);
-        let past = self.mappings.last().is_some_and(|m| m.end() > sectors);
-        if sectors == 0 || (bounded && !past) {
+        let smaller = self.size.is_none_or(|size| sectors < size);
+        let last = match &self.stored {
+            Stored::Records(records) => records.last().map(DiskSegmentMapping::fields),
+            Stored::Mappings(mappings) => mappings.last().copied(),
+        };
+        let past = last.is_some_and(|m| m.end() > sectors);
+        if sectors == 0 || !(smaller || past) {
             return self;
         }
         Arc::new(Arc::unwrap_or_clone(self).with_size(sectors))
@@ -431,7 +670,7 @@ impl ReadOnlyIndex {
 
         // At most 256 indexes, checked above, so each index gets the tag of its position.
         for ((tag, idx), end) in (0..=u8::MAX).zip(indexes).zip(ends).rev() {
-            for mut m_new in idx.mappings.iter().filter_map(|m| below(*m, end)) {
+            for mut m_new in idx.iter().filter_map(|m| below(m, end)) {
                 // tag = 0 means the newest/top layer
                 // The smaller the tag is, the newer the data is
                 m_new.tag = tag;
@@ -441,7 +680,7 @@ impl ReadOnlyIndex {
 
         // Every mapping came out of a `ReadOnlyIndex`: normalized and checked.
         Ok(Self {
-            mappings: mi.dump(),
+            stored: Stored::collect(mi.len(), mi.iter())?,
             size,
         })
     }
@@ -455,15 +694,16 @@ impl ReadOnlyIndex {
     /// Fails when a lower tag has no room to shift, i.e. `lower` already holds
     /// a mapping with tag `u8::MAX`.
     pub fn stack_onto(&self, lower: &ReadOnlyIndex) -> Result<Self, IndexError> {
-        let mut merged = Vec::new();
-        merged
-            .try_reserve_exact(lower.mappings.len())
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(lower.len())
             .map_err(|_| IndexError::NoMemory {
-                mappings: lower.mappings.len(),
+                mappings: lower.len(),
             })?;
-        for m in &lower.mappings {
+        let mut merged = Stored::Records(records);
+        for m in lower.iter() {
             // Before the cut, so that a full tag is refused whatever the sizes are.
-            let mut m_new = *m;
+            let mut m_new = m;
             let Some(tag) = m.tag.checked_add(1) else {
                 return Err(IndexError::LowerTagFull { tag: m.tag });
             };
@@ -472,17 +712,29 @@ impl ReadOnlyIndex {
                 merged.push(m_new);
             }
         }
-        overlay(&mut merged, self.mappings.iter().map(|&m| tagged(m, 0)))?;
-        merged.shrink_to_fit();
+        merged.overlay(self.iter().map(|m| tagged(m, 0)))?;
         // As in `merge`: every mapping is normalized and checked.
         Ok(Self {
-            mappings: merged,
+            stored: merged.settled(),
             size: self.size.into_iter().chain(lower.size).min(),
         })
     }
 
-    pub fn mappings(&self) -> &[SegmentMapping] {
-        &self.mappings
+    /// A copy of the mappings. [`Self::iter`] takes no memory for them.
+    pub fn mappings(&self) -> Vec<SegmentMapping> {
+        self.iter().collect()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = SegmentMapping> + Clone + '_ {
+        self.stored.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.stored.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -496,7 +748,7 @@ impl ReadOnlyIndex {
 pub struct IndexFold {
     /// Each sorted and apart, the oldest first. Lists and no tree: a tree takes twice the
     /// memory of the map that it becomes.
-    runs: Vec<Vec<SegmentMapping>>,
+    runs: Vec<Stored>,
     /// The indexes that are still to come, which is the tag of the next one plus one.
     left: usize,
     /// As [`ReadOnlyIndex`] has it: the smallest size of the indexes so far.
@@ -516,9 +768,14 @@ impl IndexFold {
         })
     }
 
+    /// The mappings that the fold holds now.
+    pub(crate) fn held(&self) -> usize {
+        self.runs.iter().map(Stored::len).sum()
+    }
+
     /// Puts the next newer index on top.
     pub fn push(&mut self, index: &ReadOnlyIndex) -> Result<(), IndexError> {
-        self.push_mappings(index.mappings.iter().copied(), index.size)
+        self.push_mappings(index.iter(), index.size)
     }
 
     /// [`Self::push`] for mappings that are not in a list, of a layer of `size` sectors.
@@ -544,14 +801,8 @@ impl IndexFold {
         }
         let mappings = mappings.map(move |m| tagged(m, tag));
         match self.runs.last_mut() {
-            Some(top) if top.len() <= count.saturating_mul(2) => overlay(top, mappings)?,
-            _ => {
-                let mut run = Vec::new();
-                run.try_reserve_exact(count)
-                    .map_err(|_| IndexError::NoMemory { mappings: count })?;
-                run.extend(mappings);
-                self.runs.push(run);
-            }
+            Some(top) if top.len() <= count.saturating_mul(2) => top.overlay(mappings)?,
+            _ => self.runs.push(Stored::collect(count, mappings)?),
         }
         while let [.., below, top] = self.runs.as_slice()
             && below.len() <= top.len().saturating_mul(2)
@@ -564,21 +815,16 @@ impl IndexFold {
     /// Drops all that lies at or past the sector `end`.
     fn cut(&mut self, end: u64) {
         for run in &mut self.runs {
-            run.truncate(run.partition_point(|m| m.offset() < end));
-            if let Some(last) = run.last_mut()
-                && last.end() > end
-            {
-                last.segment.backward_end_to(end);
-            }
+            run.cut(end);
         }
-        self.runs.retain(|run| !run.is_empty());
+        self.runs.retain(|run| run.len() > 0);
     }
 
     /// Puts the newest list on the one below it.
     fn merge_top(&mut self) -> Result<(), IndexError> {
         if let Some(top) = self.runs.pop() {
             match self.runs.last_mut() {
-                Some(below) => overlay(below, top.iter().copied())?,
+                Some(below) => below.overlay(top.iter())?,
                 None => self.runs.push(top),
             }
         }
@@ -610,7 +856,7 @@ impl IndexFold {
         while self.runs.len() > 1 {
             self.merge_top()?;
         }
-        let mappings = self.runs.first().map_or(0, Vec::len);
+        let mappings = self.runs.first().map_or(0, Stored::len);
         Ok(above(mappings).then(|| mappings.saturating_add(more)))
     }
 
@@ -618,11 +864,9 @@ impl IndexFold {
         while self.runs.len() > 1 {
             self.merge_top()?;
         }
-        let mut mappings = self.runs.pop().unwrap_or_default();
         // All came out of an index: normalized and checked.
-        mappings.shrink_to_fit();
         Ok(ReadOnlyIndex {
-            mappings,
+            stored: self.runs.pop().unwrap_or_default().settled(),
             size: self.size,
         })
     }
@@ -633,53 +877,86 @@ fn tagged(mut mapping: SegmentMapping, tag: u8) -> SegmentMapping {
     mapping
 }
 
+/// An element of a list that [`overlay`] works on.
+trait Slot: Copy + Default {
+    fn mapping(&self) -> SegmentMapping;
+    /// `None` where this element cannot hold `mapping`.
+    fn holding(mapping: &SegmentMapping) -> Option<Self>;
+}
+
+impl Slot for SegmentMapping {
+    fn mapping(&self) -> SegmentMapping {
+        *self
+    }
+
+    fn holding(mapping: &SegmentMapping) -> Option<Self> {
+        Some(*mapping)
+    }
+}
+
+impl Slot for DiskSegmentMapping {
+    fn mapping(&self) -> SegmentMapping {
+        self.fields()
+    }
+
+    fn holding(mapping: &SegmentMapping) -> Option<Self> {
+        Self::from_memory(mapping).ok()
+    }
+}
+
 /// Puts `upper`, sorted and apart, on `merged`, which is sorted and apart too.
 /// Gives what [`MutableIndex::insert`] of each mapping of `upper` gives, in the
-/// memory of `merged`.
-fn overlay(
-    merged: &mut Vec<SegmentMapping>,
+/// memory of `merged`. `false`, with `merged` as it was, where an element of it
+/// cannot hold a mapping of the result.
+fn overlay<T: Slot>(
+    merged: &mut Vec<T>,
     upper: impl Iterator<Item = SegmentMapping> + Clone,
-) -> Result<(), IndexError> {
+) -> Result<bool, IndexError> {
     let below = merged.len();
     // How far the mappings must move up, so that none is written over before it
     // is read. A first walk counts it.
-    let (mut room, mut written) = (0_usize, 0_usize);
-    walk(merged, 0, upper.clone(), |_, _, read| {
+    let (mut room, mut written, mut held) = (0_usize, 0_usize, true);
+    walk(merged, 0, upper.clone(), |_, mapping, read| {
         written += 1;
         room = room.max(written.saturating_sub(read));
+        held &= T::holding(&mapping).is_some();
     });
+    if !held {
+        return Ok(false);
+    }
     merged
         .try_reserve_exact(room)
         .map_err(|_| IndexError::NoMemory {
             mappings: below.saturating_add(room),
         })?;
-    merged.resize(below + room, SegmentMapping::new(0, 0, 0, false, 0));
+    merged.resize(below + room, T::default());
     merged.copy_within(0..below, room);
     let mut at = 0;
     walk(merged, room, upper, |merged, mapping, _| {
-        if let Some(place) = merged.get_mut(at) {
-            *place = mapping;
+        // The first walk has seen that each of them is held.
+        if let (Some(place), Some(element)) = (merged.get_mut(at), T::holding(&mapping)) {
+            *place = element;
             at += 1;
         }
     });
     merged.truncate(at);
-    Ok(())
+    Ok(true)
 }
 
 /// Gives to `emit`, in order, the mappings of `merged` from `from` with `upper`
 /// on them. With each it says how many of `merged` have been read, and `emit`
 /// may write over those.
-fn walk(
-    merged: &mut [SegmentMapping],
+fn walk<T: Slot>(
+    merged: &mut [T],
     from: usize,
     upper: impl Iterator<Item = SegmentMapping>,
-    mut emit: impl FnMut(&mut [SegmentMapping], SegmentMapping, usize),
+    mut emit: impl FnMut(&mut [T], SegmentMapping, usize),
 ) {
     let mut next = from;
     // The mapping of `merged` that is read and not yet passed.
     let mut head: Option<SegmentMapping> = None;
-    let read_one = |merged: &[SegmentMapping], next: &mut usize| {
-        let mapping = merged.get(*next).copied();
+    let read_one = |merged: &[T], next: &mut usize| {
+        let mapping = merged.get(*next).map(T::mapping);
         *next += usize::from(mapping.is_some());
         mapping
     };
@@ -718,57 +995,87 @@ fn walk(
 
 impl LogIndex for ReadOnlyIndex {
     fn lookup(&self, query: Segment, dst: &mut Vec<SegmentMapping>) -> usize {
-        if query.length == 0 || self.mappings.is_empty() {
-            return 0;
+        match &self.stored {
+            Stored::Records(records) => {
+                lookup_sorted(records, DiskSegmentMapping::fields, query, dst)
+            }
+            Stored::Mappings(mappings) => lookup_sorted(mappings, |m| *m, query, dst),
         }
-        let end_offset = query.saturating_end();
-
-        let idx = self.mappings.partition_point(|m| m.end() <= query.offset);
-
-        let start_len = dst.len();
-
-        for m in self.mappings.iter().skip(idx) {
-            if m.offset() >= end_offset {
-                break;
-            }
-
-            let mut mp = *m;
-            if mp.offset() < query.offset {
-                mp.forward_offset_to(query.offset);
-            }
-            if mp.end() > end_offset {
-                mp.backward_end_to(end_offset);
-            }
-
-            if mp.length() > 0 {
-                dst.push(mp);
-            }
-        }
-
-        dst.len() - start_len
     }
 }
 
+/// Not in the ported source: a record that is ordered by its offset alone, as
+/// [`SegmentMapping`] is.
+#[derive(Debug, Clone, Copy)]
+struct ByOffset(DiskSegmentMapping);
+
+impl ByOffset {
+    /// The key of `offset` in the tree of records. `None` past the last offset that a
+    /// record holds.
+    fn key(offset: u64) -> Option<Self> {
+        DiskSegmentMapping::from_memory(&SegmentMapping::new(offset, 0, 0, true, 0))
+            .ok()
+            .map(Self)
+    }
+
+    fn offset(&self) -> u64 {
+        self.0.fields().offset()
+    }
+}
+
+impl PartialEq for ByOffset {
+    fn eq(&self, other: &Self) -> bool {
+        self.offset() == other.offset()
+    }
+}
+
+impl Eq for ByOffset {}
+
+impl Ord for ByOffset {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.offset().cmp(&other.offset())
+    }
+}
+
+impl PartialOrd for ByOffset {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The mappings of two lists, each in the order of the offsets, in that order.
+fn in_order(
+    first: impl Iterator<Item = SegmentMapping> + Clone,
+    second: impl Iterator<Item = SegmentMapping> + Clone,
+) -> impl Iterator<Item = SegmentMapping> + Clone {
+    let mut first = first.peekable();
+    let mut second = second.peekable();
+    std::iter::from_fn(move || match (first.peek(), second.peek()) {
+        (Some(a), Some(b)) if b < a => second.next(),
+        (Some(_), _) => first.next(),
+        (None, _) => second.next(),
+    })
+}
+
+/// The mappings are sorted and apart. Not in the ported source: they are held as records,
+/// which take half the memory. A cut can leave a mapping whose offset no record holds, and
+/// [`ReadOnlyIndex::merge`] can get a longer mapping than a record holds: those are held
+/// as they are.
 #[derive(Debug, Default)]
 pub struct MutableIndex {
-    mappings: BTreeSet<SegmentMapping>,
+    records: BTreeSet<ByOffset>,
+    others: BTreeSet<SegmentMapping>,
 }
 
 impl MutableIndex {
     /// Not in the ported source: the offset of the mapping that stands `count` places
     /// after the first one at or after `from`.
     pub(crate) fn offset_after(&self, from: u64, count: usize) -> Option<u64> {
-        let key = SegmentMapping::new(from, 0, 0, false, 0);
-        self.mappings
-            .range(key..)
-            .nth(count)
-            .map(SegmentMapping::offset)
+        self.between(from, None).nth(count).map(|m| m.offset())
     }
 
     pub fn new() -> Self {
-        Self {
-            mappings: BTreeSet::new(),
-        }
+        Self::default()
     }
 
     /// Not in the ported source: refuses a mapping that fails
@@ -811,22 +1118,15 @@ impl MutableIndex {
 
         let mut to_remove = Vec::new();
 
-        let scan_end_key = SegmentMapping {
-            segment: Segment::new(m.end(), 0),
-            moffset: 0,
-            zeroed: false,
-            tag: 0,
-        };
-
-        for other in self.mappings.range(..scan_end_key).rev() {
-            if other.end() <= m.offset() {
-                break;
-            }
-            to_remove.push(*other);
-        }
+        // Each tree by itself: the mappings are apart, so those that `m` overlaps are
+        // the last ones below its end in either.
+        let overlaps = |other: &SegmentMapping| other.end() > m.offset();
+        let (records, others) = self.parts(0, Some(m.end()));
+        to_remove.extend(records.rev().take_while(overlaps));
+        to_remove.extend(others.rev().take_while(overlaps));
 
         for old in to_remove {
-            self.mappings.remove(&old);
+            self.remove(&old);
 
             if old.offset() < m.offset() {
                 // old overlay with m like:
@@ -835,7 +1135,7 @@ impl MutableIndex {
                 let mut left = old;
                 left.backward_end_to(m.offset());
                 if left.length() > 0 {
-                    self.mappings.insert(left);
+                    self.put(left);
                 }
             }
 
@@ -846,24 +1146,104 @@ impl MutableIndex {
                 let mut right = old;
                 right.forward_offset_to(m.end());
                 if right.length() > 0 {
-                    self.mappings.insert(right);
+                    self.put(right);
                 }
             }
         }
 
-        self.mappings.insert(m);
+        self.put(m);
+    }
+
+    /// Adds a mapping that overlaps none of the index.
+    fn put(&mut self, m: SegmentMapping) {
+        match DiskSegmentMapping::from_memory(&m) {
+            Ok(record) => {
+                self.records.insert(ByOffset(record));
+            }
+            Err(_) => {
+                self.others.insert(m);
+            }
+        }
+    }
+
+    fn remove(&mut self, m: &SegmentMapping) {
+        let record = ByOffset::key(m.offset());
+        if !record.is_some_and(|key| self.records.remove(&key)) {
+            self.others.remove(m);
+        }
+    }
+
+    /// The mappings of each tree that start at or after `from` and, where there is a
+    /// `to`, below it. `from` is not above `to`.
+    fn parts(
+        &self,
+        from: u64,
+        to: Option<u64>,
+    ) -> (
+        impl DoubleEndedIterator<Item = SegmentMapping> + Clone + '_,
+        impl DoubleEndedIterator<Item = SegmentMapping> + Clone + '_,
+    ) {
+        // Past the last offset of a record there is none to start at, and none to end
+        // before. `BTreeSet::range` panics on a range of two equal excluded ends.
+        let first = match ByOffset::key(from) {
+            Some(key) => Bound::Included(key),
+            None => ByOffset::key(DiskSegmentMapping::OFFSET_MASK)
+                .map_or(Bound::Unbounded, Bound::Excluded),
+        };
+        let last = to
+            .and_then(ByOffset::key)
+            .map_or(Bound::Unbounded, Bound::Excluded);
+        let key = |offset| SegmentMapping::new(offset, 0, 0, false, 0);
+        let records = self.records.range((first, last));
+        let others = self.others.range((
+            Bound::Included(key(from)),
+            to.map_or(Bound::Unbounded, |to| Bound::Excluded(key(to))),
+        ));
+        (records.map(|r| r.0.fields()), others.copied())
+    }
+
+    /// [`Self::parts`] in one list, in the order of the offsets.
+    fn between(
+        &self,
+        from: u64,
+        to: Option<u64>,
+    ) -> impl Iterator<Item = SegmentMapping> + Clone + '_ {
+        let (records, others) = self.parts(from, to);
+        in_order(records, others)
     }
 
     pub fn len(&self) -> usize {
-        self.mappings.len()
+        self.records.len() + self.others.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.mappings.is_empty()
+        self.records.is_empty() && self.others.is_empty()
     }
 
     pub fn dump(&self) -> Vec<SegmentMapping> {
-        self.mappings.iter().cloned().collect()
+        let mut mappings = Vec::with_capacity(self.len());
+        mappings.extend(self.iter());
+        mappings
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = SegmentMapping> + Clone + '_ {
+        self.between(0, None)
+    }
+
+    /// Adds `by` to every tag, which the caller has seen to have room for it. The trees
+    /// are built again in the order of the offsets, their nodes full and near each other,
+    /// which makes `lookup` faster than in a tree made of mappings in no order.
+    fn raise_tags(&mut self, by: u8) {
+        let records = std::mem::take(&mut self.records);
+        self.records = records
+            .into_iter()
+            .map(|ByOffset(mut record)| {
+                record.set_tag(record.fields().tag + by);
+                ByOffset(record)
+            })
+            .collect();
+        let others = std::mem::take(&mut self.others);
+        self.others = others.into_iter().map(|m| tagged(m, m.tag + by)).collect();
     }
 }
 
@@ -875,11 +1255,14 @@ impl LogIndex for MutableIndex {
         let end_offset = query.saturating_end();
         let start_len = dst.len();
 
-        let query_start_key = SegmentMapping::new(query.offset, 0, 0, false, 0);
-        if let Some(left) = self.mappings.range(..query_start_key).next_back()
-            && left.end() > query.offset
-        {
-            let mut mp = *left;
+        // At most one mapping that starts below the query reaches into it: the last
+        // one of its tree.
+        let (mut records, mut others) = self.parts(0, Some(query.offset));
+        let left = [records.next_back(), others.next_back()]
+            .into_iter()
+            .flatten()
+            .find(|left| left.end() > query.offset);
+        if let Some(mut mp) = left {
             if mp.offset() < query.offset {
                 mp.forward_offset_to(query.offset);
             }
@@ -891,9 +1274,7 @@ impl LogIndex for MutableIndex {
             }
         }
 
-        let scan_end_key = SegmentMapping::new(end_offset, 0, 0, false, 0);
-        for m in self.mappings.range(query_start_key..scan_end_key) {
-            let mut mp = *m;
+        for mut mp in self.between(query.offset, Some(end_offset)) {
             // Here mp.offset >= query.offset, so the front needs no clipping.
             if mp.end() > end_offset {
                 mp.backward_end_to(end_offset);
@@ -915,7 +1296,7 @@ pub struct ComboIndex {
 impl ComboIndex {
     /// Not in the ported source, whose `tag += ro_layers_count` is unchecked: an upper
     /// tag that the count takes past `u8::MAX` is refused with
-    /// [`IndexError::UpperTagFull`], before the upper index is rebuilt. `upper` is
+    /// [`IndexError::UpperTagFull`], before a tag of the upper index changes. `upper` is
     /// taken by value and is not handed back with the error.
     ///
     /// Not in the ported source, which takes the count as a `u8`, so that its caller
@@ -935,22 +1316,20 @@ impl ComboIndex {
                 count: ro_layers_count,
             });
         };
-        let mut lower_mappings = lower.iter().flat_map(|index| &index.mappings);
-        if let Some(m) = lower_mappings.find(|m| m.tag >= layers) {
+        let outside = lower
+            .iter()
+            .flat_map(|index| index.iter())
+            .find(|m| m.tag >= layers);
+        if let Some(m) = outside {
             return Err(IndexError::LowerTagNotBelowLayers { tag: m.tag, layers });
         }
         if layers > 0 {
             // FIXME: why do not alter upper directly?
-            let old_mappings: Vec<_> = upper.mappings.iter().cloned().collect();
             let room = u8::MAX - layers;
-            if let Some(m) = old_mappings.iter().find(|m| m.tag > room) {
+            if let Some(m) = upper.iter().find(|m| m.tag > room) {
                 return Err(IndexError::UpperTagFull { tag: m.tag, layers });
             }
-            upper.mappings.clear();
-            for mut m in old_mappings {
-                m.tag += layers;
-                upper.mappings.insert(m);
-            }
+            upper.raise_tags(layers);
         }
         Ok(Self { upper, lower })
     }

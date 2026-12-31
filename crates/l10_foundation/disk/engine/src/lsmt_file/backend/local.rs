@@ -790,6 +790,18 @@ impl VirtualFile for LocalFile {
         .await
     }
 
+    async fn reserve(&self, offset: u64, len: u64) -> Result<bool> {
+        self.inner.require_write("reserve")?;
+        if len == 0 {
+            return Ok(true);
+        }
+        self.offload_write("reserve", move |inner| {
+            reserved(sys::reserve_space(inner.file.as_fd(), offset, len))
+                .with_context(|| format!("reserve {len} bytes at offset {offset}"))
+        })
+        .await
+    }
+
     async fn start_writeback(&self, offset: u64, len: u64) -> Result<bool> {
         if len == 0 {
             return Ok(true);
@@ -843,6 +855,18 @@ impl VirtualFile for LocalFile {
             }
         })
         .await
+    }
+}
+
+/// Whether the space was reserved. A jailed server's filter refuses the call
+/// with `EPERM`, which counts as not supported. It then has no room set aside
+/// for what it reserved it for, so a full disk can fail a later write or flush.
+fn reserved(outcome: sys::SysResult<()>) -> sys::SysResult<bool> {
+    match outcome {
+        Ok(()) => Ok(true),
+        Err(sys::SysError::Errno(Errno::EPERM)) => Ok(false),
+        Err(err) if err.is_unsupported() => Ok(false),
+        Err(err) => Err(err),
     }
 }
 

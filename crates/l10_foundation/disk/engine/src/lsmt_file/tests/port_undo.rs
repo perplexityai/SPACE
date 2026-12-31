@@ -538,7 +538,7 @@ async fn a_write_synced_after_the_lengths_stays_when_the_undo_is_refused() {
         let message = format!(
             "undo_unfinished_seal refused: the index file has {} bytes and not the recorded \
              {index_len}: it is not as it was when the lengths were recorded",
-            index_len + 16
+            index_len + 32
         );
         refused_with_no_change(&w.upper, w.data_len, w.index_len, &message).await;
         let file = w.upper.open(vec![]).await.unwrap();
@@ -744,7 +744,7 @@ async fn an_undo_refuses_what_it_cannot_check() {
     let w = written(LOG).await;
     drop(w.file);
     let (data_len, index_len) = (w.data_len, w.index_len.unwrap());
-    assert_eq!((data_len, index_len), (12288, 4096 + 32));
+    assert_eq!((data_len, index_len), (12288, 4096 + 64));
     let upper = &w.upper;
 
     let longer = |recorded: u64| {
@@ -761,7 +761,7 @@ async fn an_undo_refuses_what_it_cannot_check() {
         upper,
         data_len,
         Some(index_len - 1),
-        "undo_unfinished_seal refused: the recorded index length 4127 is not a header and whole \
+        "undo_unfinished_seal refused: the recorded index length 4159 is not a header and whole \
          records",
     )
     .await;
@@ -1151,7 +1151,8 @@ async fn sync_for_undo_waits_for_a_write_that_was_dropped() {
         "it did not wait"
     );
     w.data.release.notify_one();
-    let expected = (w.data_len + 4096, w.index_len.map(|len| len + 16));
+    // The record of the write, and the sync mark behind it.
+    let expected = (w.data_len + 4096, w.index_len.map(|len| len + 2 * 16));
     assert_eq!(lengths.await.unwrap(), expected);
 }
 
@@ -2079,4 +2080,69 @@ async fn a_refused_sync_for_undo_cuts_nothing() {
         assert_message(&refused(file.sync_for_undo(LIMIT).await), message);
         assert_eq!(data.size().await.unwrap(), GROWN, "{message}");
     }
+}
+
+#[tokio::test]
+async fn a_seal_syncs_its_trailer_before_it_cuts_the_data_file() {
+    let Written {
+        upper,
+        data,
+        file,
+        data_len,
+        index_len,
+        image,
+    } = written(PREALLOCATED).await;
+    data.hold(Call::Sync);
+    let seal = tokio::spawn(async move { file.close_seal().await });
+    data.reached().await;
+    // The trailer is written and the file is not cut.
+    assert!(trailer_at(&upper, TAIL_END - 4096).await.verify_magic());
+    assert_eq!(upper.data.size().await.unwrap(), data_len);
+    data.release();
+    seal.await.unwrap().unwrap();
+    assert_eq!(upper.data.size().await.unwrap(), TAIL_END);
+    assert!(undo(&upper, data_len, index_len).await.unwrap());
+    opens_and_writes(&upper, image, "stopped after the cut").await;
+}
+
+#[tokio::test]
+async fn a_seal_that_cuts_nothing_syncs_its_trailer_too() {
+    for shape in [
+        LOG,
+        Shape::Plain(RwLayout::HybridLogStructured),
+        Shape::Plain(RwLayout::Sparse),
+        Shape::Preallocated(16384),
+        Shape::Preallocated(TAIL_END),
+    ] {
+        let w = written(shape).await;
+        w.data.fail_syncs();
+        // A seal that cannot sync gives no layer, also where it has nothing to cut.
+        refused(w.file.close_seal().await);
+    }
+}
+
+#[tokio::test]
+async fn a_seal_whose_sync_before_the_cut_fails_cuts_nothing_and_marks_the_file() {
+    let w = written(PREALLOCATED).await;
+    w.data.fail_syncs();
+    assert_message(&refused(w.file.close_seal().await), "the sync failed");
+    assert_eq!(w.upper.data.size().await.unwrap(), w.data_len);
+    assert_message(
+        &refused(w.file.sync().await),
+        "An earlier sync of this file failed.",
+    );
+    drop(w.file);
+    undo(&w.upper, w.data_len, w.index_len).await.unwrap();
+    opens_and_writes(&w.upper, w.image, "stopped before the sync").await;
+}
+
+/// Without the prefix of a refusal the caller makes the call again.
+#[tokio::test]
+async fn a_failed_read_of_an_undo_is_no_refusal() {
+    let w = written(LOG).await;
+    drop(w.file);
+    w.data.fail_next_call();
+    let index = w.upper.index.clone() as Arc<dyn VirtualFile>;
+    let undone = undo_unfinished_seal(w.data.clone(), Some(index), w.data_len, w.index_len);
+    assert_message(&refused(undone.await), "the call failed");
 }

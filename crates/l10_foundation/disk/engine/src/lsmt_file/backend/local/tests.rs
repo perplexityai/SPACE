@@ -240,3 +240,27 @@ async fn test_local_file_sync() {
     let data = file.read_at(0, 512).await.unwrap();
     assert_eq!(data.as_ref(), &[0xAA; 512]);
 }
+
+/// The cut to length 0 comes after the setup of direct I/O only where the caller asks for
+/// `truncate` and for `direct_io`: this test gives the decision each of its four rows.
+#[test]
+fn the_truncate_comes_after_the_direct_io_setup_only_with_direct_io() {
+    let after_setup = truncate_after_direct_io_setup;
+    assert!(!after_setup(false, false), "no truncate, buffered");
+    assert!(!after_setup(false, true), "no truncate, direct I/O");
+    assert!(!after_setup(true, false), "truncate, buffered");
+    assert!(after_setup(true, true), "truncate, direct I/O");
+}
+
+#[test]
+fn a_refused_reservation_is_not_reserved_and_a_full_disk_still_fails() {
+    let refused = |errno| super::reserved(Err(crate::lsmt_file::sys::SysError::Errno(errno)));
+    assert!(matches!(refused(nix::errno::Errno::EPERM), Ok(false)));
+    let full = refused(nix::errno::Errno::ENOSPC);
+    assert!(matches!(
+        full,
+        Err(crate::lsmt_file::sys::SysError::Errno(
+            nix::errno::Errno::ENOSPC
+        ))
+    ));
+}

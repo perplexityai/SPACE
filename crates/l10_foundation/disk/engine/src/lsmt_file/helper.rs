@@ -7,11 +7,14 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1121-1177 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
+use super::layer_digest::meta_sha256;
+use super::stand_ins::parse_tag;
 use super::types::*;
 use crate::lsmt_file::error::UnknownVersionError;
 use crate::lsmt_file::error::{
-    Context, FileError, ParentError, ReadBufferError, Result, SealError, bail, ensure,
+    Context, FileError, ParentError, ReadBufferError, Result, SealError, StandInError, bail, ensure,
 };
+use crate::lsmt_file::types::SealProof;
 use futures_util::stream::{self, StreamExt};
 use std::fs::File;
 use std::mem::size_of;
@@ -26,11 +29,41 @@ use crate::lsmt_file::aligned_buffer::AlignedBuffer;
 use crate::lsmt_file::io::vfile_io::{DirectWrite, write_exact};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
-use crate::lsmt_index::index::{Segment, SegmentMapping, admit};
+use crate::lsmt_index::index::{ReadOnlyIndex, Segment, SegmentMapping, ViewBuilder, admit};
 
 /// The offset of the record of length 0 that fills an unused place of an index: all 50
 /// bits set.
 const UNUSED_OFFSET: u64 = (1 << 50) - 1;
+
+/// Not in the ported source. The tag of a sync mark: a record of an unused place whose
+/// physical offset is the count of records, from the first one of the index file, that a
+/// sync covers. A loader skips it, as every record of an unused place.
+const SYNC_MARK_TAG: u8 = 0x53;
+
+/// The sync mark that covers the first `covered` records.
+pub(super) fn sync_mark(covered: u64) -> Result<DiskSegmentMapping> {
+    unused_record(covered, SYNC_MARK_TAG)
+}
+
+/// A record of an unused place with no other field set.
+pub(super) fn padding_record() -> Result<DiskSegmentMapping> {
+    unused_record(0, 0)
+}
+
+fn unused_record(moffset: u64, tag: u8) -> Result<DiskSegmentMapping> {
+    let m = SegmentMapping::new(UNUSED_OFFSET, 0, moffset, false, tag);
+    DiskSegmentMapping::from_memory(&m).context("a record of an unused place")
+}
+
+/// The count that the record in `bytes` covers, if it is a sync mark.
+pub(super) fn sync_mark_count(bytes: &[u8]) -> Option<u64> {
+    let m = DiskSegmentMapping::read_from_bytes(bytes)
+        .ok()?
+        .to_memory()
+        .ok()?;
+    (m.offset() == UNUSED_OFFSET && m.length() == 0 && !m.zeroed && m.tag == SYNC_MARK_TAG)
+        .then_some(m.moffset)
+}
 
 /// Validate the headers and physical layout of an unsealed RW layer pair.
 ///
@@ -202,6 +235,16 @@ pub async fn read_sealed_parent_uuid(file: &Arc<dyn VirtualFile>) -> Result<Opti
     Ok(parent.filter(|uuid| !uuid.is_nil()))
 }
 
+/// The proof of the sealed layer whose file is `file`, from its own trailer and size. It
+/// says nothing of whether that is the layer a caller meant: only for a caller that has
+/// checked the bytes another way.
+pub async fn read_seal_proof(file: &Arc<dyn VirtualFile>) -> Result<SealProof> {
+    let size = file.size().await?;
+    let trailer = verify_ht(file, true, size).await?;
+    let uuid = parse_uuid_field(&trailer.uuid).context("the trailer has no uuid")?;
+    SealProof::new(uuid, size).context("the sealed layer cannot be proven")
+}
+
 /// The parent field `field`, up to its first zero byte: `Some(None)` when that is empty,
 /// and `None` when it is other text than a hyphenated uuid.
 fn hyphenated_parent(field: &[u8]) -> Option<Option<Uuid>> {
@@ -227,6 +270,38 @@ pub(super) fn parse_parent_field(field: &[u8]) -> ParentField {
         Some(uuid) if !uuid.is_nil() => ParentField::Named(uuid),
         _ => ParentField::Malformed,
     }
+}
+
+/// Names `parent` as the parent in the header of the data file `data_file`, and, when
+/// `sealed`, in its trailer too. The caller says which the file is: the last block of a
+/// file that is not sealed holds guest data, which can look like a trailer.
+///
+/// It changes no other byte and does not sync. Each copy is written on its own, so a
+/// caller that is stopped between them makes the call again.
+#[cfg(test)]
+pub(super) async fn set_data_file_parent(
+    data_file: &Arc<dyn VirtualFile>,
+    parent: Option<Uuid>,
+    sealed: bool,
+) -> Result<()> {
+    let header = verify_ht(data_file, false, 0).await?;
+    let mut blocks = vec![(0, header)];
+    if sealed {
+        let size = data_file.size().await?;
+        let trailer = verify_ht(data_file, true, size).await?;
+        ensure!(
+            trailer.uuid == header.uuid,
+            "the header and the trailer name different layers"
+        );
+        blocks.push((size - HEADER_SIZE, trailer));
+    }
+    for (offset, mut block) in blocks {
+        fill_uuid_field(&mut block.parent_uuid, parent);
+        let mut bytes = AlignedBuffer::new(HEADER_SIZE as usize, ALIGNMENT_USIZE)?;
+        copy_header_block(bytes.as_mut(), &block);
+        write_exact(&DirectWrite, data_file.as_ref(), offset, bytes.as_ref()).await?;
+    }
+    Ok(())
 }
 
 pub(super) fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
@@ -660,8 +735,30 @@ pub(super) async fn read_sealed_metadata(layer: &SealedLayer) -> Result<ReadOnly
         .into());
     }
     ensure_whole_sectors(trailer.virtual_size.get())?;
+    if let Some(sealed) = proof.meta_sha256()
+        && meta_sha256(file).await? != hex::encode(sealed)
+    {
+        return Err(SealError::MetaSha256Differs {
+            sealed: proof.uuid(),
+        }
+        .into());
+    }
+    // Only for a layer that the caller lists: the tag of another is not looked at.
+    let stand_ins = proof.stand_ins();
+    if let Some(listed) = stand_ins {
+        let in_file = parse_tag(proof.uuid(), &trailer.user_tag)?;
+        if in_file != Some(listed) {
+            return Err(StandInError::Differs {
+                layer: proof.uuid(),
+                listed: listed.ids().to_vec(),
+                in_file: in_file.map_or_else(Vec::new, |ids| ids.ids().to_vec()),
+            }
+            .into());
+        }
+    }
     Ok(ReadOnlyLayerMetadata {
         uuid: proof.uuid(),
+        stand_ins,
         parent: parse_parent_field(&trailer.parent_uuid),
         virtual_size: trailer.virtual_size.get(),
         index_offset: trailer.index_offset.get(),
@@ -706,26 +803,35 @@ pub(super) async fn load_readonly_layers_metadata(
         .collect()
 }
 
-/// Loads the index of a sealed layer. Its place and count are the words of the layer file,
-/// so they are checked before memory is taken for them: the count must be at most
-/// `MAX_SEALED_INDEX_MAPPINGS`, and the index must lie between the header block and the
-/// trailer block. Of the `index_size` records, one of length 0 is an error, except the
-/// padding records of the source at the end of the index.
-pub(super) async fn load_sealed_layer_index(
+/// Loads the index of a sealed layer, with no list of mappings in between. Its place and
+/// count are the words of the layer file, so they are checked before memory is taken for
+/// them: the count must be at most `MAX_SEALED_INDEX_MAPPINGS`, and the index must lie
+/// between the header block and the trailer block. Of the `index_size` records, one of
+/// length 0 is an error, except the padding records of the source at the end of the index.
+pub(super) async fn load_sealed_layer_view(
     file: &Arc<dyn VirtualFile>,
     index_offset: u64,
     index_size: u64,
-) -> Result<Vec<SegmentMapping>> {
+) -> Result<ReadOnlyIndex> {
     let count = sealed_index_count(file, index_offset, index_size).await?;
     let records = read_sealed_records(file, index_offset, count).await?;
-    // Not in the ported source, which parses on the runtime thread: an index of millions of
-    // records would hold the thread for as long.
     tokio::task::spawn_blocking(move || -> Result<_> {
-        let mappings = mappings_of(&records, count, true)?;
-        for m in &mappings {
-            check_data_place(m, index_offset)?;
+        let (chunks, _) = records.as_chunks::<{ size_of::<DiskSegmentMapping>() }>();
+        let mut view = ViewBuilder::with_room(chunks.len())?;
+        // One pass. A record that cannot be decoded is refused first, then a data place,
+        // then the list.
+        let mut place = Ok(());
+        for bytes in chunks {
+            let Some(m) = mapping_of(bytes, true)? else {
+                continue;
+            };
+            if place.is_ok() {
+                place = check_data_place(&m, index_offset);
+            }
+            view.push(m);
         }
-        Ok(mappings)
+        place?;
+        Ok(view.finish()?)
     })
     .await
     .context("parse the index")?
@@ -766,7 +872,7 @@ async fn sealed_index_count(
 
 /// Not in the ported source: the bytes of a record lie between the header block
 /// and the index.
-fn check_data_place(m: &SegmentMapping, index_offset: u64) -> Result<()> {
+pub(super) fn check_data_place(m: &SegmentMapping, index_offset: u64) -> Result<()> {
     if m.zeroed {
         return Ok(());
     }
@@ -786,12 +892,21 @@ fn check_data_place(m: &SegmentMapping, index_offset: u64) -> Result<()> {
 
 /// The index of a sealed layer as the bytes of its records, which take half the
 /// memory of the mappings. Each record has passed the checks of
-/// [`load_sealed_layer_index`] and of `ReadOnlyIndex::new`.
-pub(super) struct SealedRecords(Vec<u8>);
+/// [`load_sealed_layer_view`].
+pub(super) struct SealedRecords {
+    bytes: Vec<u8>,
+    /// The mappings that the check counted: the records without the padding.
+    count: usize,
+}
 
 impl SealedRecords {
+    /// The length of [`SealedRecords::mappings`], with no record decoded.
+    pub(super) fn count(&self) -> usize {
+        self.count
+    }
+
     pub(super) fn mappings(&self) -> impl Iterator<Item = SegmentMapping> + Clone + '_ {
-        self.0
+        self.bytes
             .as_chunks::<{ size_of::<DiskSegmentMapping>() }>()
             .0
             .iter()
@@ -826,7 +941,10 @@ pub(super) async fn load_sealed_layer_records(
             admit(&mut m, &mut floor, position)?;
             position += 1;
         }
-        Ok(SealedRecords(raw_bytes))
+        Ok(SealedRecords {
+            bytes: raw_bytes,
+            count: position,
+        })
     })
     .await
     .context("check the index")?
@@ -841,8 +959,8 @@ const SOURCE_PADDING_RECORD: [u8; size_of::<DiskSegmentMapping>()] = [
 
 /// Refuses, of the counted records of a sealed layer, one of length 0 that is not
 /// [`SOURCE_PADDING_RECORD`], and one of another length after a padding record.
-/// [`load_index`] is looser: it skips every record of length 0 at the unused offset,
-/// whatever its other fields. The records can come in pieces, in their order.
+/// The loader of the records of a write file is looser: it skips every record of length 0
+/// at the unused offset, whatever its other fields. The records can come in pieces, in their order.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct CountedCheck {
     place: usize,
@@ -906,7 +1024,11 @@ pub(super) fn try_vec_with_capacity<T>(
 }
 
 /// The bytes of `count` records at `offset`.
-async fn read_records(file: &Arc<dyn VirtualFile>, offset: u64, count: usize) -> Result<Vec<u8>> {
+pub(super) async fn read_records(
+    file: &Arc<dyn VirtualFile>,
+    offset: u64,
+    count: usize,
+) -> Result<Vec<u8>> {
     let size_bytes = count
         .checked_mul(size_of::<DiskSegmentMapping>())
         .context("index size overflow")?;
@@ -926,6 +1048,7 @@ async fn read_records(file: &Arc<dyn VirtualFile>, offset: u64, count: usize) ->
     Ok(raw_bytes)
 }
 
+#[cfg(test)]
 async fn load_index(
     file: &Arc<dyn VirtualFile>,
     offset: u64,
@@ -946,7 +1069,7 @@ async fn load_index(
 }
 
 /// The mapping of one record. `None` for the record of an unused place.
-fn mapping_of(bytes: &[u8], reset_tag: bool) -> Result<Option<SegmentMapping>> {
+pub(super) fn mapping_of(bytes: &[u8], reset_tag: bool) -> Result<Option<SegmentMapping>> {
     let dm = DiskSegmentMapping::read_from_bytes(bytes)
         .map_err(|_| FileError::msg("Invalid DiskSegmentMapping"))?;
 
@@ -986,6 +1109,7 @@ pub(super) fn mappings_of(
     Ok(mappings)
 }
 
+#[cfg(test)]
 pub(super) async fn load_index_and_reset_tags(
     file: &Arc<dyn VirtualFile>,
     offset: u64,

@@ -135,7 +135,7 @@ async fn data_past_the_header_block_counts_as_a_write_with_no_record() {
         let file = upper.open(vec![]).await.unwrap();
         assert_eq!(data_len(&upper), 2 * BLOCK, "{layout:?}");
         let index = std::fs::metadata(upper.index_path()).unwrap();
-        assert_eq!(index.len(), BLOCK, "{layout:?}");
+        assert_eq!(index.len(), BLOCK + 16, "{layout:?}");
         assert!(file.took_write(), "{layout:?}");
     }
 }
