@@ -1207,6 +1207,17 @@ field, or what a function other than a free one does with a block it is given.
 It does not follow control flow: a `&mut` future that a `select!` in a loop
 runs to its end is still reported.
 
+Three more limits:
+
+- A future moved into an `async` block or a closure counts as finished where the
+  body awaits it, so a drop of that block or closure is not reported.
+- A file has one map of imported names. A `use` of the file wins over one of a
+  module inside it, so that module's code reads the name as the file's import
+  does; of two sibling modules, the first wins. A name the file does not import
+  but defines still reads as a nested module's import of it.
+- A type is its crate and name, not its module: two types of one name in a crate
+  are one, so a call on either can be reported for the other.
+
 A last part, `[[unseen_call]]`, records production method calls of a listed
 function that the rule cannot resolve: the calls it misses today, by `file`,
 `function` and `callee`, matched on the method name. The growth step

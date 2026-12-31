@@ -612,3 +612,190 @@ fn the_unseen_calls_cannot_grow_once_the_base_branch_has_the_rule() {
     ctx.base_architecture = base("");
     assert_eq!(found(&ctx), Vec::<String>::new());
 }
+
+#[test]
+fn each_binding_tail_and_aggregate_keeps_its_own_futures() {
+    let callers = r#"
+pub fn returned() -> Guarded<impl Future<Output = ()>, Fail> {
+    let future = stop();
+    future
+}
+pub async fn value_of_a_block() {
+    let call = { let future = stop(); future };
+    call.await;
+}
+pub fn block_discarded() {
+    { let future = stop(); future };
+}
+pub async fn shadowed() {
+    let _call = stop();
+    let _call = stop();
+    _call.await;
+}
+pub async fn shadowed_by_a_value() {
+    let call = stop();
+    let call = other();
+    call.await;
+}
+pub async fn reassigned() {
+    let mut call = stop();
+    call = stop();
+    call.await;
+}
+pub fn in_a_tuple() {
+    let _pending = (stop(),);
+}
+pub fn in_an_array() {
+    let _pending = [stop()];
+}
+pub fn repeated() {
+    let _pending = [stop(); 1];
+}
+pub async fn second_of_a_pattern() {
+    let (_first, second) = (1, stop());
+    second.await;
+}
+"#;
+    let dir = workspace(&format!("{STOP}{callers}"), &[]);
+    let dropped = dropped(&dir);
+    assert_eq!(
+        dropped,
+        [
+            "block_discarded: stop dropped without being awaited",
+            "in_a_tuple: stop dropped without being awaited",
+            "in_an_array: stop dropped without being awaited",
+            "reassigned: stop dropped without being awaited",
+            "repeated: stop dropped without being awaited",
+            "shadowed: stop dropped without being awaited",
+            "shadowed_by_a_value: stop dropped without being awaited",
+        ]
+    );
+}
+
+#[test]
+fn a_call_or_type_is_followed_through_another_name_and_a_fallback() {
+    let callers = r#"
+use crate::stop as halt;
+use crate::device::Device as Dev;
+pub mod device {
+    pub struct Device;
+    impl Device {
+        pub fn close(self) -> Guarded<impl Future<Output = ()>, Fail> {}
+    }
+}
+pub fn aliased_call() {
+    drop(halt());
+}
+pub fn aliased_type(device: Dev) {
+    drop(device.close());
+}
+pub async fn in_a_fallback() {
+    tokio::select! {
+        _ = pending(), if false => {}
+        else => { drop(stop()); }
+    }
+}
+"#;
+    let dir = workspace(&format!("{STOP}{callers}"), &[]);
+    assert_eq!(
+        dropped(&dir),
+        [
+            "aliased_call: stop dropped without being awaited",
+            "aliased_type: Device::close dropped without being awaited",
+            "in_a_fallback: stop dropped without being awaited",
+        ]
+    );
+}
+
+#[test]
+fn only_a_cfg_that_requires_test_hides_a_call() {
+    let source = r#"
+pub struct Device;
+impl Device {
+    #[cfg(all(any(unix, test), target_pointer_width = "64"))]
+    pub async fn either(self) {}
+    #[cfg(any(test, feature = "x"))]
+    pub async fn featured(self) {}
+    #[cfg(not(test))]
+    pub async fn production(self) {}
+    #[cfg(all(unix, any(test)))]
+    pub async fn nested(self) {}
+    #[cfg(any(all(test, unix), test))]
+    pub async fn every_arm(self) {}
+}
+"#;
+    let dir = workspace(source, &[]);
+    assert_eq!(
+        found(&load(&dir)),
+        [
+            "guarded_calls Device::either",
+            "guarded_calls Device::featured",
+            "guarded_calls Device::production",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_directory_is_not_read_twice() {
+    let case = "pub fn let_go() { drop(crate::stop()); }\n";
+    let dir = workspace(STOP, &[("a/src/nested/case.rs", case)]);
+    std::os::unix::fs::symlink("nested", dir.path().join("a/src/alias")).expect("link");
+    assert_eq!(
+        dropped(&dir),
+        ["let_go: stop dropped without being awaited"]
+    );
+}
+
+#[test]
+fn a_binding_of_a_mutable_borrow_does_not_give_the_future_away() {
+    let callers = r#"
+pub async fn lent_then_awaited() {
+    let mut call = pin!(stop());
+    let handle = call.as_mut();
+    let _ = tokio::time::timeout(LIMIT, handle).await;
+    call.await;
+}
+pub async fn lent_twice() {
+    let mut call = pin!(stop());
+    let first = &mut call;
+    let second;
+    second = first;
+    tokio::select! { () = second => {} }
+    call.await;
+}
+pub async fn lent_and_left() {
+    let mut call = pin!(stop());
+    let handle = &mut call;
+    let _ = tokio::time::timeout(LIMIT, handle).await;
+}
+"#;
+    let dir = workspace(&format!("{STOP}{callers}"), &[]);
+    assert_eq!(dropped(&dir), ["lent_and_left: stop given to a timeout"]);
+}
+
+#[test]
+fn a_nested_modules_import_does_not_replace_the_files_own() {
+    let production = "use g::Device;\npub fn let_go(device: Device) { drop(device.stop()); }\n\
+                      #[cfg(test)]\nmod tests { use o::Device; }\n";
+    let guarded = "pub struct Device;\n\
+                   impl Device { pub fn stop(self) -> Guarded<F, Fail> {} }\n\
+                   drop_sweep! { policy: Fail, test: held, dropped_exit: 1, case: |c| {} }\n";
+    let dir = workspace(
+        production,
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"a\", \"g\", \"o\"]\n",
+            ),
+            ("g/Cargo.toml", "[package]\nname = \"g\"\n"),
+            ("g/src/lib.rs", guarded),
+            ("o/Cargo.toml", "[package]\nname = \"o\"\n"),
+            ("o/src/lib.rs", "pub struct Device;\n"),
+        ],
+    );
+    assert_eq!(
+        dropped(&dir),
+        ["let_go: Device::stop dropped without being awaited"]
+    );
+}

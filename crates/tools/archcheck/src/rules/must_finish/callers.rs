@@ -132,6 +132,10 @@ type Wrappers = BTreeMap<(String, String), BTreeSet<usize>>;
 struct Scope {
     types: BTreeMap<String, Option<Ty>>,
     futures: BTreeMap<String, Vec<usize>>,
+    /// What a name stood for before this scope gave it something else.
+    replaced: Vec<usize>,
+    /// The names that hold a future by `&mut` only.
+    lent: BTreeSet<String>,
 }
 
 /// The futures the value of an expression holds.
@@ -268,7 +272,7 @@ impl Walk<'_> {
                 .and_modify(|all| all.retain(|position| awaited.contains(position)))
                 .or_insert(awaited);
         }
-        self.leave();
+        self.leave(&[]);
         self.report();
         self.function.pop();
         self.test_code = test;
@@ -283,7 +287,7 @@ impl Walk<'_> {
                 && takes_future(&input.ty, &sig.generics)
             {
                 for value in self.value(Vec::new()) {
-                    self.bind(name.ident.to_string(), vec![value]);
+                    self.bind(name.ident.to_string(), vec![value], false);
                     given.push((position, value));
                 }
             }
@@ -360,12 +364,7 @@ impl Walk<'_> {
     /// A hazard to the value of `expr`. Through `&mut` the future lives on, and
     /// is dropped only if nothing awaits it afterwards.
     fn hazard_by(&mut self, expr: &Expr, held: &[usize], why: &'static str) {
-        let borrows = match expr {
-            Expr::Reference(reference) => reference.mutability.is_some(),
-            Expr::MethodCall(call) => call.method == "as_mut",
-            _ => false,
-        };
-        if !borrows {
+        if !self.borrows(expr) {
             return self.hazard(held, why);
         }
         for &value in held {
@@ -373,6 +372,23 @@ impl Walk<'_> {
                 value.borrowed.get_or_insert(why);
                 value.used = true;
             }
+        }
+    }
+
+    /// Whether the value of `expr` is a `&mut` to a future, not the future.
+    fn borrows(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Reference(reference) => reference.mutability.is_some(),
+            Expr::MethodCall(call) => call.method == "as_mut",
+            Expr::Path(path) => path.path.get_ident().is_some_and(|name| {
+                let name = name.to_string();
+                self.scopes
+                    .iter()
+                    .rev()
+                    .find(|scope| scope.futures.contains_key(&name))
+                    .is_some_and(|scope| scope.lent.contains(&name))
+            }),
+            _ => false,
         }
     }
 
@@ -407,10 +423,13 @@ impl Walk<'_> {
         self.hazard(&unused, DROPPED);
     }
 
-    fn leave(&mut self) {
+    /// Ends the innermost scope. What is in `value`, its value, goes on.
+    fn leave(&mut self, value: &[usize]) {
         if let Some(scope) = self.scopes.pop() {
-            for held in scope.futures.values() {
-                self.drop_unused(held);
+            for held in scope.futures.values().chain([&scope.replaced]) {
+                let mut left = held.clone();
+                left.retain(|held| !value.contains(held));
+                self.drop_unused(&left);
             }
         }
     }
@@ -433,11 +452,16 @@ impl Walk<'_> {
                         None => (Held::new(), None),
                     };
                     self.declare(&local.pat, ty);
-                    if !held.is_empty() {
-                        match bound_name(&local.pat) {
-                            Some(name) => self.bind(name, held),
-                            None => self.drop_unused(&held),
-                        }
+                    let names = bound_names(&local.pat);
+                    if names.is_empty() {
+                        self.drop_unused(&held);
+                    }
+                    let lent = local
+                        .init
+                        .as_ref()
+                        .is_some_and(|init| self.borrows(&init.expr));
+                    for name in names {
+                        self.bind(name, held.clone(), lent);
                     }
                 }
                 Stmt::Expr(expr, semi) => {
@@ -460,13 +484,24 @@ impl Walk<'_> {
                 }
             }
         }
-        self.leave();
+        self.leave(&tail);
         tail
     }
 
-    fn bind(&mut self, name: String, held: Held) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.futures.entry(name).or_default().extend(held);
+    fn bind(&mut self, name: String, held: Held, lent: bool) {
+        let Some(scope) = self.scopes.last_mut() else {
+            return;
+        };
+        if held.is_empty() && !scope.futures.contains_key(&name) {
+            return;
+        }
+        if lent {
+            scope.lent.insert(name.clone());
+        } else {
+            scope.lent.remove(&name);
+        }
+        if let Some(before) = scope.futures.insert(name, held) {
+            scope.replaced.extend(before);
         }
     }
 
@@ -485,8 +520,8 @@ impl Walk<'_> {
         self.keep(&held);
     }
 
-    fn call_site(&mut self, callee: &Ident, owner: &str) -> Held {
-        let name = callee.to_string();
+    /// `name` is the target's own, which `written` may import as another.
+    fn call_site(&mut self, written: &Ident, name: String, owner: &str) -> Held {
         let callee_name = if owner.is_empty() {
             name
         } else {
@@ -494,7 +529,7 @@ impl Walk<'_> {
         };
         self.sites.push(Site {
             callee: callee_name,
-            line: callee.span().start().line,
+            line: written.span().start().line,
         });
         self.value(vec![self.sites.len() - 1])
     }
@@ -594,6 +629,12 @@ impl Walk<'_> {
                     self.value(inside)
                 }
             }
+            Expr::Tuple(expr) => expr.elems.iter().flat_map(|e| self.expr(e)).collect(),
+            Expr::Array(expr) => expr.elems.iter().flat_map(|e| self.expr(e)).collect(),
+            Expr::Repeat(expr) => {
+                self.pass(&expr.len);
+                self.expr(&expr.expr)
+            }
             Expr::Struct(expr) => {
                 for field in &expr.fields {
                     let held = self.expr(&field.expr);
@@ -608,9 +649,10 @@ impl Walk<'_> {
                 let held = self.expr(&expr.right);
                 match &*expr.left {
                     Expr::Field(_) => self.hazard(&held, IN_STRUCT),
-                    Expr::Path(path) if !held.is_empty() => {
+                    Expr::Path(path) => {
                         if let Some(name) = path.path.get_ident() {
-                            self.bind(name.to_string(), held);
+                            let lent = self.borrows(&expr.right);
+                            self.bind(name.to_string(), held, lent);
                         }
                     }
                     Expr::Infer(_) => self.drop_unused(&held),
@@ -623,7 +665,7 @@ impl Walk<'_> {
                 self.scopes.push(Scope::default());
                 self.pass(&expr.cond);
                 let mut held = self.block(&expr.then_branch);
-                self.leave();
+                self.leave(&[]);
                 if let Some((_, other)) = &expr.else_branch {
                     held.extend(self.expr(other));
                 }
@@ -646,7 +688,7 @@ impl Walk<'_> {
                         self.pass(guard);
                     }
                     held.extend(self.expr(&arm.body));
-                    self.leave();
+                    self.leave(&held);
                 }
                 held
             }
@@ -656,7 +698,7 @@ impl Walk<'_> {
                     self.declare(input, None);
                 }
                 self.pass(&expr.body);
-                self.leave();
+                self.leave(&[]);
                 Held::new()
             }
             Expr::While(expr) => {
@@ -664,7 +706,7 @@ impl Walk<'_> {
                 self.pass(&expr.cond);
                 let held = self.block(&expr.body);
                 self.drop_unused(&held);
-                self.leave();
+                self.leave(&[]);
                 Held::new()
             }
             Expr::ForLoop(expr) => {
@@ -673,7 +715,7 @@ impl Walk<'_> {
                 self.declare(&expr.pat, None);
                 let held = self.block(&expr.body);
                 self.drop_unused(&held);
-                self.leave();
+                self.leave(&[]);
                 Held::new()
             }
             Expr::Loop(expr) => {
@@ -698,7 +740,7 @@ impl Walk<'_> {
             }
             return Held::new();
         };
-        let path = segments(&function.path);
+        let path = self.index.written(self.source, &segments(&function.path));
         let last = path.last().map(String::as_str).unwrap_or_default();
         let arguments: Vec<Held> = call.args.iter().map(|a| self.expr(a)).collect();
         let all: Held = arguments.concat();
@@ -736,7 +778,7 @@ impl Walk<'_> {
             && let Some(owner) = self.path_target(&path)
             && let Some(segment) = function.path.segments.last()
         {
-            return self.call_site(&segment.ident, &owner);
+            return self.call_site(&segment.ident, last.to_owned(), &owner);
         }
         Held::new()
     }
@@ -802,7 +844,7 @@ impl Walk<'_> {
         if let Some(ty) = self.infer(&call.receiver)
             && let Some(owner) = self.method_target(&ty, &name).map(str::to_owned)
         {
-            return self.call_site(&call.method, &owner);
+            return self.call_site(&call.method, name, &owner);
         }
         if !self.test_code {
             let key = (self.source.path.clone(), self.function.join("::"), name);
@@ -829,7 +871,12 @@ impl Walk<'_> {
                         self.pass(condition);
                     }
                     self.pass(&branch.handler);
-                    self.leave();
+                    self.leave(&[]);
+                }
+                if let Some(fallback) = &select.fallback {
+                    self.scopes.push(Scope::default());
+                    self.pass(fallback);
+                    self.leave(&[]);
                 }
             }
             return Held::new();
@@ -952,28 +999,27 @@ fn takes_future(ty: &syn::Type, generics: &syn::Generics) -> bool {
     }
 }
 
-/// The first name a pattern binds, or `None` for one that drops its value.
-fn bound_name(pat: &Pat) -> Option<String> {
+/// The names a pattern binds; none for one that drops its value. Which part
+/// of the value each gets is not followed: each stands for all of it.
+fn bound_names(pat: &Pat) -> Vec<String> {
     match pat {
-        Pat::Ident(pat) => Some(pat.ident.to_string()),
-        Pat::Type(pat) => bound_name(&pat.pat),
-        Pat::TupleStruct(pat) => pat.elems.iter().find_map(bound_name),
-        Pat::Tuple(pat) => pat.elems.iter().find_map(bound_name),
-        _ => None,
+        Pat::Ident(pat) => vec![pat.ident.to_string()],
+        Pat::Type(pat) => bound_names(&pat.pat),
+        Pat::TupleStruct(pat) => pat.elems.iter().flat_map(bound_names).collect(),
+        Pat::Tuple(pat) => pat.elems.iter().flat_map(bound_names).collect(),
+        Pat::Slice(pat) => pat.elems.iter().flat_map(bound_names).collect(),
+        _ => Vec::new(),
     }
 }
 
 /// The sub-expressions of the kinds that only hand values on.
 fn others(expr: &Expr) -> Vec<&Expr> {
     match expr {
-        Expr::Array(expr) => expr.elems.iter().collect(),
-        Expr::Tuple(expr) => expr.elems.iter().collect(),
         Expr::Binary(expr) => vec![&*expr.left, &*expr.right],
         Expr::Unary(expr) => vec![&*expr.expr],
         Expr::Cast(expr) => vec![&*expr.expr],
         Expr::Field(expr) => vec![&*expr.base],
         Expr::Index(expr) => vec![&*expr.expr, &*expr.index],
-        Expr::Repeat(expr) => vec![&*expr.expr, &*expr.len],
         Expr::Range(expr) => expr.start.iter().chain(&expr.end).map(|e| &**e).collect(),
         Expr::Return(expr) => expr.expr.iter().map(|e| &**e).collect(),
         Expr::Break(expr) => expr.expr.iter().map(|e| &**e).collect(),
@@ -985,6 +1031,8 @@ fn others(expr: &Expr) -> Vec<&Expr> {
 /// The branches of a `tokio::select!`.
 struct Select {
     branches: Vec<Branch>,
+    /// The `else` handler.
+    fallback: Option<Expr>,
 }
 
 struct Branch {
@@ -996,6 +1044,7 @@ struct Branch {
 impl Parse for Select {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut branches = Vec::new();
+        let mut fallback = None;
         if input.peek(syn::Ident) && input.peek2(syn::Token![;]) {
             input.parse::<Ident>()?;
             input.parse::<syn::Token![;]>()?;
@@ -1004,7 +1053,7 @@ impl Parse for Select {
             if input.peek(syn::Token![else]) {
                 input.parse::<syn::Token![else]>()?;
                 input.parse::<syn::Token![=>]>()?;
-                input.parse::<Expr>()?;
+                fallback = Some(input.parse()?);
             } else {
                 Pat::parse_multi_with_leading_vert(input)?;
                 input.parse::<syn::Token![=]>()?;
@@ -1037,6 +1086,6 @@ impl Parse for Select {
                 input.parse::<syn::Token![,]>()?;
             }
         }
-        Ok(Self { branches })
+        Ok(Self { branches, fallback })
     }
 }

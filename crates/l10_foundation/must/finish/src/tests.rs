@@ -144,3 +144,38 @@ fn a_sweep_fails_when_a_drop_is_silent() {
         "{failure}"
     );
 }
+
+drop_sweep! {
+    policy: Exit,
+    test: a_case_may_write_more_than_a_pipe_holds,
+    dropped_exit: 7,
+    case: |cancel| {
+        let mut noise = vec![b'.'; 1 << 20];
+        noise.push(b'\n');
+        std::io::Write::write_all(&mut std::io::stderr(), &noise).expect("write");
+        cancel_at(Guarded::new(Exit, three_polls()), cancel, |_| {})
+    },
+}
+
+/// libtest exits 101 for a failed case, so no policy can be told by it.
+#[test]
+fn a_sweep_does_not_take_a_failed_case_for_a_policy() {
+    let sweep = || {
+        crate::sweep::run(
+            concat!(
+                module_path!(),
+                "::a_sweep_does_not_take_a_failed_case_for_a_policy"
+            ),
+            101,
+            |cancel| {
+                let polls = cancel_at(three_polls(), cancel, |_| {});
+                assert_eq!(cancel, Cancel::Completed, "nothing ended the process");
+                polls
+            },
+        );
+    };
+    if std::env::var_os("MUST_FINISH_SWEEP").is_some() {
+        return sweep();
+    }
+    catch_unwind(sweep).expect_err("the sweep must fail");
+}

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use syn::{
     Attribute, Fields, FnArg, GenericArgument, Generics, ImplItem, Item, Meta, PathArguments,
-    ReturnType, Signature, TraitItem, Type, TypeParamBound, Visibility,
+    ReturnType, Signature, TraitItem, Type, TypeParamBound, Visibility, punctuated::Punctuated,
 };
 
 use super::resolve::Source;
@@ -119,29 +119,29 @@ fn scan_sources(
 /// crates build it.
 fn is_test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if !attr.path().is_ident("cfg") {
-            return false;
-        }
-        let Meta::List(list) = &attr.meta else {
-            return false;
-        };
-        let words: Vec<String> = list
-            .tokens
-            .clone()
-            .into_iter()
-            .map(|t| t.to_string())
-            .collect();
-        match words.first().map(String::as_str) {
-            Some("test") => true,
-            Some("all") => words.get(1).is_some_and(|inner| {
-                inner
-                    .trim_start_matches('(')
-                    .split([',', ')'])
-                    .any(|part| part.trim() == "test")
-            }),
-            _ => false,
-        }
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<Meta>()
+                .is_ok_and(|predicate| requires_test(&predicate))
     })
+}
+
+/// Whether a `cfg` predicate holds in no build but a test.
+fn requires_test(predicate: &Meta) -> bool {
+    let list = match predicate {
+        Meta::Path(path) => return path.is_ident("test"),
+        Meta::NameValue(_) => return false,
+        Meta::List(list) => list,
+    };
+    let Ok(inner) = list.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+    else {
+        return false;
+    };
+    if list.path.is_ident("all") {
+        inner.iter().any(requires_test)
+    } else {
+        list.path.is_ident("any") && !inner.is_empty() && inner.iter().all(requires_test)
+    }
 }
 
 fn collect_types(items: &[Item], types: &mut Types) {

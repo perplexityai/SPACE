@@ -134,6 +134,10 @@ pub fn run(name: &str, dropped_exit: impl Expected, case: impl FnOnce(Cancel) ->
 
 /// Runs one point in a child, judges it and gives the polls it made.
 fn expect(name: &str, cancel: Cancel, code: i32) -> u32 {
+    assert!(
+        code != 101,
+        "drop sweep: {name}: 101 is how a failed test exits, so it cannot show that a policy ran"
+    );
     let mut child = Command::new(std::env::current_exe().expect("the test binary"))
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env(POINT, cancel.to_string())
@@ -141,6 +145,14 @@ fn expect(name: &str, cancel: Cancel, code: i32) -> u32 {
         .stderr(Stdio::piped())
         .spawn()
         .expect("start the child");
+    // Read while the child runs: one that fills the pipe would never exit.
+    let mut pipe = child.stderr.take().expect("the child's stderr");
+    let reader = std::thread::spawn(move || {
+        let mut stderr = String::new();
+        pipe.read_to_string(&mut stderr)
+            .expect("read the child's stderr");
+        stderr
+    });
     let limit = Instant::now() + CHILD_LIMIT;
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait for the child") {
@@ -156,13 +168,7 @@ fn expect(name: &str, cancel: Cancel, code: i32) -> u32 {
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .expect("the child's stderr")
-        .read_to_string(&mut stderr)
-        .expect("read the child's stderr");
+    let stderr = reader.join().expect("the reader of the child's stderr");
     let failure = |why: &str| {
         format!(
             "drop sweep: {name}: dropped at {cancel}: {why}: expected exit {code}, got {status}\n{stderr}"

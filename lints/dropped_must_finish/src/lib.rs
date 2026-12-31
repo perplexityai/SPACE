@@ -17,7 +17,7 @@ dylint_linting::declare_late_lint! {
 }
 
 /// Whether a value of `ty` owns a `MustFinish`: directly, in a field, in a
-/// tuple or in a `Box`.
+/// tuple, in a `Box` or behind an `impl Future` return.
 fn holds<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, seen: &mut Vec<Ty<'tcx>>) -> bool {
     if seen.contains(&ty) {
         return false;
@@ -36,6 +36,11 @@ fn holds<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, seen: &mut Vec<Ty<'tcx>>) -> boo
                 })
         }
         ty::Tuple(tys) => tys.iter().any(|t| holds(tcx, t, seen)),
+        // An `impl Future` return names no fields; its hidden type has them.
+        ty::Alias(_, alias) if let ty::Opaque { def_id } = alias.kind => {
+            let hidden = tcx.type_of(def_id).instantiate(tcx, alias.args);
+            holds(tcx, hidden.skip_norm_wip(), seen)
+        }
         _ => false,
     }
 }

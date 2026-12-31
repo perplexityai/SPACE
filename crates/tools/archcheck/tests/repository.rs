@@ -47,6 +47,7 @@ fn repository_requires_guarded_futures() {
         .expect("ARCHITECTURE.toml has no [rules.must_finish] table");
     for behaviour in [
         config.guarded_calls,
+        config.caller_drops,
         config.drop_sweeps,
         config.stale_entries,
         config.no_new_entries,

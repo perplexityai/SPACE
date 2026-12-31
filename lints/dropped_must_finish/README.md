@@ -17,6 +17,8 @@ workspace.
 - It sees the type at the call site: a future wrapped in another `async` block,
   a `dyn Future`, or one kept in a collection is not reported.
 - It reports only the sinks above, not an early return or an aborted task.
+- It does not follow awaits: a `drop` of a future that was already run to its
+  end through `&mut` is reported too, and needs the `allow` below.
 - A test that drops such a future on purpose needs
   `#[allow(unknown_lints, dropped_must_finish)]` with the reason.
 - It is its own workspace with its own `Cargo.lock` on a pinned nightly. No

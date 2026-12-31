@@ -87,10 +87,15 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
+        // A symlink is not followed, as for the production files: what it
+        // names would be checked twice.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
+        if kind.is_dir() {
             rust_files(&path, out);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
+        } else if kind.is_file() && path.extension().is_some_and(|extension| extension == "rs") {
             out.push(path);
         }
     }
@@ -98,14 +103,20 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn collect_uses(items: &[Item], uses: &mut BTreeMap<String, Vec<String>>) {
     for item in items {
-        match item {
-            Item::Use(item) => use_names(&item.tree, &mut Vec::new(), uses),
-            Item::Mod(item) => {
-                if let Some((_, items)) = &item.content {
-                    collect_uses(items, uses);
-                }
+        if let Item::Use(item) = item {
+            use_names(&item.tree, &mut Vec::new(), uses);
+        }
+    }
+    // A nested module's import never replaces one of the module around it.
+    for item in items {
+        if let Item::Mod(item) = item
+            && let Some((_, items)) = &item.content
+        {
+            let mut nested = BTreeMap::new();
+            collect_uses(items, &mut nested);
+            for (name, full) in nested {
+                uses.entry(name).or_insert(full);
             }
-            _ => {}
         }
     }
 }
@@ -296,7 +307,7 @@ impl Index {
     }
 
     /// The path with its first segment as it was imported.
-    fn written(&self, source: &Source, path: &[String]) -> Vec<String> {
+    pub fn written(&self, source: &Source, path: &[String]) -> Vec<String> {
         match path.split_first() {
             Some((first, rest)) => match source.uses.get(first) {
                 Some(full) => full.iter().chain(rest).cloned().collect(),
@@ -308,7 +319,8 @@ impl Index {
 
     /// The type or trait a path names.
     pub fn path(&self, source: &Source, path: &[String]) -> Option<Ty> {
-        let last = path.last()?.clone();
+        // An import may rename the type.
+        let last = self.written(source, path).pop()?;
         let krate = self.crate_of(source, path).or_else(|| {
             let here = (source.krate.clone(), last.clone());
             self.defines.contains(&here).then_some(here.0)
