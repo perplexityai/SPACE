@@ -4794,12 +4794,12 @@ async fn create_admits_profile_generated_two_label_wildcard_when_flag_is_on() ->
         )
         .await
         .unwrap_err();
-    // With no ready node in the test pool, create fails at placement (503),
-    // proving it passed the two-label wildcard intake check.
-    assert_ne!(error.status(), StatusCode::BAD_REQUEST, "{error}");
-    assert_ne!(
+    // With no ready node in the test pool, create reaches substrate placement
+    // and fails there (503), proving it passed the two-label wildcard intake check.
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert_eq!(
         error.to_string(),
-        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+        "no cached-ready worker node-api nodes host template seed"
     );
     Ok(())
 }
