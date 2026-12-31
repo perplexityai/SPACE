@@ -1338,9 +1338,17 @@ impl OutboundPublisher for ScriptedCluster {
         // What a real publish does first: collect its inventory, then send.
         tokio::time::sleep(self.latency).await;
         if facet == facets::FacetKind::NodeStatus {
+            let request = facets::publish_node_state_request(
+                "",
+                None,
+                facets::NodeStatePublish {
+                    node_status,
+                    ..Default::default()
+                },
+            );
             self.abilities.lock().expect("abilities lock").push(
-                node_status
-                    .map(volume_ability_report::OutboundNodeStatus::at_send)
+                request
+                    .node_status
                     .and_then(|status| status.node_ctl)
                     .and_then(|status| status.serves_s3_volumes),
             );
