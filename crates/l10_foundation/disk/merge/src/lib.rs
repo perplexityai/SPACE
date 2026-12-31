@@ -9,6 +9,7 @@ mod merge;
 mod pace;
 mod pick;
 mod ports;
+mod sweep;
 
 pub use act::{Act, ActKind, ClearCall, Done, HelperGate, RegistryCall};
 pub use covered::{LayerFile, covered_cuts};
@@ -32,3 +33,4 @@ pub use ports::{
     Registry, RegistryOutcome, RegistryRequest, SourceLayer, UploadOutcome, UploadRequest,
     Uploader,
 };
+pub use sweep::{Named, Swept, sweep_merged_files, sweep_temporary_files};

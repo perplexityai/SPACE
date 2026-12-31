@@ -8,6 +8,8 @@ For each layer the caller also gives the mappings in the layer's index and, if t
 
 ## The pick
 
+The caller's list says for each merged layer the other ids that it answers to (`stands_for`). The build request passes them on, so a merged layer can be in a later run, or lie under one.
+
 `pick_run` is a pure function. It takes the list of layers, oldest first, and the settings. For each layer it needs the id, the size of the layer's file in bytes, the mappings in its index, whether the layer holds a point, and whether it is unproven. A layer holds a point when a checkpoint of the sandbox names it, so that a rollback can cut the list back to that layer; a merge leaves such a layer as it is. It returns the ids of the picked run, oldest first, with the position of the first one, the sum of its mappings and which start gave it, or nothing.
 
 A layer is unproven when its digest is not known, even when its file is on the node. Such a layer is never merged. A digest that is not known is `None`, never an empty string; an empty string is refused. When there is no run only because of that, `decide` answers `Unproven` and names the layers of the run it would have taken.
@@ -82,7 +84,7 @@ When the store answers that the volume moved to another holder, the caller calls
 
 `drop_job` is refused also when there is no job, and a detach takes that error as done. The caller records the move before it changes anything else, and calls `moved`.
 
-Nothing here removes the job file, the merged file or a prepared row after a move. The job file and the merged file left on the node are for the planned sweep of old volume directories on the node, and a prepared row of an older serving number is for the planned removal job of the control plane. Neither is in the tree.
+Nothing here removes the job file, the merged file or a prepared row after a move. The job file and the merged file left on the node are for a sweep of old volume directories on the node, and a prepared row of an older serving number is for the planned removal job of the control plane. Neither is in the tree.
 
 An act that was handed out before still runs, and the mark does not reach its helper. A build is handed out only for a job that has offered nothing.
 
@@ -111,6 +113,10 @@ Before a rollback to a build that writes version 1, 2 or 3, finish or give up ev
 The caller holds at most one `VolumeMerge` per directory at a time. A second `take_up` in one process makes a new object, which discards the result of an act of the first. While a build act of the first lives, the new one waits for it. That wait covers builds only: a register or an upload of the first does not hold the directory, so the new one can hand out the same call while the old one runs. A `discard` that removes a job file it cannot read does not stop a build that still runs, whose merged file can then be left with no job.
 
 `commit` answers `Discarded` for a result that it throws away: the job was dropped meanwhile, the act is of another object, or the result does not fit the stage. A merged file of an older object's job is not removed by it. `pinned_layers` names nothing for a dropped job, also while its build still runs; that build then fails or its result is thrown away.
+
+## Files that nothing names
+
+A dropped, refused or moved job can leave a merged file behind. `sweep_merged_files` asks the caller about each merged file and temporary file in a volume's directory, by the id of its layer, and removes those the caller answers `Named::No` for. It keeps the files of the job's run and merged layer without asking, and keeps every file when the job file cannot be read. `sweep_temporary_files` removes the temporary files that helpers left, and nothing while a helper holds the directory's lock. Nothing in the tree calls either yet.
 
 ## The helper process
 
@@ -175,7 +181,7 @@ Not here: the code that starts the process.
 - A layer is opened from the node's own file that the request names, inside `directory`, and a symbolic link is not followed. There is no store client here, so a run with a layer that has no file on the node is refused.
 - The engine opens each layer of the run with the id and the file size that the request gives for it, and refuses a file that has others. The compare opens the merged file with what was kept when it was written, so it takes no other file.
 - The merged layer is written by the engine, with `merged` as its layer id and `under` as its parent. The trailer of the oldest layer of the run must name `under`, or, when there is an `under`, an id of `under_stands_for`; else nothing is written. Each other layer of the run must name as its parent the layer before it in the run, or an id that that layer answers to. The first id of `stands_for` must be that of the newest layer of the run, and that layer must answer to the ids that follow it. A user tag that is not one of stand-ins names no ids; a tag that starts as one and does not parse is an error. The user tags of the run are not carried over.
-- The compare refuses a merged layer that does not have a record for exactly the sectors that have one in some layer of the run, nor one whose index, as it lies on the disk, has a record past the virtual size, and then reads every byte of the virtual disk.
+- The compare refuses a merged layer that does not have a record for exactly the sectors that have one in some layer of the run, nor one whose index, as it lies on the disk, has a record past the virtual size, nor one whose trailer names other stand-ins than it was written with, and then reads every byte of the virtual disk.
 - A build and a compare each have up to 8 reads out at once (`with_reads_in_flight`). `with_rate_cap` caps the bytes a second that are read and written in the layer files. `EngineFiles::new` also reads both from `PPLX_MERGE_HELPER_READS_IN_FLIGHT` (1 to 8) and `PPLX_MERGE_HELPER_MIB_PER_SECOND` (0 or unset is no cap).
 - `with_read_ahead` asks the kernel to read ahead in the files of the run during the copy. It is off unless set.
 
@@ -192,12 +198,11 @@ No test cuts the power. That the merged file is whole after a loss of power rest
 
 ## Not done yet
 
-- No code starts the helper, and it cannot merge a run with a layer that is only in the store. There is no real control plane call or upload. Only `pplx-space-disk-mergejob` calls the crate, and nothing calls that.
+- `HelperProcess` of `pplx-space-disk-mergejob` starts the helper, and no program in the tree uses it yet. The helper cannot merge a run with a layer that is only in the store. There is no real control plane call or upload. Only `pplx-space-disk-mergejob` calls the crate, and nothing calls that.
 - The newest layer and a layer that holds a point are never in a run, so no merge lowers the mappings in those.
 - A source file is hashed once, before the build. A change of its bytes after that is not seen, as the compare reads the same file.
 - The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
 - A planned job whose run gained a point is dropped before a build is handed out. After that it does not look at points again: the control plane refuses a register when it must, and the caller takes no offer whose run holds one.
-- The job does not yet say which other ids a layer answers to, so the helper refuses a run whose newest layer is itself a merged one.
 - It does not decide when to run or how long to wait between tries; `pplx-space-disk-mergejob` does.
-- The merged file of an offered job that is dropped stays on the node. Nothing in this crate removes it. The file that a really refused offer leaves is for the planned node sweep, which removes it only with a proven second copy, or when no list names it and it is never offered again.
+- The merged file of an offered job that is dropped stays on the node until a caller of the sweep removes it. Nothing calls the sweep yet.
 - A discarded job file that could not be read may leave a merged file and a prepared row behind. So does a `discard` by a build older than the job file, which reads it as of another version.

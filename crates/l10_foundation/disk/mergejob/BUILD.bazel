@@ -5,6 +5,7 @@ space_rust_library(
     srcs = [
         "src/alarm.rs",
         "src/driver.rs",
+        "src/helper_process.rs",
         "src/lib.rs",
     ],
     aliases = {
@@ -19,6 +20,7 @@ space_rust_library(
     deps = [
         "//crates/l10_foundation/disk/merge:lib",
         "//crates/l10_foundation/metrics/emit:lib",
+        "@crates//:nix-0.31.3",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:tracing-0.1.44",
@@ -31,6 +33,8 @@ space_rust_test(
     srcs = [
         "src/alarm.rs",
         "src/driver.rs",
+        "src/helper_process.rs",
+        "src/helper_process/tests.rs",
         "src/lib.rs",
         "src/stand_in.rs",
         "src/tests.rs",
@@ -45,9 +49,12 @@ space_rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/disk/engine:lib",
         "//crates/l10_foundation/disk/merge:lib",
         "//crates/l10_foundation/metrics/emit:lib",
         "@crates//:tempfile-3.27.0",
+        "@crates//:nix-0.31.3",
+        "@crates//:sha2-0.11.0",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:tracing-0.1.44",

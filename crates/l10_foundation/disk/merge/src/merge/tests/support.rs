@@ -41,6 +41,7 @@ pub(super) fn layer(n: u128, size: u64, holds_point: bool) -> ListLayer {
         digest: Some(digest_of(id(n))),
         file: Some(format!("{n}.layer")),
         key: n.is_multiple_of(2).then(|| format!("key-{n}")),
+        stands_for: Vec::new(),
     }
 }
 
@@ -401,6 +402,7 @@ impl Volume {
             digest: Some(digest_of(merged)),
             file: Some(crate::merged_file_name(merged)),
             key: Some(format!("stored/{merged}")),
+            stands_for: Vec::new(),
         };
         self.list.splice(first..first + run.len(), [new]);
     }

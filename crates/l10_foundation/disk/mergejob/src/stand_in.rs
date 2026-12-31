@@ -363,6 +363,7 @@ impl World {
                     digest: Some(format!("{:064x}", id.as_u128())),
                     file: Some(format!("{id}.layer")),
                     key: Some(format!("key-{id}")),
+                    stands_for: Vec::new(),
                 }
             })
             .collect();
@@ -567,6 +568,7 @@ impl World {
             digest: Some(offer.digest.clone()),
             file: Some(offer.file.clone()),
             key: Some(offer.key.clone()),
+            stands_for: Vec::new(),
         };
         list.splice(first..first + offer.run.len(), [merged]);
         drop(lists);
@@ -592,6 +594,7 @@ impl World {
             digest: Some(offer.digest),
             file: Some(offer.file),
             key: Some(offer.key),
+            stands_for: Vec::new(),
         };
         list.splice(first..first + offer.run.len(), [merged]);
         process.adopted(volume, epoch, offer.merged).unwrap();

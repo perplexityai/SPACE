@@ -43,6 +43,11 @@ pub struct ListLayer {
     pub file: Option<String>,
     /// Key of the layer in the store, if there is one.
     pub key: Option<String>,
+    /// The other ids that this layer answers to, as its file names them. Empty
+    /// for a layer that no merge made. A caller that adopts a merged layer
+    /// records here the `stands_for` of its build request: the newest id of
+    /// the run, then the ids that that layer answered to.
+    pub stands_for: Vec<Uuid>,
 }
 
 impl From<&ListLayer> for Layer {
@@ -758,6 +763,7 @@ impl VolumeMerge {
                 Outcome::Build(
                     BuildOutcome::Failed { reason }
                     | BuildOutcome::NoRoom { reason }
+                    | BuildOutcome::OutOfMemory { reason }
                     | BuildOutcome::Unmergeable { reason },
                 ),
             )
@@ -998,6 +1004,8 @@ impl VolumeMerge {
     }
 
     fn build_request(&self, job: &Job, list: &[ListLayer], first: usize) -> BuildRequest {
+        let under = first.checked_sub(1).and_then(|under| list.get(under));
+        let newest = list.iter().skip(first).take(job.run.len()).next_back();
         BuildRequest {
             directory: self.directory.clone(),
             run: list
@@ -1015,14 +1023,15 @@ impl VolumeMerge {
                 .collect(),
             merged: job.merged,
             file: merged_file_name(job.merged),
-            under: first
-                .checked_sub(1)
-                .and_then(|under| list.get(under))
-                .map(|layer| layer.id),
-            // The list does not say which other ids a layer answers to, so the
-            // helper refuses a run whose newest layer is itself a merged one.
-            under_stands_for: Vec::new(),
-            stands_for: job.run.last().copied().into_iter().collect(),
+            under: under.map(|layer| layer.id),
+            under_stands_for: under.map_or_else(Vec::new, |layer| layer.stands_for.clone()),
+            // The merged layer answers for the newest layer of the run, and for
+            // every id that that layer answered to.
+            stands_for: newest.map_or_else(Vec::new, |layer| {
+                std::iter::once(layer.id)
+                    .chain(layer.stands_for.iter().copied())
+                    .collect()
+            }),
             least_gain: self.least_gain(list, first, job.run.len()),
             name_by_piece_list: false,
         }

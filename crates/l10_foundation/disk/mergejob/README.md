@@ -67,6 +67,10 @@ The task wakes for a change, a call of the caller, the end of an act, a retry th
 
 The driver sets these limits by dropping the act's future; the merge crate has none of its own. Only a build holds a place at the helper gate, so a hung upload holds back its own volume only.
 
+## The helper process
+
+`HelperProcess` is a `Helper` that builds in a process of its own: it runs `program args.. merge-layers`, which calls `confine_helper` before it reads the request. The helper ends with the process that started it, is the first to be killed for memory, has a limit of data memory (`MemoryLimit`), and holds the lock of the volume's directory while it lives. It gets the environment that the caller names and nothing else. Its starter refuses a build that leaves too little room (`Room`), ends one that reads and writes nothing for `STALL_LIMIT`, and reports a build that got no memory as `OutOfMemory`. Dropping the act kills the helper. A caller that is about to unmount or delete a volume's folder calls `end_helper`, which returns once every helper of the folder is reaped; none starts there until `open_helper`, which first waits for an end that is under way. A temporary file that a helper left is removed only with the lock of the folder. Linux only.
+
 ## The alarm
 
 One ERROR line and one count of the metric `space_volume_merge_stuck`, when
