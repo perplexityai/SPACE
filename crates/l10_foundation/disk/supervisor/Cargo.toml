@@ -14,7 +14,7 @@ workspace = true
 async-trait = { workspace = true }
 nix = { workspace = true }
 pplx-space-disk-record = { workspace = true }
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["fs", "net", "process"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -24,5 +24,4 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 nix = { workspace = true, features = ["socket", "uio"] }
-rustix = { workspace = true, features = ["process"] }
 tempfile = { workspace = true }

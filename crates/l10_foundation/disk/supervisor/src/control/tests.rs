@@ -1136,3 +1136,68 @@ fn the_lines_of_a_limit_on_writes() {
     let line = encode_answer(&held).unwrap();
     assert_eq!(decode_answer(&line).unwrap(), held);
 }
+
+/// A change by the path after the bind can follow a link that someone else
+/// put there. The folder is watched for any change to the entry's metadata.
+#[tokio::test]
+async fn bind_control_changes_nothing_by_the_path_of_the_socket() {
+    use rustix::fs::inotify;
+
+    let temp = tempfile::tempdir().unwrap();
+    let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+    let flags = inotify::WatchFlags::CREATE | inotify::WatchFlags::ATTRIB;
+    inotify::add_watch(&watch, temp.path(), flags).unwrap();
+    let _listener = bind_control(&temp.path().join("c.sock")).unwrap();
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 512];
+    let mut events = inotify::Reader::new(&watch, &mut buffer);
+    let mut seen = inotify::ReadFlags::empty();
+    while let Ok(event) = events.next() {
+        seen |= event.events();
+    }
+    assert_eq!(seen, inotify::ReadFlags::CREATE);
+}
+
+#[tokio::test]
+async fn bind_control_refuses_a_folder_that_another_user_can_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("c.sock");
+    let folder_mode = |mode| {
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for mode in [0o777, 0o770, 0o707] {
+        folder_mode(mode);
+        let refused = bind_control(&socket)
+            .map(drop)
+            .map_err(|error| error.kind());
+        assert_eq!(refused, Err(ErrorKind::PermissionDenied), "{mode:o}");
+        assert!(!socket.exists(), "{mode:o}");
+    }
+    // In a sticky folder only the owner of an entry can take it out.
+    folder_mode(0o1777);
+    bind_control(&socket).unwrap();
+}
+
+/// The mode comes with the bind, so a umask can narrow it: that is said, not
+/// passed over. A process of its own, as the umask is of the whole process.
+#[test]
+fn bind_control_says_that_a_umask_took_a_bit_of_the_mode() {
+    const NAME: &str = "control::tests::bind_control_says_that_a_umask_took_a_bit_of_the_mode";
+    const ALONE: &str = "PPLX_SPACE_TEST_UMASK";
+    if std::env::var_os(ALONE).is_none() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    rustix::process::umask(rustix::fs::Mode::WUSR);
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().build().unwrap();
+    let bound = runtime.block_on(async { bind_control(&temp.path().join("c.sock")).map(drop) });
+    let bound = bound.map_err(|error| error.kind());
+    assert_eq!(bound, Err(ErrorKind::PermissionDenied));
+}

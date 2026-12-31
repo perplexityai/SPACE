@@ -2,10 +2,9 @@
 //! side.
 
 use crate::control::StopAnswer;
-use std::fs::Permissions;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd as _};
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,11 +106,7 @@ pub(super) async fn connect(
         .await
         .map_err(ControlError::Connect)?;
     let peer = stream.peer_cred().map_err(ControlError::Io)?;
-    // The parent of a bare name is empty, and stands for the current directory.
-    let folder = match socket.parent() {
-        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
-        parent => parent.unwrap_or(socket),
-    };
+    let folder = folder_of(socket);
     // Followed: the server of a sandbox has the folders of its volumes in one of
     // its own, and each is named by a link that the node manager made.
     let found = std::fs::metadata(folder).map_err(ControlError::Io)?;
@@ -416,15 +411,45 @@ impl ServeOptions {
     }
 }
 
+/// The folder that `socket` is in.
+fn folder_of(socket: &Path) -> &Path {
+    // The parent of a bare name is empty, and stands for the current directory.
+    match socket.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        parent => parent.unwrap_or(socket),
+    }
+}
+
+/// Fails unless only this user and root can take an entry of this user out
+/// of the folder of `socket`: else another user can put something else at
+/// the path at any moment.
+fn check_folder(socket: &Path) -> io::Result<()> {
+    let found = std::fs::metadata(folder_of(socket))?;
+    let owner = found.uid();
+    let of_mine = owner == 0 || owner == rustix::process::geteuid().as_raw();
+    let kept = found.mode() & 0o022 == 0 || found.mode() & nix::libc::S_ISVTX != 0;
+    if of_mine && kept {
+        return Ok(());
+    }
+    let text = "the socket's folder can be changed by another user";
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, text))
+}
+
 /// Binds the control socket at `path`, with mode [`SOCKET_MODE`] before the
 /// call returns. Call it inside a tokio runtime.
 ///
-/// The parent directory must exist. Any socket at the path is removed:
+/// The parent directory must exist. It must be of this user or of root, and
+/// be sticky if its group or others can write to it; the folders above it
+/// are trusted as they are. A umask that takes a bit of [`SOCKET_MODE`] away
+/// is an error.
+///
+/// Any socket at the path is removed:
 /// the call cannot tell the socket of a program that still runs from a
 /// stale one. One program for each path is the caller's to keep. Anything
 /// else at the path, such as a file, a directory or a symlink, is an error
 /// and stays as it is.
 pub fn bind_control(path: &Path) -> io::Result<UnixListener> {
+    check_folder(path)?;
     match std::fs::symlink_metadata(path) {
         Ok(found) if found.file_type().is_socket() => std::fs::remove_file(path)?,
         Ok(_) => {
@@ -434,9 +459,17 @@ pub fn bind_control(path: &Path) -> io::Result<UnixListener> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, Permissions::from_mode(SOCKET_MODE))?;
-    Ok(listener)
+    let socket = UnixSocket::new_stream()?;
+    // The bind gives the file the mode of the socket, less the umask. A
+    // change by the path after it could follow a link that took its place.
+    rustix::fs::fchmod(&socket, rustix::fs::Mode::from_raw_mode(SOCKET_MODE))?;
+    socket.bind(path)?;
+    if std::fs::symlink_metadata(path)?.mode() & 0o7777 != SOCKET_MODE {
+        let text = "the socket did not get its mode; see the umask";
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
+    }
+    // The kernel cuts this to the most that it allows.
+    socket.listen(i32::MAX.unsigned_abs())
 }
 
 /// Serves the protocol on `listener` until the answer to a stop is
