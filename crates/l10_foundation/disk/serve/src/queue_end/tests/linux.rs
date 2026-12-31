@@ -250,8 +250,8 @@ fn a_wait_that_no_thread_can_time_ends_the_process() {
 const POLL_BLOCKS: &str = "the queue poll blocks";
 
 /// Queues whose first poll blocks its thread for ever. It stands in for a
-/// tracing subscriber that is blocked while the poll logs. It is not the log
-/// call of the real adapter, which no test runs.
+/// tracing subscriber that is blocked while the poll logs; the tests in
+/// `adapter` block the log of the real adapter.
 struct BlockedPoll(TwoQueues);
 
 impl QueueEnds for BlockedPoll {

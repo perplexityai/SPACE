@@ -37,7 +37,9 @@ delete it, see it gone, then add.
 The process ends with `_exit`. `std::process::exit` runs exit handlers and
 flushes of the C library first, which can wait for a lock that a stuck thread
 holds, and `abort` gives a signal and no code of its own. No test of this crate
-runs a ublk device: the ends come from a stand-in for the device.
+runs a ublk device. The tests drive the real adapter of the transport, or a
+stand-in for it, and the kernel and the queue workers are stand-ins: nothing is
+shown about a real ublk device.
 
 From before the queues start, any panic in the process ends it in the same way
 and with the same code, also a panic that would be caught. The block target of
