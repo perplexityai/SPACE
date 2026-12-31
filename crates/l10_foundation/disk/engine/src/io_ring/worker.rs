@@ -684,10 +684,8 @@ impl<S: AsyncIoRingSQE + From<squeue::Entry>> IoRingHandle<S> {
     /// The buffer has no alignment that a file opened with `O_DIRECT` can ask
     /// for.
     ///
-    /// The worker shares the open file and not a copy of its flags. The file
-    /// must have no `O_APPEND`, from its open or set later, and nobody may
-    /// change its flags after the hand-over: with `O_APPEND` a write goes to
-    /// the end of the file, not to `offset`, and still reports success.
+    /// The worker shares the open file and not a copy of its flags: nobody may
+    /// change them after the hand-over.
     ///
     /// An `offset` above `i64::MAX` sends nothing: every part comes back with
     /// [NotSentReason::OffsetTooLarge]. The kernel reads `u64::MAX` as "at the
@@ -727,8 +725,10 @@ impl<S: AsyncIoRingSQE + From<squeue::Entry>> IoRingHandle<S> {
     /// `buf.len()`, or a negated errno. Ownership and alignment are as for
     /// [read_at](Self::read_at).
     ///
-    /// A file with `O_APPEND`, from its open or set later, takes the bytes at
-    /// its end and not at `offset`, and the write still reports success.
+    /// The bytes go to `offset` also on a file with `O_APPEND`, from its open
+    /// or set later: the write has `RWF_NOAPPEND`, which needs Linux 6.9. An
+    /// older kernel writes nothing and the result is `-EOPNOTSUPP`, for every
+    /// file. On a file with the append-only attribute the result is `-EPERM`.
     ///
     /// A write that a caller stops waiting for is still made later: see
     /// [send_io_with](Self::send_io_with).
@@ -744,7 +744,9 @@ impl<S: AsyncIoRingSQE + From<squeue::Entry>> IoRingHandle<S> {
     {
         let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         let fd = types::Fd(file.as_raw_fd());
-        let write = opcode::Write::new(fd, buf.as_ptr(), len).offset(offset);
+        let write = opcode::Write::new(fd, buf.as_ptr(), len)
+            .offset(offset)
+            .rw_flags(libc::RWF_NOAPPEND);
         let entry = write.build().into();
         let keep = (file, buf);
         if i64::try_from(offset).is_err() {

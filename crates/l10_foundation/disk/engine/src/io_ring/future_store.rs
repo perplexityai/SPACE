@@ -3,6 +3,7 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 
+use std::collections::HashMap;
 use std::task::{Poll, Waker};
 
 /// The low half of a `user_data` is the index of a slot, and the high half
@@ -56,6 +57,9 @@ pub(crate) struct FutureStore {
     in_flight: usize,
     /// The completions that named no request in flight.
     strays: u64,
+    /// For each slot of the file table that a request in flight names: how
+    /// often it is named.
+    named: HashMap<u32, usize>,
 }
 
 impl FutureStore {
@@ -94,16 +98,28 @@ impl FutureStore {
         let found = Self::find(&mut self.slots, user_data);
         if let Some(data) = found.and_then(|(_, slot)| slot.data.as_mut()) {
             data.files = files;
+            for idx in files.into_iter().flatten() {
+                *self.named.entry(idx).or_default() += 1;
+            }
         }
     }
 
     /// Says if a request whose completion has not been taken names the slot
     /// `idx` of the file table. It also does so after its future was dropped.
     pub(crate) fn names_file(&self, idx: u32) -> bool {
-        self.slots.iter().any(|slot| {
-            let data = slot.data.as_ref();
-            data.is_some_and(|data| data.result.is_none() && data.files.contains(&Some(idx)))
-        })
+        self.named.contains_key(&idx)
+    }
+
+    /// The request names its slots of the file table no more.
+    fn unname(named: &mut HashMap<u32, usize>, data: &RingFutureData) {
+        for idx in data.files.into_iter().flatten() {
+            if let Some(count) = named.get_mut(&idx) {
+                *count -= 1;
+                if *count == 0 {
+                    named.remove(&idx);
+                }
+            }
+        }
     }
 
     /// Frees the slot of a request whose entry was not queued: no completion
@@ -115,6 +131,7 @@ impl FutureStore {
             return None;
         }
         self.in_flight = self.in_flight.saturating_sub(1);
+        Self::unname(&mut self.named, slot.data.as_ref()?);
         Self::release(slot, index, &mut self.free)
     }
 
@@ -140,6 +157,7 @@ impl FutureStore {
         }
         self.in_flight = self.in_flight.saturating_sub(1);
         let data = slot.data.as_mut()?;
+        Self::unname(&mut self.named, data);
         if !data.cancelled {
             data.result = Some(result);
             return data.waker.take();

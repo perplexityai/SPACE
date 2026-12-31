@@ -27,8 +27,8 @@ use super::{ENDED, Flag, Got, LIMIT, all, block_on, channel_handle, got, reporte
 use crate::io_ring::error::Error;
 use crate::io_ring::uring::{AsyncIoRing, AsyncIoRingBuilder, AsyncIoRingSQE};
 use crate::io_ring::worker::{
-    Completion, IoRingHandle, IoRingRequest, IoRingWorker, Reply, SendIoError, drop_tasks,
-    logged_submit, push_request, spawn_io_ring_worker,
+    Completion, FileAndBuf, IoRingHandle, IoRingRequest, IoRingWorker, Reply, SendIoError,
+    drop_tasks, logged_submit, push_request, spawn_io_ring_worker,
 };
 
 const REFUSED: &str = "real_ring: the worker was refused. This test needs a kernel and a \
@@ -981,11 +981,18 @@ fn a_write_keeps_its_file_when_the_caller_drops_it() {
     drop(file);
     let _other = File::create(&second).expect("create the second file");
     put_fd(&saved, ring_fd);
+    let (result, bytes): (i32, &[u8]) = if kernel_takes_noappend() {
+        (4, b"data")
+    } else {
+        (-libc::EOPNOTSUPP, b"")
+    };
     match rx.recv_timeout(LIMIT) {
-        Ok(Got::Done(4, (_, buf))) => assert_eq!(buf, b"data"),
-        other => panic!("not four bytes written in the limit: {other:?}"),
+        Ok(Got::Done(got, (_, buf))) => {
+            assert_eq!((got, buf.as_slice()), (result, &b"data"[..]));
+        }
+        other => panic!("no result in the limit: {other:?}"),
     }
-    assert_eq!(std::fs::read(&first).expect("read the first file"), b"data");
+    assert_eq!(std::fs::read(&first).expect("read the first file"), bytes);
     assert_eq!(std::fs::read(&second).expect("read the second file"), b"");
     drop(handle);
     ended_ok(thread);
@@ -1021,11 +1028,93 @@ fn a_write_at_an_offset_lands_at_the_offset() {
     let (report, rx) = reporter();
     let sent = handle.write_at(file, b"xy".to_vec(), 3, report);
     assert!(sent.is_ok(), "{sent:?}");
+    let (result, bytes) = if kernel_takes_noappend() {
+        (2, b"abcxyf")
+    } else {
+        (-libc::EOPNOTSUPP, b"abcdef")
+    };
     match rx.recv_timeout(LIMIT) {
-        Ok(Got::Done(2, (_, buf))) => assert_eq!(buf, b"xy"),
-        other => panic!("not two bytes written in the limit: {other:?}"),
+        Ok(Got::Done(got, (_, buf))) => {
+            assert_eq!((got, buf.as_slice()), (result, &b"xy"[..]));
+        }
+        other => panic!("no result in the limit: {other:?}"),
     }
-    assert_eq!(std::fs::read(&path).expect("read the file"), b"abcxyf");
+    assert_eq!(std::fs::read(&path).expect("read the file"), bytes);
+    drop(handle);
+    ended_ok(thread);
+}
+
+/// Says if the kernel takes `RWF_NOAPPEND`, which `write_at` sets: it does
+/// from Linux 6.9. An older one refuses the write and writes nothing.
+fn kernel_takes_noappend() -> bool {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease");
+    let release = release.expect("read the kernel release");
+    let mut numbers = release.split(|c: char| !c.is_ascii_digit());
+    let mut next = || numbers.next().and_then(|n| n.parse::<u32>().ok());
+    (next(), next()) >= (Some(6), Some(9))
+}
+
+/// Sets `O_APPEND` on the open file of `file`.
+fn set_append(file: &File) {
+    // SAFETY: the call takes a number and no memory.
+    let set = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_APPEND) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// `ab` was written at offset 2 of the file `0123456789` while it had
+/// `O_APPEND`.
+fn landed_at_the_offset(rx: &Receiver<Got<FileAndBuf>>, path: &std::path::Path) {
+    let (result, bytes) = if kernel_takes_noappend() {
+        (2, "01ab456789")
+    } else {
+        (-libc::EOPNOTSUPP, "0123456789")
+    };
+    match rx.recv_timeout(LIMIT) {
+        Ok(Got::Done(got, _)) => assert_eq!(got, result),
+        other => panic!("no result in the limit: {other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(path).expect("read the file"), bytes);
+}
+
+#[test]
+fn a_write_at_an_offset_of_an_append_file_does_not_append() {
+    let dir = tempfile::tempdir().expect("make a directory");
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"0123456789").expect("write the file");
+    let (handle, thread) = worker::<Entry>();
+    let file = File::options().append(true).open(&path);
+    let file = Arc::new(file.expect("open the file"));
+    let (report, rx) = reporter();
+    let sent = handle.write_at(file, b"ab".to_vec(), 2, report);
+    assert!(sent.is_ok(), "{sent:?}");
+    landed_at_the_offset(&rx, &path);
+    drop(handle);
+    ended_ok(thread);
+}
+
+/// Another descriptor of the same open file sets `O_APPEND` while the write
+/// waits for its submit.
+#[test]
+fn a_write_at_an_offset_does_not_append_when_the_flag_is_set_later() {
+    let dir = tempfile::tempdir().expect("make a directory");
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"0123456789").expect("write the file");
+    let (handle, request_rx) = channel_handle(4);
+    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| logged_submit(uring, 3));
+    // SAFETY: a no-op has no address in it.
+    let sent = block_on(unsafe { handle.send_io(Nop::new().build()) });
+    assert!(matches!(sent, Ok(0)), "{sent:?}");
+    let saved = refuse_submits(ring_fd);
+
+    let file = File::options().write(true).open(&path);
+    let file = Arc::new(file.expect("open the file"));
+    let other = file.try_clone().expect("duplicate the descriptor");
+    let (report, rx) = reporter();
+    let sent = handle.write_at(file, b"ab".to_vec(), 2, report);
+    assert!(sent.is_ok(), "{sent:?}");
+    set_append(&other);
+    put_fd(&saved, ring_fd);
+    landed_at_the_offset(&rx, &path);
     drop(handle);
     ended_ok(thread);
 }
