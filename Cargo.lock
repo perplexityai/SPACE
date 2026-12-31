@@ -6824,6 +6824,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-device-control"
+version = "0.8.4"
+dependencies = [
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-disk-device-end"
 version = "0.8.4"
 dependencies = [

@@ -320,6 +320,7 @@ members = [
     "crates/tools/metrics/workload",
     "crates/l10_foundation/ublk/transport",
     "crates/l10_foundation/ublk/uapi",
+    "crates/l10_foundation/disk/device/control",
     "crates/l10_foundation/disk/device/end",
     "crates/l10_foundation/disk/engine",
     "crates/l10_foundation/disk/fetch",
