@@ -4,15 +4,17 @@
 
 use std::num::NonZeroU64;
 use std::path::Path;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, RawWaker, RawWakerVTable, Waker};
 use std::thread;
 use std::time::Duration;
 
 use pplx_space_ublk_transport::test_support::{HeldWorkers, Reply, ScriptedCtrlPort};
 use pplx_space_ublk_transport::{
-    CtrlLimits, DevLimits, IOBuffer, QueueEnd, QueueError, QueueReport, QueueWorkError, SlotError,
-    SlotTaskError, UVMUblkCtrlBuilder, UVMUblkDev, UVMUblkDevBuilder, UVMUblkTarget, WriteGuard,
-    WriteMethod, basic_params, ublk_caps,
+    CtrlLimits, DevError, DevLimits, IOBuffer, QueueEnd, QueueError, QueueReport, QueueWorkError,
+    ServeFailure, ServeFailureKind, SlotError, SlotTaskError, UVMUblkCtrlBuilder, UVMUblkDev,
+    UVMUblkDevBuilder, UVMUblkTarget, WriteGuard, WriteMethod, basic_params, ublk_caps,
 };
 use pplx_space_ublk_uapi as ublk_sys;
 use tempfile::NamedTempFile;
@@ -87,6 +89,20 @@ fn assert_child(name: &str, code: i32, line: &str) {
                 let (got, stderr) = child(name, queues);
                 assert_eq!(got, Some(code), "{queues} queues: {stderr}");
                 assert!(stderr.contains(line), "{queues} queues: {stderr}");
+            });
+        }
+    });
+}
+
+/// As [`assert_child`] with 75, for an end whose line cannot be written. An end
+/// for any other reason comes before stderr is held, and writes its line.
+fn assert_child_without_a_line(name: &str) {
+    thread::scope(|scope| {
+        for queues in [1, 2, 4] {
+            scope.spawn(move || {
+                let (code, stderr) = child(name, queues);
+                assert_eq!(code, Some(75), "{queues} queues: {stderr}");
+                assert!(!stderr.contains(ENDED), "{queues} queues: {stderr}");
             });
         }
     });
@@ -515,7 +531,7 @@ fn a_start_dev_with_no_end_ends_the_process_at_the_limit() {
         return assert_child(
             "a_start_dev_with_no_end_ends_the_process_at_the_limit",
             75,
-            "ending the process",
+            "after Start: the limit passed",
         );
     };
     run(async {
@@ -531,7 +547,7 @@ fn an_end_of_recovery_with_no_end_ends_the_process_at_the_limit() {
         return assert_child(
             "an_end_of_recovery_with_no_end_ends_the_process_at_the_limit",
             75,
-            "ending the process",
+            "after Recover: the limit passed",
         );
     };
     run(async {
@@ -592,7 +608,7 @@ fn a_queue_that_fails_while_the_device_starts_ends_the_process() {
         return assert_child(
             "a_queue_that_fails_while_the_device_starts_ends_the_process",
             75,
-            "ending the process",
+            "a queue failed: ServeFailure { qid: 0, tag: None, kind: WorkerLost",
         );
     };
     run(async {
@@ -646,7 +662,7 @@ fn a_worker_that_is_lost_while_serving_ends_the_process() {
         return assert_child(
             "a_worker_that_is_lost_while_serving_ends_the_process",
             75,
-            "ending the process",
+            "a queue failed: Some(ServeFailure { qid: 0, tag: None, kind: WorkerLost",
         );
     };
     serve_after(queues, |mut reports| {
@@ -658,10 +674,11 @@ fn a_worker_that_is_lost_while_serving_ends_the_process() {
 #[test]
 fn queues_that_fail_at_once_end_the_process() {
     let Some(queues) = queues() else {
+        // Any of the queues can be the one that is told.
         return assert_child(
             "queues_that_fail_at_once_end_the_process",
             75,
-            "ending the process",
+            "a queue failed: Some(ServeFailure { qid: ",
         );
     };
     serve_after(queues, |reports| {
@@ -833,6 +850,84 @@ fn a_dropped_stop_of_the_adapter_ends_the_process() {
     });
 }
 
+// A failure that the wait of the transport does not read.
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// How often a waker was cloned, and what runs at the second time.
+struct AtSecondClone(AtomicUsize, Mutex<Option<Hook>>);
+
+/// A waker that wakes nothing and runs `hook` while it is cloned for the second
+/// time. In a poll of a stop that was polled before, the transport clones it
+/// first to look for a failure and then to wait for the end of the first queue.
+fn waker_that_runs(hook: Hook) -> Waker {
+    fn clone(data: *const ()) -> RawWaker {
+        // SAFETY: `data` is the leaked `AtSecondClone` below.
+        let at = unsafe { &*data.cast::<AtSecondClone>() };
+        if at.0.fetch_add(1, Ordering::SeqCst) == 1 {
+            let hook = at.1.lock().expect("hook").take().expect("run once");
+            hook();
+        }
+        RawWaker::new(data, &VTABLE)
+    }
+    fn ignore(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, ignore, ignore, ignore);
+    let at: &'static AtSecondClone = Box::leak(Box::new(AtSecondClone(
+        AtomicUsize::new(0),
+        Mutex::new(Some(hook)),
+    )));
+    let data = std::ptr::from_ref(at).cast::<()>();
+    // SAFETY: the data lives for ever, can be shared between threads, and no
+    // function of the table frees it.
+    unsafe { Waker::from_raw(RawWaker::new(data, &VTABLE)) }
+}
+
+/// The transport looks for a failure and then at the ends. The queues fail
+/// between the two looks, so its wait gives every end and the failure is still
+/// unread. The reason is that failure, not what the first queue ended with.
+#[test]
+fn a_failure_told_during_the_stop_is_the_reason() {
+    let Some(queues) = queues() else {
+        return thread::scope(|scope| {
+            for queues in [1_u16, 2, 4] {
+                scope.spawn(move || {
+                    let name = "a_failure_told_during_the_stop_is_the_reason";
+                    let (code, stderr) = child(name, queues);
+                    assert_eq!(code, Some(75), "{queues} queues: {stderr}");
+                    let told = DevError::ServeFailed(ServeFailure {
+                        qid: queues - 1,
+                        tag: None,
+                        kind: ServeFailureKind::WorkerLost,
+                        cause: QueueWorkError::NoResult.to_string(),
+                    });
+                    let line = format!("after Stop: {told}");
+                    assert!(stderr.contains(&line), "{queues} queues: {stderr}");
+                });
+            }
+        });
+    };
+    run(async {
+        let (serving, _port, mut reports, _cdev) = started(queues).await;
+        let mut stop = std::pin::pin!(serving.stop());
+        let first =
+            poll_fn(|_| Poll::Ready(stop.as_mut().poll(&mut Context::from_waker(Waker::noop()))))
+                .await;
+        assert!(first.is_pending(), "no queue has ended");
+        let waker = waker_that_runs(Box::new(move || {
+            // The last queue fails first, so it is the one that is told.
+            let last = reports.pop().expect("a queue");
+            last.end(Err(QueueWorkError::NoResult));
+            if !reports.is_empty() {
+                reports.remove(0).end(Err(QueueWorkError::EndNotKnown));
+            }
+            end_all(reports, clean);
+        }));
+        let _ =
+            poll_fn(|_| Poll::Ready(stop.as_mut().poll(&mut Context::from_waker(&waker)))).await;
+        end_with_success();
+    });
+}
+
 // A log that blocks its caller.
 
 /// One queue has ended with `EndNotKnown` and nobody has looked at it yet.
@@ -930,10 +1025,8 @@ fn a_stop_with_a_queue_whose_log_blocks_ends_at_the_limit() {
 #[test]
 fn a_start_of_the_adapter_does_not_return_while_a_panic_is_reported() {
     let Some(queues) = queues() else {
-        return assert_child(
+        return assert_child_without_a_line(
             "a_start_of_the_adapter_does_not_return_while_a_panic_is_reported",
-            75,
-            "",
         );
     };
     run(async {
@@ -951,10 +1044,8 @@ fn a_start_of_the_adapter_does_not_return_while_a_panic_is_reported() {
 #[test]
 fn a_resume_of_the_adapter_does_not_return_while_a_panic_is_reported() {
     let Some(queues) = queues() else {
-        return assert_child(
+        return assert_child_without_a_line(
             "a_resume_of_the_adapter_does_not_return_while_a_panic_is_reported",
-            75,
-            "",
         );
     };
     run(async {
@@ -972,10 +1063,8 @@ fn a_resume_of_the_adapter_does_not_return_while_a_panic_is_reported() {
 #[test]
 fn a_hand_over_of_the_adapter_does_not_return_while_a_panic_is_reported() {
     let Some(queues) = queues() else {
-        return assert_child(
+        return assert_child_without_a_line(
             "a_hand_over_of_the_adapter_does_not_return_while_a_panic_is_reported",
-            75,
-            "",
         );
     };
     run(async {
@@ -989,10 +1078,8 @@ fn a_hand_over_of_the_adapter_does_not_return_while_a_panic_is_reported() {
 #[test]
 fn a_stop_of_the_adapter_does_not_return_while_a_panic_is_reported() {
     let Some(queues) = queues() else {
-        return assert_child(
+        return assert_child_without_a_line(
             "a_stop_of_the_adapter_does_not_return_while_a_panic_is_reported",
-            75,
-            "",
         );
     };
     run(async {
