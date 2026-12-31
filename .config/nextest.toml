@@ -149,7 +149,8 @@ test-group = "state-render"
 # view of it is held.
 #
 # Root only for an incidental step, until the test loses it: the net-gateway
-# exemption test's relay sets SO_MARK (CAP_NET_RAW).
+# exemption test's relay and its two upstream proxy dial tests set SO_MARK
+# (CAP_NET_RAW).
 #
 # Other opt-in tests assert root, need kernel capabilities, or escalate once
 # opted in, and return early in either half while unset: the loop-device test
@@ -255,6 +256,8 @@ or (package(pplx-space-build-mgr) and test(=oci::assembly::tests::real_oci_image
 or (package(pplx-space-build-mgr) and test(=oci::assembly::tests::inline_data::inline_rootfs_stays_clean_through_shrink_and_expansion))
 or (package(pplx-space-oci-image-mount) and test(/^tests::real_containerd_exposes_a_flattened_read_only_rootfs::/))
 or (package(pplx-space-net-gateway) and test(=tcp_proxy::tests::tls_interception::interception_exemptions_relay_original_tls_only_after_admission))
+or (package(pplx-space-net-gateway) and test(=tcp_proxy::tests::an_admitted_flow_to_a_global_address_goes_through_the_upstream_proxy))
+or (package(pplx-space-net-gateway) and test(=tcp_proxy::transport::tests::a_proxy_that_accepts_and_stalls_fails_at_the_deadline))
 or (package(pplx-space-net-gateway-client) and test(=tests::sandbox_connections_ignore_replaced_alias_and_reject_legacy_only_gateway))
 or (package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::postgres_bootstrap_tests::/))
 or (package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::execution_record_view_tests::/))
