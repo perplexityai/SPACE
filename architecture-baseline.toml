@@ -109,6 +109,9 @@ pplx-space-node-runtime-core = "crates/l40_api/node/runtime/core"
 "crates/l10_foundation/disk/fetch/src/work.rs" = [
   "fetch_one: expect(clippy::too_many_arguments)",
 ]
+"crates/l10_foundation/disk/mergejob/src/helper_process.rs" = [
+  "free_bytes::Ok: allow(clippy::useless_conversion)",
+]
 "crates/l10_foundation/host/linux/src/disk.rs" = [
   "impl DiskUsage::bytes_over_target::let: expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)",
 ]
@@ -453,6 +456,9 @@ pplx-space-node-runtime-core = "crates/l40_api/node/runtime/core"
 "crates/l10_foundation/disk/merge/src/engine_files/tests.rs" = [
   "a_kill_at_each_step_leaves_no_named_wrong_file: return under `if let Ok(spec)=std::env::var(CHILD)`",
   "new_files_take_the_pace_of_the_environment: return in the else of `let Ok(mib)=std::env::var(PACED)`",
+]
+"crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs" = [
+  "the_starter_that_is_killed: return in the else of `let Some(directory)=std::env::var_os(NODE_DIRECTORY)`",
 ]
 "crates/l10_foundation/disk/mkfs/src/child/tests.rs" = [
   "helper_process_that_runs_a_tool: return in the else of `let Some(dir)=env::var_os(HELPER_DIR)`",

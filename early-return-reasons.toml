@@ -55,6 +55,9 @@
 'a_kill_at_each_step_leaves_no_named_wrong_file: return under `if let Ok(spec)=std::env::var(CHILD)`' = 'child: returns on one side of a re-run of this test binary; the other side of the same test (parent or helper process) carries the assertions'
 'new_files_take_the_pace_of_the_environment: return in the else of `let Ok(mib)=std::env::var(PACED)`' = 'child: returns on one side of a re-run of this test binary; the other side of the same test (parent or helper process) carries the assertions'
 
+['crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs']
+'the_starter_that_is_killed: return in the else of `let Some(directory)=std::env::var_os(NODE_DIRECTORY)`' = 'child: the other test a_helper_ends_when_the_process_that_started_it_is_killed starts this one with the variable set, and fails unless the build it starts appears'
+
 ['crates/l10_foundation/disk/mkfs/src/child/tests.rs']
 'helper_process_that_runs_a_tool: return in the else of `let Some(dir)=env::var_os(HELPER_DIR)`' = 'child: returns on one side of a re-run of this test binary; the other side of the same test (parent or helper process) carries the assertions'
 

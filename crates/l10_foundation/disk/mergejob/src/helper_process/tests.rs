@@ -854,8 +854,10 @@ async fn a_build_keeps_4_gib_free_unless_the_caller_says_otherwise() {
     let directory = tempfile::tempdir().unwrap();
     let mut request = request(directory.path());
     let found = nix::sys::statvfs::statvfs(directory.path()).unwrap();
-    // The counts are narrower than `u64` on some targets.
-    #[allow(clippy::useless_conversion)]
+    #[allow(
+        clippy::useless_conversion,
+        reason = "the statvfs counts are narrower than u64 on some targets, which need the conversion"
+    )]
     let free = u64::from(found.blocks_available()) * u64::from(found.fragment_size());
     // The merged file alone fits, with 2 GiB to spare.
     for layer in &mut request.run {
