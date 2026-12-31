@@ -101,6 +101,10 @@ pub struct TestEarlyReturnConfig {
     pub fixtures: Vec<String>,
     /// Functions whose `?` fails a run that needs a dependency it lacks.
     pub reports: Vec<String>,
+    /// Repository-relative path of the TOML giving each listed entry's reason,
+    /// as `["file"]` tables of `"entry" = "reason"`.
+    #[serde(default)]
+    pub reasons: Option<String>,
     /// Who answers for the listed exceptions, and until when.
     pub owner: String,
     pub expires: String,

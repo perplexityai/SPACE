@@ -307,6 +307,8 @@ pub struct Context {
     /// Every `.sql` file under a member's `src/`, outside `tests/`
     /// directories, sorted by path; read only with `[rules.layers.state]`.
     pub sql_files: Vec<TextFile>,
+    /// The file `[rules.test_early_return]` names in `reasons`.
+    pub early_return_reasons: Option<String>,
 }
 
 impl Context {
@@ -371,7 +373,16 @@ impl Context {
             ),
             None => (Vec::new(), Vec::new()),
         };
+        // A file that cannot be read gives no entry a reason, so every entry is
+        // reported.
+        let early_return_reasons = config
+            .rules
+            .test_early_return
+            .as_ref()
+            .and_then(|rule| rule.reasons.as_deref())
+            .map(|path| std::fs::read_to_string(root.join(path)).unwrap_or_default());
         Ok(Self {
+            early_return_reasons,
             config,
             baseline,
             base_baseline: BaseBaseline::default(),

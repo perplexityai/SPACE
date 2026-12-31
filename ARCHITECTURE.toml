@@ -1149,6 +1149,9 @@ fixtures = [
   "pplx_space_db_test_fixtures::try_redis_url",
 ]
 reports = ["pplx_space_db_test_fixtures::report_unavailable_dependency"]
+# Every baselined entry says why here, and a person approves it
+# (.coderabbit.yaml).
+reasons = "early-return-reasons.toml"
 owner = "SPACE maintainers"
 expires = "2027-03-31"
 

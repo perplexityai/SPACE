@@ -66,6 +66,7 @@ fn context(listed: &str, sources: &[(&str, &str)]) -> Context {
         .collect();
     sources.sort_by(|a, b| a.path.cmp(&b.path));
     Context {
+        early_return_reasons: None,
         config: toml::from_str(CONFIG).expect("the configuration parses"),
         baseline: baseline(listed),
         base_baseline: BaseBaseline::NotGiven,

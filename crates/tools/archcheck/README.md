@@ -1092,6 +1092,7 @@ Every `return` that leaves a test early needs a gate or an entry.
 - The last statement of a test, `return Err(…)` and `#[should_panic]` tests are never reported.
 - Not seen: `if probe { … }` with no `return`, returns a macro's expansion adds, and a gate re-exported through a module path the rule cannot follow.
 - `no_crossing`, `no_new_entries`, `stale_entries`: an entry in `[test_early_return]` of `architecture-baseline.toml` names the file, test and condition. The list only shrinks: `--write-baseline=test_early_return` drops stale entries and adds none. The owner and expiry date are in `ARCHITECTURE.toml`; nothing fails when the date passes.
+- `reasons`: a TOML file giving every entry its reason, as `["file"]` tables of `"entry" = "reason"`. An entry without one fails `missing_reason`, and a reason without an entry fails `stale_reason`. A person approves changes to it (`.coderabbit.yaml`).
 
 ## External sources
 

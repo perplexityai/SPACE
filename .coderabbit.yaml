@@ -151,6 +151,8 @@ reviews:
           # The list CI compares every source outside code comes from with,
           # and Bazel's own declarations of them.
           - "external-sources.txt"
+          # Why each early test return is tolerated, gaps included.
+          - "early-return-reasons.toml"
           - "**/MODULE.bazel"
           - "**/*.MODULE.bazel"
           - "**/MODULE.bazel.lock"

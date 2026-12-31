@@ -985,6 +985,7 @@ def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
             "//:Cargo.lock",
             "//:Cargo.toml",
             "//:architecture-baseline.toml",
+            "//:early-return-reasons.toml",
             "//:db_inputs",
             "//:workspace_crate_sources",
             binary,

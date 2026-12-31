@@ -11,6 +11,7 @@ fn config() -> TestEarlyReturnConfig {
         when: gates(&["env::ran_as_another_user"]),
         fixtures: gates(&["db::try_db"]),
         reports: gates(&["db::report"]),
+        reasons: None,
         owner: "owner".to_owned(),
         expires: "2027-03-31".to_owned(),
         no_crossing: required,

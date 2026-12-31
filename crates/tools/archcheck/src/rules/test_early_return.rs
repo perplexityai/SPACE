@@ -45,6 +45,8 @@ impl TestEarlyReturn {
     pub const NAME: &'static str = "test_early_return";
 }
 
+mod reasons;
+
 const RULE: &str = TestEarlyReturn::NAME;
 
 /// The most of a condition an identity quotes.
@@ -1002,7 +1004,9 @@ impl Rule for TestEarlyReturn {
         let Some(config) = &ctx.config.rules.test_early_return else {
             return Vec::new();
         };
-        ratchet(config).check(ctx, &scan(ctx, config))
+        let mut findings = ratchet(config).check(ctx, &scan(ctx, config));
+        findings.extend(reasons::check(ctx, config));
+        findings
     }
 
     fn tables(&self, config: &RulesConfig) -> Vec<String> {
