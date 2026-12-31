@@ -69,11 +69,22 @@ impl SparseTable {
         &self,
         update: impl FnOnce(u32) -> io::Result<()>,
     ) -> Result<u32, Error> {
+        self.register_if(|_| Ok(()), update)
+    }
+
+    /// [register](Self::register), but `allowed` can refuse the index that
+    /// was taken. That index is then free again, and `update` is not called.
+    pub(crate) fn register_if(
+        &self,
+        allowed: impl FnOnce(u32) -> Result<(), Error>,
+        update: impl FnOnce(u32) -> io::Result<()>,
+    ) -> Result<u32, Error> {
         let mut reserved = Reserved {
             ids: &self.ids,
             idx: self.take(self.texts.full)?,
             registered: false,
         };
+        allowed(reserved.idx)?;
         update(reserved.idx).map_err(Error::kernel(self.texts.register))?;
         reserved.registered = true;
         Ok(reserved.idx)

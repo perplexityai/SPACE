@@ -28,6 +28,10 @@ zerocopy = { workspace = true, features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { workspace = true }
+# The ring reads its completions on a tokio runtime, and its worker thread
+# has a runtime of its own.
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tracing = { workspace = true }
 
 [dev-dependencies]
 nix = { workspace = true, features = ["signal"] }

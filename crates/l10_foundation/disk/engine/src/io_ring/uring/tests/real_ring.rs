@@ -11,6 +11,8 @@
 //! kernel to refuse the making of a ring make a default ring first, so that
 //! a host which refuses every ring with the same errno does not pass them.
 
+mod send;
+
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
