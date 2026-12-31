@@ -1188,8 +1188,8 @@ run it to its end. Awaiting it, spawning it, `block_on` and returning it are
 quiet, and so is a free function that only awaits the block it is given. It
 reads tests too.
 
-`must-finish-allowlist.toml` has two more parts. One entry allows one call,
-named by `file`, `function` and `callee`.
+`must-finish-allowlist.toml` has two more parts for these. One entry allows
+one call, named by `file`, `function` and `callee`.
 
 - `[[unfinished_caller]]`: the calls from before the rule, with `line`,
   `owner` and `fix_by`. It only shrinks, as `[[allow]]` does.
@@ -1204,6 +1204,16 @@ see a call a macro writes, a future that arrives as a parameter or through a
 field, or what a function other than a free one does with a block it is given.
 It does not follow control flow: a `&mut` future that a `select!` in a loop
 runs to its end is still reported.
+
+A last part, `[[unseen_call]]`, records production method calls of a listed
+function that the rule cannot resolve: the calls it misses today, by `file`,
+`function` and `callee`, matched on the method name. The growth step
+(`--base-must-finish`) fails an entry the base lacks, and `stale_entries` fails
+one whose call is gone or now resolved. The list was seeded from the
+[`dropped_must_finish`](../../../lints/dropped_must_finish/README.md) lint's
+view of the types on Linux with default features. archcheck cannot detect a
+new miss: it only stops this list from growing. The list leaves out test code,
+path calls such as `Type::method(x)` and calls inside `macro_rules!`.
 
 ## Configuration and modes
 

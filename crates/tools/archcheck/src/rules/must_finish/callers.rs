@@ -19,6 +19,7 @@ use syn::{
 
 use super::{
     Entry,
+    allowlist::CallerKey,
     resolve::{Bounds, Index, Source, Ty, segments},
 };
 
@@ -34,6 +35,10 @@ pub(super) struct Dropped {
     pub test_code: bool,
 }
 
+/// How many production method calls of a future that must finish have a
+/// receiver the walk cannot type, by file, function and method name.
+pub(super) type Unseen = BTreeMap<CallerKey, usize>;
+
 /// A function that returns a future that must finish.
 struct Target {
     owner: Ty,
@@ -42,7 +47,7 @@ struct Target {
     file: Option<String>,
 }
 
-pub(super) fn drops(index: &Index, sources: &[Source], listed: &[Entry]) -> Vec<Dropped> {
+pub(super) fn drops(index: &Index, sources: &[Source], listed: &[Entry]) -> (Vec<Dropped>, Unseen) {
     let mut targets: Vec<Target> = listed
         .iter()
         .filter_map(|entry| {
@@ -69,6 +74,7 @@ pub(super) fn drops(index: &Index, sources: &[Source], listed: &[Entry]) -> Vec<
     // an `async` block handed to one that only awaits it is not a finding.
     let mut wrappers = Wrappers::new();
     let mut drops = Vec::new();
+    let mut unseen = Unseen::new();
     for (collecting, source) in [true, false]
         .into_iter()
         .flat_map(|pass| sources.iter().map(move |source| (pass, source)))
@@ -89,15 +95,17 @@ pub(super) fn drops(index: &Index, sources: &[Source], listed: &[Entry]) -> Vec<
             futures: Vec::new(),
             scopes: Vec::new(),
             drops: &mut drops,
+            unseen: &mut unseen,
             collecting,
             wrappers: &mut wrappers,
         };
         walk.items(&source.ast.items);
         if collecting {
             drops.clear();
+            unseen.clear();
         }
     }
-    drops
+    (drops, unseen)
 }
 
 struct Site {
@@ -149,6 +157,7 @@ struct Walk<'a> {
     futures: Vec<Value>,
     scopes: Vec<Scope>,
     drops: &'a mut Vec<Dropped>,
+    unseen: &'a mut Unseen,
     collecting: bool,
     wrappers: &'a mut Wrappers,
 }
@@ -787,11 +796,17 @@ impl Walk<'_> {
                 self.keep(&receiver);
             }
         }
-        if self.names.contains(name.as_str())
-            && let Some(ty) = self.infer(&call.receiver)
+        if !self.names.contains(name.as_str()) {
+            return Held::new();
+        }
+        if let Some(ty) = self.infer(&call.receiver)
             && let Some(owner) = self.method_target(&ty, &name).map(str::to_owned)
         {
             return self.call_site(&call.method, &owner);
+        }
+        if !self.test_code {
+            let key = (self.source.path.clone(), self.function.join("::"), name);
+            *self.unseen.entry(key).or_default() += 1;
         }
         Held::new()
     }

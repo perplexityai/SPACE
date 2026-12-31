@@ -523,3 +523,68 @@ fn the_drops_a_test_makes_on_purpose_cannot_grow_either() {
     ctx.base_architecture = base(&TABLE.replace("caller_drops", "unknown"));
     assert_eq!(found(&ctx), Vec::<String>::new());
 }
+
+fn unseen_call(function: &str) -> String {
+    format!(
+        "[[unseen_call]]\nfile = \"a/src/lib.rs\"\nfunction = \"{function}\"\n\
+         callee = \"Device::stop\"\n"
+    )
+}
+
+/// `hidden` calls through a loop binding, whose type the rule cannot tell.
+const UNSEEN: &str = "\
+pub struct Device;
+impl Device { pub async fn stop(self) {} }
+pub async fn hidden(all: Vec<Device>) { for device in all { device.stop().await } }
+pub async fn seen(device: Device) { device.stop().await }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hidden() { for device in all() { block_on(device.stop()) } }
+}
+";
+
+#[test]
+fn an_unseen_call_is_listed_once_and_stale_when_seen_or_gone() {
+    let list = [
+        entry("a/src/lib.rs", "Device::stop"),
+        unseen_call("hidden"),
+        unseen_call("hidden"),
+        unseen_call("seen"),
+        unseen_call("gone"),
+        unseen_call("tests::hidden"),
+    ]
+    .concat();
+    let dir = workspace(UNSEEN, &[("must-finish-allowlist.toml", &list)]);
+    assert_eq!(
+        found(&load(&dir)),
+        [
+            "stale_entries hidden",
+            "stale_entries seen",
+            "stale_entries gone",
+            "stale_entries tests::hidden",
+        ]
+    );
+}
+
+#[test]
+fn the_unseen_calls_cannot_grow_once_the_base_branch_has_the_rule() {
+    let list = [entry("a/src/lib.rs", "Device::stop"), unseen_call("hidden")].concat();
+    let dir = workspace(UNSEEN, &[("must-finish-allowlist.toml", &list)]);
+    let mut ctx = load(&dir);
+    let base = |table: &str| {
+        let written = workspace("", &[("base.toml", table)]);
+        BaseArchitecture::load(&written.path().join("base.toml")).expect("base architecture")
+    };
+    ctx.base_architecture = base(TABLE);
+    let mut without = ctx.allowlist.clone();
+    without.unseen_call.clear();
+    ctx.base_allowlist = Some(without.clone());
+    assert_eq!(found(&ctx), ["no_new_entries hidden"]);
+    ctx.base_allowlist = Some(ctx.allowlist.clone());
+    assert_eq!(found(&ctx), Vec::<String>::new());
+    // The change that brings the rule makes the list.
+    ctx.base_allowlist = Some(Allowlist::default());
+    ctx.base_architecture = base("");
+    assert_eq!(found(&ctx), Vec::<String>::new());
+}

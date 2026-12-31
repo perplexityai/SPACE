@@ -18,10 +18,35 @@ pub struct Allowlist {
     pub allow_caller: Vec<CallerEntry>,
     #[serde(default)]
     pub unfinished_caller: Vec<UnfinishedCaller>,
+    #[serde(default)]
+    pub unseen_call: Vec<UnseenCall>,
 }
 
 /// The file, the function a call is in, and what it calls.
 pub(super) type CallerKey = (String, String, String);
+
+/// One production method call of a future that must finish that the rule does
+/// not see, because it cannot tell the receiver's type. A compiler lint found
+/// them: the rule cannot find a new one. This part only shrinks.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnseenCall {
+    pub file: String,
+    /// The function the call is in.
+    pub function: String,
+    /// The call, such as `Device::stop`.
+    pub callee: String,
+}
+
+impl UnseenCall {
+    pub(super) fn key(&self) -> CallerKey {
+        (
+            self.file.clone(),
+            self.function.clone(),
+            self.callee.clone(),
+        )
+    }
+}
 
 /// One call whose future could be dropped before the rule existed. Like
 /// `allow`, this part only shrinks.

@@ -21,7 +21,7 @@ mod scan;
 use std::collections::{BTreeMap, BTreeSet};
 
 use allowlist::CallerKey;
-pub use allowlist::{ALLOWLIST_FILE, Allowlist, CallerEntry, Entry, UnfinishedCaller};
+pub use allowlist::{ALLOWLIST_FILE, Allowlist, CallerEntry, Entry, UnfinishedCaller, UnseenCall};
 
 use crate::{
     config::{BaseArchitecture, CONFIG_FILE, Mode, MustFinishConfig},
@@ -140,7 +140,9 @@ fn check_callers(ctx: &Context, config: &MustFinishConfig, findings: &mut Vec<Fi
         .iter()
         .map(|entry| (entry, false))
         .collect();
-    for drop in callers::drops(&index, &sources, &ctx.allowlist.allow) {
+    let (drops, unseen) = callers::drops(&index, &sources, &ctx.allowlist.allow);
+    check_unseen(ctx, config, unseen, findings);
+    for drop in drops {
         let entry = unfinished.iter_mut().find(|(entry, taken)| {
             !taken
                 && entry.file == drop.file
@@ -203,6 +205,41 @@ fn check_callers(ctx: &Context, config: &MustFinishConfig, findings: &mut Vec<Fi
                     entry.function, entry.callee
                 ),
             ));
+        }
+    }
+}
+
+/// Each listed unseen call still needs a call of its method that the rule
+/// does not see in that function.
+fn check_unseen(
+    ctx: &Context,
+    config: &MustFinishConfig,
+    mut unseen: callers::Unseen,
+    findings: &mut Vec<Finding>,
+) {
+    for entry in &ctx.allowlist.unseen_call {
+        let method = entry
+            .callee
+            .rsplit_once("::")
+            .map_or(entry.callee.as_str(), |(_, method)| method);
+        let key = (
+            entry.file.clone(),
+            entry.function.clone(),
+            method.to_owned(),
+        );
+        match unseen.get_mut(&key) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => findings.push(finding(
+                config.stale_entries.mode,
+                STALE_ENTRIES,
+                &entry.file,
+                1,
+                format!(
+                    ": {ALLOWLIST_FILE} lists `{}` as calling `{}` where the rule cannot see it, \
+                     and it no longer does. Remove the entry.",
+                    entry.function, entry.callee
+                ),
+            )),
         }
     }
 }
@@ -352,7 +389,8 @@ fn check_growth(ctx: &Context, config: &MustFinishConfig, findings: &mut Vec<Fin
     }
 }
 
-/// Both lists of callers only shrink, once the base branch has the rule.
+/// The lists of callers and of unseen calls only shrink, once the base branch
+/// has the rule.
 fn check_caller_growth(
     ctx: &Context,
     config: &MustFinishConfig,
@@ -380,6 +418,17 @@ fn check_caller_growth(
         base.allow_caller.iter().map(CallerEntry::key),
         allowed.map(|entry| (entry.key(), 1)),
         "a new test awaits the call",
+        findings,
+    );
+    report_new_callers(
+        ctx,
+        config,
+        base.unseen_call.iter().map(UnseenCall::key),
+        ctx.allowlist
+            .unseen_call
+            .iter()
+            .map(|entry| (entry.key(), 1)),
+        "write the receiver's type, so that the rule sees the call",
         findings,
     );
 }
@@ -412,7 +461,7 @@ fn report_new_callers(
                 &file,
                 line,
                 format!(
-                    ": {ALLOWLIST_FILE} gains a caller entry for `{function}`, which the base \
+                    ": {ALLOWLIST_FILE} gains an entry for `{function}`, which the base \
                      branch's list does not have. The list only shrinks: {instead}."
                 ),
             )),

@@ -6,6 +6,9 @@
 # call; `line` is where it was when listed and is not matched. `owner` is the
 # area of the crate, since the repository has no CODEOWNERS. `fix_by` is a
 # planned date, in risk order, and is not enforced.
+#
+# `[[unseen_call]]` entries, further down, are production calls that the rule
+# cannot resolve. That list only shrinks too, and it cannot show a new miss.
 
 [[allow]]
 file = "crates/l10_foundation/common/grpc/transport/src/internal_transport.rs"
@@ -2518,3 +2521,1173 @@ callee = "end_helper"
 line = 1550
 owner = "crates/l10_foundation/disk"
 fix_by = "2027-03-31"
+
+[[unseen_call]]
+file = "crates/l10_foundation/common/grpc/transport/src/queued_slots.rs"
+function = "QueuedSlots::acquire"
+callee = "QueuedSlotWait::admitted"
+
+[[unseen_call]]
+file = "crates/l10_foundation/common/grpc/transport/src/request_admission.rs"
+function = "RequestAdmission::call"
+callee = "QueuedSlotWait::admitted"
+
+[[unseen_call]]
+file = "crates/l30_storage/build/mgr/store/src/jobs.rs"
+function = "JobWorker::run_queue_driver"
+callee = "BackgroundWorker::run_queue_driver"
+
+[[unseen_call]]
+file = "crates/l30_storage/build/mgr/store/src/jobs.rs"
+function = "JobWorker::run_queue_metrics"
+callee = "BackgroundWorker::run_queue_metrics"
+
+[[unseen_call]]
+file = "crates/l30_storage/build/mgr/store/src/jobs.rs"
+function = "JobWorker::run_terminal_job_pruner"
+callee = "BackgroundWorker::run_terminal_job_pruner"
+
+[[unseen_call]]
+file = "crates/l30_storage/node/runtime/manager/store/src/jobs.rs"
+function = "JobWorker::run_terminal_job_pruner"
+callee = "BackgroundWorker::run_terminal_job_pruner"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/action_stamp.rs"
+function = "stamp_action_lifecycle"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/action_stamp.rs"
+function = "stamp_action_lifecycle"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/action_stamp.rs"
+function = "stamp_action_lifecycle"
+callee = "Sealed::begin_guard_tx"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/action_stamp.rs"
+function = "stamp_action_lifecycle"
+callee = "Sealed::execute_single"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/action_stamp.rs"
+function = "stamp_started_after_start"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/action_stamp.rs"
+function = "stamp_started_after_start"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/action_stamp.rs"
+function = "stamp_started_after_start"
+callee = "Sealed::begin_guard_tx"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/direct.rs"
+function = "claim_restore_lease_checked"
+callee = "ClaimTx::end"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/drain.rs"
+function = "abandon_stale_resident_sandboxes"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/drain.rs"
+function = "abandon_stale_resident_sandboxes"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/drain.rs"
+function = "abandon_stale_resident_sandboxes"
+callee = "Sealed::begin_guard_tx"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/drain.rs"
+function = "finalize_evacuation_restore"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/drain.rs"
+function = "finalize_evacuation_restore"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/drain.rs"
+function = "finalize_evacuation_restore"
+callee = "Sealed::begin_guard_tx"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "converge_published_restoring_to_started"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "converge_published_restoring_to_started"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "converge_published_restoring_to_started"
+callee = "Sealed::begin_guard_tx"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "converge_published_stopped"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "converge_published_stopped"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "converge_published_stopped"
+callee = "Sealed::begin_guard_tx"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "mark_published_failed"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "mark_published_failed"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "mark_published_failed"
+callee = "Sealed::begin_guard_tx"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "release_completed_activations"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "release_completed_activations"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/ingest.rs"
+function = "release_completed_activations"
+callee = "Sealed::begin_guard_tx"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/k8s_executions/quarantine_rollback.rs"
+function = "retire_rolled_back_execution"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/k8s_executions/quarantine_rollback.rs"
+function = "retire_rolled_back_execution"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/k8s_executions/quarantine_rollback.rs"
+function = "retire_rolled_back_execution"
+callee = "Sealed::begin_guard_tx"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/restore_lease.rs"
+function = "claim_evacuation_restore_checked"
+callee = "ClaimTx::end"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/restore_lease.rs"
+function = "claim_handle::ClaimTx::end"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/restore_lease.rs"
+function = "claim_handle::ClaimTx::end"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/restore_lease.rs"
+function = "claim_markerless_restoring_lease_with_policy"
+callee = "ClaimTx::end"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/restore_lease.rs"
+function = "claim_markerless_restoring_lease_with_policy"
+callee = "ClaimTx::end"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/restore_lease.rs"
+function = "claim_user_restore_checked_with_policy"
+callee = "ClaimTx::end"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/restore_lease.rs"
+function = "claim_user_restore_checked_with_policy"
+callee = "ClaimTx::end"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/runtime_upgrade_dispatches/mod.rs"
+function = "guard_tx::OwnedPoolTx::finish"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/sweeper.rs"
+function = "fail_unrestorable_restoring"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/sweeper.rs"
+function = "fail_unrestorable_restoring"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/sweeper.rs"
+function = "fail_unrestorable_restoring"
+callee = "Sealed::begin_guard_tx"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/wake.rs"
+function = "complete_wake"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/wake.rs"
+function = "complete_wake"
+callee = "GuardTxOps::finish"
+
+[[unseen_call]]
+file = "crates/l30_storage/sandbox/store/src/wake.rs"
+function = "complete_wake"
+callee = "Sealed::begin_guard_tx"
+
+[[unseen_call]]
+file = "crates/l30_storage/sbx/mgr/store/src/db/jobs.rs"
+function = "JobWorker::run_queue_metrics"
+callee = "BackgroundWorker::run_queue_metrics"
+
+[[unseen_call]]
+file = "crates/l30_storage/volmgr/store/src/jobs.rs"
+function = "JobWorker::run_queue_metrics"
+callee = "BackgroundWorker::run_queue_metrics"
+
+[[unseen_call]]
+file = "crates/l30_storage/volmgr/store/src/jobs.rs"
+function = "JobWorker::run_terminal_job_pruner"
+callee = "BackgroundWorker::run_terminal_job_pruner"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/identity.rs"
+function = "update_org"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/identity.rs"
+function = "update_user"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/node_groups.rs"
+function = "apply_assign_org"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/node_groups.rs"
+function = "apply_set_default"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/node_groups.rs"
+function = "create_node_group"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/node_groups.rs"
+function = "delete_node_group"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/node_groups.rs"
+function = "set_compat"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/node_groups.rs"
+function = "set_template_policy"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/nodes.rs"
+function = "apply_drain_action"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/runtime_environments.rs"
+function = "set_default_runtime_environment"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/runtime_environments.rs"
+function = "set_runtime_environment_state"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/runtime_environments/memory.rs"
+function = "set_runtime_environment_memory"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/runtime_environments/restore_upgrade.rs"
+function = "set_restore_upgrade"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/template_visibility.rs"
+function = "set_template_visibility"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/templates.rs"
+function = "create_template"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/templates.rs"
+function = "delete_template"
+callee = "PublicOperationAdmission::create"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/templates.rs"
+function = "delete_template"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/templates.rs"
+function = "delete_template_pool"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/templates.rs"
+function = "delete_template_release"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/templates.rs"
+function = "reconcile_base_snapshot_policy"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/templates.rs"
+function = "tag_template_release"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/templates.rs"
+function = "update_base_snapshot_policy"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/templates.rs"
+function = "update_template"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/api/src/routes/admin/templates.rs"
+function = "upsert_template_pool"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/build/mgr/engine/src/oci/assembly.rs"
+function = "assemble_from_mounted_image"
+callee = "OciRootfs::unmount"
+
+[[unseen_call]]
+file = "crates/l40_api/cluster/controller/server/src/lib.rs"
+function = "run_under"
+callee = "Leadership::relinquish"
+
+[[unseen_call]]
+file = "crates/l40_api/cluster/controller/server/src/policy_escalation_sweeper.rs"
+function = "sweep_once"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/cluster/controller/server/src/warm_pool/slot_lifecycle.rs"
+function = "Reconciler::create_warming_slot_with_retention"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/e2b/fork.rs"
+function = "fork_sandbox"
+callee = "PublicOperationAdmission::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/e2b/fork.rs"
+function = "fork_sandbox"
+callee = "PublicOperationAdmission::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/e2b/fork.rs"
+function = "fork_sandbox"
+callee = "PublicOperationAdmission::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/e2b/fork.rs"
+function = "fork_sandbox"
+callee = "PublicOperationAdmission::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/e2b/fork.rs"
+function = "fork_sandbox"
+callee = "PublicOperationAdmission::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/fork.rs"
+function = "fork_sandbox"
+callee = "PublicOperationAdmission::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/fork.rs"
+function = "fork_sandbox"
+callee = "PublicOperationAdmission::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "create_native_sandbox_operation"
+callee = "PublicOperationAdmission::create_claimed_or_roll_back"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "create_native_sandbox_operation"
+callee = "PublicOperationAdmission::create_or_roll_back"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "create_native_sandbox_operation"
+callee = "PublicOperationAdmission::create_or_roll_back"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "create_native_sandbox_operation"
+callee = "PublicOperationAdmission::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "create_native_sandbox_operation"
+callee = "PublicOperationAdmission::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "create_unclaimed_operation"
+callee = "PublicOperationAdmission::create"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "create_unclaimed_operation"
+callee = "PublicOperationAdmission::create"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "create_unclaimed_operation"
+callee = "PublicOperationAdmission::create"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "create_unclaimed_operation"
+callee = "PublicOperationAdmission::create"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "create_unclaimed_operation"
+callee = "PublicOperationAdmission::create_claimed_if_sole_active"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "enqueue_lifecycle_operation"
+callee = "PublicOperationAdmission::create"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "enqueue_lifecycle_operation"
+callee = "PublicOperationAdmission::create_claimed_if_sole_active"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "enqueue_lifecycle_operation"
+callee = "PublicOperationAdmission::create_or_join_active_wake"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "enqueue_lifecycle_operation"
+callee = "PublicOperationAdmission::create_or_join_active_wake_claimed_if_sole_active"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/sandboxes.rs"
+function = "enqueue_lifecycle_operation"
+callee = "PublicOperationAdmission::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/routes/public/timeout.rs"
+function = "set_timeout"
+callee = "PublicResponseAdmission::complete"
+
+[[unseen_call]]
+file = "crates/l40_api/control/plane/src/sandbox_resource_limits.rs"
+function = "check_ceiling_or_resolve_existing"
+callee = "PublicOperationAdmission::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/credmgr/server/src/credential_injection_bundle/provider_dispatcher.rs"
+function = "CredentialProviderDispatcher::resolve_for_destinations"
+callee = "PreparedCredential::resolve_for_destinations"
+
+[[unseen_call]]
+file = "crates/l40_api/credmgr/server/src/run.rs"
+function = "prepare_node_local"
+callee = "LocalHealthServer::join"
+
+[[unseen_call]]
+file = "crates/l40_api/credmgr/server/src/run.rs"
+function = "supervise_node_local_servers"
+callee = "LocalHealthServer::join"
+
+[[unseen_call]]
+file = "crates/l40_api/internal/api/server/src/data_plane_sessions/route_rows.rs"
+function = "update_route_row"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/internal/api/server/src/data_plane_sessions/service_route_reset.rs"
+function = "reset_sandbox_service_route"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/internal/api/server/src/data_plane_sessions/service_route_reset.rs"
+function = "reset_sandbox_service_route"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/node/api/client/src/lib.rs"
+function = "NodeApiClient::with_service_name"
+callee = "ConnectEndpoint::connect"
+
+[[unseen_call]]
+file = "crates/l40_api/node/api/server/src/client_stream.rs"
+function = "forward"
+callee = "UploadSender::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/public/operation/engine/src/public_operations.rs"
+function = "InlineClaim::commit"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/public/operation/engine/src/public_operations.rs"
+function = "PublicOperationStore::create_or_join_active_sandbox_operation"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/public/operation/engine/src/public_operations.rs"
+function = "PublicOperationStore::create_or_join_active_sandbox_wake_claimed_if_sole_active"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/public/operation/engine/src/public_operations/responses.rs"
+function = "PublicResponseAdmission::complete"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/sandbox/lifecycle/src/substrate.rs"
+function = "release_create_rollback_claim"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/run.rs"
+function = "run_with"
+callee = "JobWorker::run_queue_metrics"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/cleanup.rs"
+function = "SandboxManagerService::run_cleanup_to_completion_with_node_dispatch_and_admission"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/drain_node/actions.rs"
+function = "SandboxManagerService::drain_suspend"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/fork_artifact.rs"
+function = "acquire_copy_permit"
+callee = "QueuedSlotWait::admitted"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/grpc_lifecycle/suspend.rs"
+function = "SandboxManagerService::suspend"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/grpc_lifecycle/teardown_suspend.rs"
+function = "SandboxManagerService::drive_teardown_suspend_inner"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/reconcile.rs"
+function = "SandboxManagerService::handle_auto_lifecycle_error"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/reconcile.rs"
+function = "SandboxManagerService::run_due_auto_lifecycle"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/recovery.rs"
+function = "SandboxManagerService::apply_suspend_snapshot_publication_recovery_decision"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/recovery_cross_node.rs"
+function = "SandboxManagerService::run_cross_node_restore"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/recovery_cross_node.rs"
+function = "SandboxManagerService::run_cross_node_restore"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/recovery_cross_node.rs"
+function = "acquire_canonical_reclamation_fences"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/runtime_upgrade.rs"
+function = "SandboxManagerService::runtime_upgrade_guard"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/write_gate.rs"
+function = "NodeWriteGate::lock"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/write_gate.rs"
+function = "NodeWriteGate::lock_for_activation"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/write_gate.rs"
+function = "NodeWriteGate::lock_for_read"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/write_gate.rs"
+function = "NodeWriteGate::lock_publication_for_read"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/sbx/mgr/server/src/service/write_gate.rs"
+function = "NodeWriteGate::lock_publication_for_read"
+callee = "LifecycleMutex::lock_owned"
+
+[[unseen_call]]
+file = "crates/l40_api/service/host/src/lib.rs"
+function = "shutdown_telemetry"
+callee = "TelemetryGuard::shutdown_async"
+
+[[unseen_call]]
+file = "crates/l40_api/spaced/guest/execution/src/filesystem/write.rs"
+function = "write"
+callee = "UploadWriter::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/spaced/guest/execution/src/process.rs"
+function = "ExecutionService::start"
+callee = "RequestLifetime::observe"
+
+[[unseen_call]]
+file = "crates/l40_api/spaced/host/server/src/filesystem/write_relay.rs"
+function = "relay"
+callee = "UploadSender::finish"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/core/src/lib.rs"
+function = "persist_optional_current_local_artifact"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/core/src/lib.rs"
+function = "persist_optional_current_local_artifact"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/direct/src/lib.rs"
+function = "DirectSubstrate::adopt_live_execution"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/direct/src/lib.rs"
+function = "DirectSubstrate::clear_direct_route_identity_up_to"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/direct/src/lib.rs"
+function = "DirectSubstrate::persist_owned_restore_route_identity_receipt"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/direct/src/lib.rs"
+function = "DirectSubstrate::persist_route_identity_receipt"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/direct/src/lib.rs"
+function = "DirectSubstrate::recover_direct_route_provenance"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/direct/src/worker_channels.rs"
+function = "WorkerChannels::dial"
+callee = "ConnectEndpoint::connect_with_retrying_redials"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/adapter/substrate_adapter.rs"
+function = "KubernetesSubstrate::delete_observed_execution"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/pod_ops/worker_clients.rs"
+function = "KubernetesSubstrate::builder_node_client_at"
+callee = "ConnectEndpoint::connect_with_retry"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/pod_ops/worker_clients.rs"
+function = "KubernetesSubstrate::worker_channel_at"
+callee = "ConnectEndpoint::connect"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/activation_fence.rs"
+function = "K8sStore::assign_activation_attempt_guarded"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/activation_fence.rs"
+function = "K8sStore::begin_activation_execution_row"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::abandon_claim_at"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::abandon_unmaterialized_create_claim_by_generation"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::abandon_unmaterialized_create_claim_by_generation"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::active_execution_status_if_lease_owned"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::ensure_active_execution_claim_for_lifecycle"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::redrive_adopt"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::replace_claim_fenced"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::replace_claim_fenced"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::replace_claim_fenced"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::replace_claim_fenced"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::replace_claim_fenced"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::reset_active_execution_to_creating_at"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/execution_rows.rs"
+function = "K8sStore::reset_active_execution_to_creating_at"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/node_inventory.rs"
+function = "K8sStore::persist_k8s_node_inventory"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::claim_active_execution_pod_materialization_owned"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::claim_active_execution_pod_materialization_owned"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::persist_attributed_pod_metadata"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::persist_attributed_pod_metadata"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::persist_materialized_pod_metadata_owned"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::persist_materialized_pod_metadata_owned"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::persist_pod_metadata_in"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::persist_pod_metadata_in"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::persist_pod_metadata_in"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::persist_pod_metadata_in"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::persist_pod_node_placement_in"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs"
+function = "K8sStore::persist_pod_node_placement_in"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::backfill_missing_pod_uid_at"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::backfill_missing_pod_uid_at"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::backfill_missing_pod_uid_at"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::can_delete_revoked_pod"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::cleanup_stale_pod_after_create_error"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::cleanup_stale_pod_after_create_error"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::converge_failed_recovery_after_pod_absence_if_generation"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::converge_failed_recovery_after_pod_absence_if_generation"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::created_pod_cleanup_authorized"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::created_pod_cleanup_authorized"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::created_pod_cleanup_authorized"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::finish_execution_and_clear_pod_tracking_if_generation"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::forget_fenced_pod_tracking"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::forget_pod_tracking"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::forget_pod_tracking_if_no_active_execution"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::release_stopped_evacuation_placement"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::retire_executions_predating_current_stop"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::retire_stopped_upgrade_execution"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::revoked_pre"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::revoked_pre"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::revoked_pre"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs"
+function = "K8sStore::revoked_pre"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/restore_dispatch_fence.rs"
+function = "K8sStore::confirm_user_restore_dispatch"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/restore_dispatch_fence.rs"
+function = "K8sStore::take_over_unsent_user_restore"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/restore_lease.rs"
+function = "K8sStore::park_unplaced_restore_as_suspended"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/restore_lease.rs"
+function = "K8sStore::revert_restore_claim_to_suspended"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/restore_lease.rs"
+function = "K8sStore::revert_restore_claim_to_suspended"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/restore_lease.rs"
+function = "K8sStore::revert_restore_claim_to_suspended"
+callee = "Tx::rollback"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/runtime_attribution.rs"
+function = "K8sStore::repair_runtime_attribution"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/runtime_upgrade.rs"
+function = "K8sStore::runtime_environment_policy_and_catalog_serialized"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/runtime_upgrade.rs"
+function = "K8sStore::runtime_environment_policy_serialized"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/started_recovery.rs"
+function = "K8sStore::claim_started_recovery"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/started_recovery.rs"
+function = "K8sStore::complete_failed_started_recovery"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/started_recovery.rs"
+function = "K8sStore::replace_started_recovery_execution"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/started_recovery.rs"
+function = "K8sStore::replace_started_recovery_execution"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/started_recovery.rs"
+function = "K8sStore::replace_started_recovery_execution"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/started_recovery.rs"
+function = "K8sStore::replace_started_recovery_execution"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/stopped_evacuation.rs"
+function = "K8sStore::open_stopped_evacuation"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/stopped_evacuation.rs"
+function = "K8sStore::refresh_stopped_upgrade_reservation_in"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/stopped_evacuation.rs"
+function = "K8sStore::reserve_expired_stopped_upgrade"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/suspend.rs"
+function = "K8sStore::finalize_missing_suspending_pod_with_current_snapshot"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/suspend.rs"
+function = "K8sStore::finish_suspended_execution"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/suspend.rs"
+function = "K8sStore::persist_or_accept_suspend_commit"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/suspend.rs"
+function = "K8sStore::persist_or_accept_suspend_commit"
+callee = "Tx::commit"
+
+[[unseen_call]]
+file = "crates/l40_api/substrate/kubernetes/src/store/suspend.rs"
+function = "K8sStore::persist_or_accept_suspend_commit"
+callee = "Tx::commit"
