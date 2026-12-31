@@ -1,5 +1,7 @@
 use std::fs::File;
 use std::io::{self, Seek, Write};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -382,19 +384,31 @@ fn a_check_that_gets_no_file_is_made_when_one_is_given() {
         return alone("witness::tests::a_check_that_gets_no_file_is_made_when_one_is_given");
     }
     let file = file_of(1);
-    let (lower, lowered) = mpsc::channel::<Rlimit>();
-    let raise = std::thread::spawn(move || {
-        let before = lowered.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        setrlimit(Resource::Nofile, before).unwrap();
-    });
-    lower.send(give_no_more_files()).unwrap();
+    let before = give_no_more_files();
     file.try_clone().unwrap_err();
+    // The check looks at the time before a try and again after a refused one:
+    // the second look raises the limit, so the first try was refused.
+    let looks = Arc::new(AtomicUsize::new(0));
+    let (seen, start) = (Arc::clone(&looks), Instant::now());
+    let elapsed = move || {
+        if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+            setrlimit(Resource::Nofile, before).unwrap();
+        }
+        start.elapsed()
+    };
 
-    let verdict = check_with(&file, None, LONG, File::sync_data);
+    let verdict = check_after(
+        &file,
+        None,
+        LONG,
+        elapsed,
+        spawn_sync_thread,
+        || {},
+        File::sync_data,
+    );
 
     assert!(matches!(verdict, WitnessVerdict::Ok), "{verdict:?}");
-    raise.join().unwrap();
+    assert!(looks.load(Ordering::SeqCst) > 2, "no second try");
 }
 
 #[cfg(target_os = "linux")]
@@ -531,18 +545,27 @@ fn a_check_that_gets_no_thread_is_made_when_one_is_given() {
         return alone("witness::tests::a_check_that_gets_no_thread_is_made_when_one_is_given");
     }
     let file = file_of(1);
-    // Made before the limit: it raises it again.
-    let (lower, lowered) = mpsc::channel::<Rlimit>();
-    let raise = std::thread::spawn(move || {
-        let before = lowered.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        setrlimit(Resource::Nproc, before).unwrap();
-    });
-    lower.send(give_no_more_threads()).unwrap();
+    let before = give_no_more_threads();
     std::thread::Builder::new().spawn(|| ()).unwrap_err();
+    let mut refused = 0;
+    // The limit is raised only once the check has been refused a thread.
+    let spawn = |work: Work| {
+        spawn_sync_thread(work).inspect_err(|_| {
+            refused += 1;
+            setrlimit(Resource::Nproc, before).unwrap();
+        })
+    };
 
-    let verdict = check_with(&file, None, LONG, File::sync_data);
+    let verdict = check_after(
+        &file,
+        None,
+        LONG,
+        Clock::default().elapsed(),
+        spawn,
+        || {},
+        File::sync_data,
+    );
 
     assert!(matches!(verdict, WitnessVerdict::Ok), "{verdict:?}");
-    raise.join().unwrap();
+    assert_eq!(refused, 1);
 }
