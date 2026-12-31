@@ -1495,3 +1495,94 @@ async fn a_folder_that_was_not_there_is_opened_by_its_own_path() {
 
     assert!(!is_ended(&request, &spelled).await);
 }
+
+/// The path was ended while its link was gone, and the folder of its helper
+/// was found by the spelling. The link then comes back to another folder.
+#[tokio::test]
+async fn an_open_of_the_new_target_of_an_ended_path_leaves_the_end() {
+    let linked = Linked::new();
+    let (link, request) = (linked.link.as_path(), &linked.locked.request);
+    let (first, other) = (linked.locked.directory.path(), linked.other.path());
+    let waiting = helper("child_that_merges");
+    let mut build = Box::pin(waiting.build(request));
+    started(&mut build, first).await;
+    fs::remove_file(link).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), end_helper(link))
+        .await
+        .expect("the helper is ended");
+    // Asked again when the path finds no folder.
+    end_helper(link).await;
+    std::os::unix::fs::symlink(other, link).unwrap();
+
+    open_helper(other).await;
+
+    assert!(is_ended(request, first).await);
+    assert!(is_ended(request, link).await);
+    assert!(!is_ended(request, other).await);
+
+    open_helper(link).await;
+    assert!(!is_ended(request, first).await);
+    assert!(!is_ended(request, link).await);
+}
+
+/// A helper that did not start through a link leaves no tie of the link to
+/// the folder of another helper.
+#[tokio::test]
+async fn a_path_whose_helper_did_not_start_is_not_tied_to_the_folder() {
+    let linked = Linked::new();
+    let (link, request) = (linked.link.as_path(), &linked.locked.request);
+    let (first, other) = (linked.locked.directory.path(), linked.other.path());
+    let direct = BuildRequest {
+        directory: first.to_owned(),
+        ..request.clone()
+    };
+    let waiting = helper("child_that_merges");
+    let mut build = Box::pin(waiting.build(&direct));
+    let pid = started(&mut build, first).await;
+    let outcome = absent().build(request).await;
+    let BuildOutcome::Failed { reason } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(reason.starts_with("cannot run the helper"), "{reason}");
+    fs::remove_file(link).unwrap();
+    std::os::unix::fs::symlink(linked.other.path(), link).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), end_helper(link))
+        .await
+        .expect("no helper is under the path");
+
+    assert!(is_ended(request, link).await);
+    assert!(is_ended(request, other).await);
+    assert!(!is_ended(request, first).await);
+    assert!(Path::new(&format!("/proc/{pid}")).exists());
+    drop(linked.locked.lock);
+    assert_built(&build.await);
+}
+
+/// A second helper through the same link does not start. The first still ties
+/// the link to its folder.
+#[tokio::test]
+async fn a_path_stays_tied_to_the_folder_while_a_helper_of_it_runs() {
+    let linked = Linked::new();
+    let (link, request) = (linked.link.as_path(), &linked.locked.request);
+    let waiting = helper("child_that_merges");
+    let mut build = Box::pin(waiting.build(request));
+    started(&mut build, linked.locked.directory.path()).await;
+    let outcome = absent().build(request).await;
+    let BuildOutcome::Failed { reason } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(reason.starts_with("cannot run the helper"), "{reason}");
+    fs::remove_file(link).unwrap();
+    std::os::unix::fs::symlink(linked.other.path(), link).unwrap();
+
+    end_helper(link).await;
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), build)
+        .await
+        .expect("the helper is ended");
+    let BuildOutcome::Failed { reason } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(reason, ENDED);
+}
