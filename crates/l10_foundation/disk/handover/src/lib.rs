@@ -3,7 +3,9 @@
 //!
 //! - `M.merge`: the [`Note`], written by node-manager only;
 //! - `M.merged`: a hard link to the merged file, made by node-manager;
-//! - `M.merge-answer`: the [`Answer`], written by volume-manager only.
+//! - `M.merge-answer`: the [`Answer`], written by volume-manager only;
+//! - `M.merge-holds`: the [`Holds`], written by node-manager only, by the note
+//!   of an adopt. It asks to be told of a hold by a save that lasts.
 //!
 //! A note or answer is written whole under another name and renamed in. Each
 //! side reads the other's files as untrusted: a link is not followed, only a
@@ -15,7 +17,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nix::libc::{ELOOP, O_NOFOLLOW, O_NONBLOCK};
 use serde::de::DeserializeOwned;
@@ -28,6 +30,14 @@ mod tests;
 const NOTE: &str = "merge";
 const FILE: &str = "merged";
 const ANSWER: &str = "merge-answer";
+const HOLDS: &str = "merge-holds";
+
+/// A save that holds a layer of a run for so long after the first ask is told
+/// to a node-manager that left the [`Holds`].
+pub const HELD_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// The reason of the no that says so.
+pub const HELD_TOO_LONG: &str = "a save has held a layer of the run for too long";
 
 /// The most bytes of a note or an answer. A run of 255 layers is about 10 KiB.
 pub const MOST_BYTES: u64 = 64 * 1024;
@@ -51,6 +61,26 @@ pub struct Note {
     pub adopt: bool,
     /// Clear the layer. The text is the object key, empty if none is known.
     pub clear: Option<String>,
+}
+
+/// The adopt that [`Note`] asks for, and when it was first asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Holds {
+    pub merged_layer_id: Uuid,
+    pub attachment_id: Uuid,
+    pub fencing_token: u64,
+    pub run_layer_ids: Vec<Uuid>,
+    /// Since the Unix epoch, to the nanosecond.
+    pub since: Duration,
+}
+
+impl Holds {
+    fn is_of(&self, note: &Note) -> bool {
+        self.merged_layer_id == note.merged_layer_id
+            && (self.attachment_id, self.fencing_token) == (note.attachment_id, note.fencing_token)
+            && self.run_layer_ids == note.run_layer_ids
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +226,7 @@ impl Folder {
             let Ok(id) = Uuid::try_parse(id) else {
                 continue;
             };
-            if [NOTE, FILE, ANSWER].contains(&kind) {
+            if [NOTE, FILE, ANSWER, HOLDS].contains(&kind) {
                 found.insert(id);
             } else if kind.starts_with(NOTE) && kind.ends_with(".tmp") {
                 gone_is_fine(remove_if_old(&entry))?;
@@ -235,6 +265,41 @@ impl Folder {
         }
     }
 
+    /// Leaves the [`Holds`] of `note`, with `now` as its first ask, unless the
+    /// one of this very adopt is there.
+    pub fn keep_holds(&self, note: &Note, now: SystemTime) -> io::Result<()> {
+        let path = self.name(note.merged_layer_id, HOLDS);
+        if matches!(read::<Holds>(&path), Ok(Some(holds)) if holds.is_of(note)) {
+            return Ok(());
+        }
+        let holds = Holds {
+            merged_layer_id: note.merged_layer_id,
+            attachment_id: note.attachment_id,
+            fencing_token: note.fencing_token,
+            run_layer_ids: note.run_layer_ids.clone(),
+            since: now.duration_since(UNIX_EPOCH).unwrap_or_default(),
+        };
+        self.write(&path, &holds)
+    }
+
+    /// Whether the [`Holds`] of the adopt of `note` is [`HELD_AFTER`] old at
+    /// `now`. One of anything else, or that does not read, is removed.
+    pub fn held_too_long(&self, note: &Note, now: SystemTime) -> io::Result<bool> {
+        match read::<Holds>(&self.name(note.merged_layer_id, HOLDS)) {
+            Ok(None) => Ok(false),
+            Ok(Some(holds)) if holds.is_of(note) => {
+                let since = UNIX_EPOCH.checked_add(holds.since);
+                let age = since.and_then(|since| now.duration_since(since).ok());
+                Ok(age.is_some_and(|age| age >= HELD_AFTER))
+            }
+            _ => self.remove_holds(note.merged_layer_id).map(|()| false),
+        }
+    }
+
+    pub fn remove_holds(&self, merged: Uuid) -> io::Result<()> {
+        gone_is_fine(fs::remove_file(self.name(merged, HOLDS)))
+    }
+
     /// The linked merged file, if it is a regular file of `size` bytes.
     pub fn open_file(&self, merged: Uuid, size: u64) -> Result<File, ReadError> {
         let file = open(&self.file(merged))?;
@@ -251,7 +316,7 @@ impl Folder {
     /// Removes what there is of `merged`. The note goes first, so that no half
     /// of it is worked on.
     pub fn remove(&self, merged: Uuid) -> io::Result<()> {
-        for kind in [NOTE, FILE, ANSWER] {
+        for kind in [NOTE, FILE, ANSWER, HOLDS] {
             match fs::remove_file(self.name(merged, kind)) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => {}
