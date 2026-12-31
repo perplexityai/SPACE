@@ -28,31 +28,40 @@ impl SandboxManagerService {
         id: &str,
         execution: pplx_space_sandbox_model::SandboxActivationAttemptId,
     ) -> Result<(), Status> {
-        let desired = db::guest_config::get_guest_config(&*self.db_conn()?, id)
-            .map_err(|error| Status::internal(format!("read guest_config: {error}")))?;
-        let Some(desired) = desired else {
-            return Ok(());
+        let read = || -> Result<_, Status> {
+            let Some(desired) = db::guest_config::get_guest_config(&*self.db_conn()?, id)
+                .map_err(|error| Status::internal(format!("read guest_config: {error}")))?
+            else {
+                return Ok(None);
+            };
+            let Some(json) = desired.config_json else {
+                return Ok(None);
+            };
+            let config: GuestConfigV1 = serde_json::from_str(&json)
+                .map_err(|_| Status::failed_precondition("invalid stored guest configuration"))?;
+            Ok(config
+                .confinement
+                .is_some()
+                .then_some((config, desired.generation)))
         };
-        let Some(json) = desired.config_json else {
-            return Ok(());
-        };
-        let config: GuestConfigV1 = serde_json::from_str(&json)
-            .map_err(|_| Status::failed_precondition("invalid stored guest configuration"))?;
-        if config.confinement.is_none() {
+        // First delivery owns a missing profile. Re-read positive intent under
+        // the installer lock so a delayed replay cannot undo a narrowing.
+        if read()?.is_none() {
             return Ok(());
         }
-        // The profile is immutable. Only a positive lookup needs to serialize
-        // with delivery; a first concurrent SetGuestConfig owns that install.
         let _guard = crate::guest_config::lock_sandbox_guest_config(id).await;
+        let Some((config, generation)) = read()? else {
+            return Ok(());
+        };
         let sandbox = self.confined_execution(id, Some(execution))?;
         let client = self.connect_spaced_host(&sandbox).await?;
         self.confined_execution(id, Some(execution))?;
-        crate::guest_config::install_confinement(&client, &config, desired.generation).await?;
+        crate::guest_config::install_confinement(&client, &config, generation).await?;
         self.confined_execution(id, Some(execution))?;
         Ok(())
     }
 
-    fn confined_execution(
+    pub(super) fn confined_execution(
         &self,
         id: &str,
         expected: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,

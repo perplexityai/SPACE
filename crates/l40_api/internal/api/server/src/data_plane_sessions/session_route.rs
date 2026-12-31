@@ -21,14 +21,63 @@ pub(crate) async fn resolve_session_route(
     let required_scope = optional(request.required_scope.as_deref());
     let deadline = tokio::time::Instant::now() + budget;
     let mut activated = false;
-    loop {
-        let mut row = fetch_route_row(db, &session_id, protocol_session_id.as_deref()).await?;
+    let authorize = async |row: &SessionRoute| -> Result<(), Status> {
         validate_attach_authorization(
-            &row,
+            row,
             refresh_authority,
             token_sha256.as_deref(),
             required_scope.as_deref(),
         )?;
+        if row.guarded {
+            let invalid =
+                || Status::permission_denied("guarded session requires current subject proof");
+            let subject =
+                pplx_space_data_plane_session_store::direct::grants::subject(db, &session_id)
+                    .await
+                    .map_err(|_| Status::unavailable("cannot verify session binding"))?
+                    .ok_or_else(invalid)?;
+            if subject.sandbox_id != row.sandbox_id
+                || subject.org_id != row.org_id
+                || row.revocation_epoch != subject.session_epoch
+                || row.org_revocation_epoch != subject.org_epoch
+            {
+                return Err(invalid());
+            }
+            // The tokenless path above requires authenticated edge refresh
+            // authority. It may reconnect only a process bound by claim.
+            if token_sha256.is_none() && required_scope.is_none() {
+                return (request.guarded_subject.is_none()
+                    && row.backend_process_id.as_deref() == Some(session_id.as_str()))
+                .then_some(())
+                .ok_or_else(invalid);
+            }
+            let scope = required_scope.as_deref().ok_or_else(invalid)?;
+            if Some(subject.token_hash.as_str()) != token_sha256.as_deref()
+                || scope != SessionKind::Process.connect_scope().as_str()
+                || !route_ed25519_authority
+                    .ok_or_else(invalid)?
+                    .verifies_attach(
+                        &pplx_space_api_route::ed25519::GuardedAttach {
+                            actor: &subject.actor_id.to_string(),
+                            org: &row.org_id.to_string(),
+                            sandbox: &row.sandbox_id.to_string(),
+                            session: &session_id,
+                            epoch: row.revocation_epoch,
+                            org_epoch: row.org_revocation_epoch,
+                            scope,
+                            token_hash: &subject.token_hash,
+                        },
+                        request.guarded_subject.as_deref().ok_or_else(invalid)?,
+                    )
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    };
+    loop {
+        let mut row = fetch_route_row(db, &session_id, protocol_session_id.as_deref()).await?;
+        authorize(&row).await?;
         let _waiter = if matches!(
             row.kind.parse::<SessionKind>(),
             Ok(SessionKind::Port | SessionKind::Protocol)
@@ -112,6 +161,7 @@ pub(crate) async fn resolve_session_route(
                     &backend_transport,
                 )
                 .await?;
+                authorize(&row).await?;
             }
 
             let route_generation = row.route_generation.get();
@@ -259,19 +309,17 @@ pub(crate) async fn resolve_session_route(
                         // rotation or a process binding that makes this
                         // attach a reattach.
                         let fresh =
-                            fetch_route_row(db, &session_id, protocol_session_id.as_deref())
+                            match fetch_route_row(db, &session_id, protocol_session_id.as_deref())
                                 .await
-                                .ok()
-                                .filter(|row| {
-                                    validate_attach_authorization(
-                                        row,
-                                        refresh_authority,
-                                        token_sha256.as_deref(),
-                                        required_scope.as_deref(),
-                                    )
-                                    .is_ok()
-                                        && validate_ingress_session(row).is_ok()
-                                });
+                            {
+                                Ok(row)
+                                    if validate_ingress_session(&row).is_ok()
+                                        && authorize(&row).await.is_ok() =>
+                                {
+                                    Some(row)
+                                }
+                                _ => None,
+                            };
                         let session_active = fresh.is_some();
                         let activity = fresh.as_ref().map_or(activity, |row| {
                             waiting_activity(&row.kind, row.backend_process_id.as_deref())

@@ -1,5 +1,21 @@
 use super::*;
 
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DispatchReference {
+    pub operation_id: Uuid,
+    pub dispatch_id: Uuid,
+}
+
+impl AttachedSession {
+    pub(super) fn dispatch_reference(&self) -> Option<DispatchReference> {
+        if self.kind != SessionKind::Process {
+            return None;
+        }
+        serde_json::from_str(&self.adapter_state_json).ok()
+    }
+}
+
 pub(crate) fn process_start_request(
     attached: &AttachedSession,
     session_id: DataPlaneSessionId,
@@ -38,6 +54,25 @@ pub(crate) fn process_start_request(
             })
         }
         SessionKind::Process => {
+            if let Some(reference) = attached.dispatch_reference() {
+                use pplx_space_sbx_mgr_client::operations::{
+                    DispatchReference, DispatchStart, LaunchConfinement, dispatch_start::Target,
+                };
+                return Ok(StartRequest {
+                    confinement: Some(LaunchConfinement {
+                        dispatch: Some(DispatchStart {
+                            target: Some(Target::Reference(DispatchReference {
+                                operation_id: reference.operation_id.as_bytes().to_vec(),
+                                dispatch_id: reference.dispatch_id.as_bytes().to_vec(),
+                                process_id: session_id.to_string(),
+                            })),
+                            start_by: None,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
             let request =
                 serde_json::from_str::<CreateProcessRequest>(&attached.adapter_state_json)
                     .map_err(StreamBridgeError::InvalidAdapterState)?;

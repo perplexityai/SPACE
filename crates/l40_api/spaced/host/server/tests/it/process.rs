@@ -82,7 +82,7 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
         platform::{GuestOperation, GuestSetting},
     };
     use pplx_space_spaced_host_client::StartProcessOptions;
-    for supported in [false, true] {
+    for (supported, bounded) in [(false, false), (true, false), (true, true)] {
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("guest.sock");
         let mut platform =
@@ -109,6 +109,38 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
             .wait_ready(std::time::Duration::from_secs(1))
             .await
             .unwrap();
+        if bounded {
+            let ceiling = ConfinementProfile {
+                read_only: vec!["/data".into()],
+                ..Default::default()
+            };
+            let narrowed = ConfinementProfile::default();
+            for (revision, profile) in [
+                (7, &ceiling),
+                (8, &narrowed),
+                (8, &narrowed),
+                (9, &narrowed),
+            ] {
+                let ack = client
+                    .configure_confined_guest(profile.clone(), Some(ceiling.clone()), revision)
+                    .await
+                    .unwrap();
+                assert_eq!(ack.generation, revision);
+            }
+            for (revision, maximum) in [(8, ceiling), (10, narrowed.clone())] {
+                assert_eq!(
+                    client
+                        .configure_confined_guest(narrowed.clone(), Some(maximum), revision)
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::FailedPrecondition
+                );
+            }
+            fixture.stop().await;
+            bridge.abort();
+            continue;
+        }
         let mut options = StartProcessOptions {
             idempotency_key: Some(
                 pplx_space_guest_process::IdempotencyKey::parse("start-key").unwrap(),
@@ -124,7 +156,7 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
             ..Default::default()
         });
         let strict = client
-            .configure_confined_guest(ConfinementProfile::default(), 7)
+            .configure_confined_guest(ConfinementProfile::default(), None, 7)
             .await
             .unwrap_err();
         assert_eq!(strict.code(), tonic::Code::FailedPrecondition);
@@ -135,13 +167,13 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
                 ..Default::default()
             };
             let ack = client
-                .configure_confined_guest(profile.clone(), 7)
+                .configure_confined_guest(profile.clone(), None, 7)
                 .await
                 .unwrap();
             for (change, generation) in [(profile.clone(), 8), (limits.clone().unwrap(), 7)] {
                 assert_eq!(
                     client
-                        .configure_confined_guest(change, generation)
+                        .configure_confined_guest(change, None, generation)
                         .await
                         .unwrap_err()
                         .code(),
@@ -149,7 +181,10 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
                 );
             }
             assert_eq!(
-                client.configure_confined_guest(profile, 7).await.unwrap(),
+                client
+                    .configure_confined_guest(profile, None, 7)
+                    .await
+                    .unwrap(),
                 ack
             );
             ack
@@ -157,6 +192,7 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
             ConfinementAck::default()
         };
         options.confinement = Some(LaunchConfinement {
+            dispatch: None,
             expected: Some(ack),
             limits,
         });
@@ -369,7 +405,14 @@ async fn process_connect_and_kill_relay_to_guest_bridge() {
     let client = fixture.client().await;
 
     let mut events = client
-        .connect_process_stream_with_cursor("proc-1".into(), None, None, false)
+        .connect_process(
+            pplx_space_spaced_host_client::proto::ConnectProcessRequest {
+                process_id: "proc-1".into(),
+                output_cursor: Some(7),
+                resume_from_oldest_retained: true,
+                ..Default::default()
+            },
+        )
         .await
         .expect("connect response");
     assert_eq!(

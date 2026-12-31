@@ -4,6 +4,96 @@ use pplx_space_guest_process::GuestUserName;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::StartRequest;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_server::Process;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn replay_reclamation_keeps_handoffs_and_survives_clock_regression() {
+    let mut gate = StartGate::default();
+    let now = SystemTime::now();
+    let binding = |id: u8, seconds| ProcessDispatch {
+        operation_id: vec![id; 16],
+        withdraw_by: Some((now + Duration::from_secs(seconds)).into()),
+        ..Default::default()
+    };
+    let closed = binding(1, 5);
+    let busy = binding(2, 5);
+    let live = binding(3, 20);
+    let dir = tempfile::tempdir().unwrap();
+    let tree = Arc::new(crate::placement::DispatchTree::fixture(
+        dir.path().join("leaf"),
+    ));
+    gate.settle(&closed, None).unwrap();
+    gate.settle(&busy, Some(tree.clone())).unwrap();
+    gate.settle(&live, None).unwrap();
+    gate.reclaim(now + Duration::from_secs(10));
+    gate.reclaim(now);
+    assert_eq!(gate.spent.len(), 2);
+    assert_eq!(
+        gate.settle(&closed, Some(tree.clone())).unwrap_err().code(),
+        tonic::Code::DeadlineExceeded
+    );
+    assert!(gate.settle(&closed, None).unwrap().tree_drained);
+    assert!(!gate.settle(&busy, None).unwrap().tree_drained);
+    *tree.removed.lock().unwrap() = true;
+    assert!(gate.settle(&busy, None).unwrap().tree_drained);
+    gate.settle(&live, Some(tree.clone())).unwrap_err();
+    gate.settle(&binding(4, 30), Some(tree)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn close_before_publication_cancels_the_final_exec_hook() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let mut gate = StartGate::default();
+    let binding = ProcessDispatch {
+        operation_id: vec![1; 16],
+        withdraw_by: Some((SystemTime::now() + Duration::from_secs(60)).into()),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let tree = Arc::new(crate::placement::DispatchTree::fixture(
+        dir.path().join("leaf"),
+    ));
+    gate.settle(&binding, Some(tree.clone())).unwrap();
+    let (mut parent, mut child) = UnixStream::pair().unwrap();
+    for socket in [&parent, &child] {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+    }
+    let mut command = Command::new("/bin/true");
+    // SAFETY: only exchange a byte on a pre-opened socket after fork.
+    unsafe {
+        command.pre_exec(move || {
+            child.write_all(&[1])?;
+            child.read_exact(&mut [0])
+        });
+    }
+    tree.progress.record_exec(&mut command, None);
+    let launcher = std::thread::spawn(move || command.spawn().unwrap_err());
+    parent.read_exact(&mut [0]).unwrap();
+    let closed = gate.settle(&binding, None).unwrap();
+    assert!(closed.admission_closed && !closed.tree_drained);
+    parent.write_all(&[1]).unwrap();
+    assert_eq!(
+        launcher.join().unwrap().raw_os_error(),
+        Some(libc::ECANCELED)
+    );
+}
+
+#[tokio::test]
+async fn elapsed_monotonic_start_deadline_blocks_exec_even_if_wall_time_allows_it() {
+    let mut command = Command::new("/bin/true");
+    SpawnProgress::new().unwrap().record_exec(
+        &mut command,
+        Some((SystemTime::now() + Duration::from_secs(30), Instant::now())),
+    );
+    assert_eq!(
+        command.spawn().unwrap_err().raw_os_error(),
+        Some(libc::ETIMEDOUT)
+    );
+}
+
 #[test]
 fn dropping_a_pending_pty_read_releases_blocking_capacity() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -85,13 +175,6 @@ async fn a_pty_starts_with_terminal_defaults_the_sandbox_and_request_override() 
     use pplx_space_spaced_guest_protocol::proto::bridge_guest::{PtyConfig, process_event::Event};
 
     let service = cancellation_service();
-    let print = || {
-        vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            "printf '[%s][%s]' \"$TERM\" \"$LANG\"".to_string(),
-        ]
-    };
     let output = |request: StartRequest| {
         let service = &service;
         async move {
@@ -111,7 +194,15 @@ async fn a_pty_starts_with_terminal_defaults_the_sandbox_and_request_override() 
             })
             .await
             .expect("the process exits");
-            String::from_utf8(stdout).expect("utf-8 output")
+            // A shell can synthesize a local TERM even if it was not exported.
+            let exported = String::from_utf8(stdout).expect("utf-8 output");
+            let value = |prefix: &str| {
+                exported
+                    .lines()
+                    .find_map(|line| line.strip_prefix(prefix))
+                    .unwrap_or("")
+            };
+            format!("[{}][{}]", value("TERM="), value("LANG="))
         }
     };
     let pty = || Some(PtyConfig { size: None });
@@ -142,7 +233,7 @@ async fn a_pty_starts_with_terminal_defaults_the_sandbox_and_request_override() 
             .await
             .unwrap();
         let printed = output(StartRequest {
-            command: print(),
+            command: vec!["/usr/bin/env".into()],
             env: env
                 .into_iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -521,6 +612,7 @@ async fn pending_process_stream_stops_when_receiver_closes() {
 
 #[tokio::test]
 async fn failed_start_retains_admission_until_the_child_is_reaped() {
+    let service = cancellation_service();
     for already_exited in [false, true] {
         let registry = ProcessRegistry::default();
         let reservation = registry.reserve(None).expect("process admission");
@@ -533,15 +625,24 @@ async fn failed_start_retains_admission_until_the_child_is_reaped() {
                 "exec sleep 30"
             },
         ]);
-        command.kill_on_drop(true);
         command.process_group(0);
-        let mut child = spawn_child(&mut command).expect("child spawned");
-        let pid = child.id().expect("spawned pid");
+        let child = spawn_child(|| command.as_std_mut().spawn()).expect("child spawned");
+        let pid = child.id();
+        let (_, exit_observer) = ProcessSignalHandle::open(pid).expect("exit observer");
         if already_exited {
-            child.wait().await.expect("child exits");
-            assert!(child.id().is_none());
+            // Wait for the exit without reaping it: cleanup always meets a
+            // child nobody has waited for, here one that has already exited.
+            let mut exit = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let peek = libc::WEXITED | libc::WNOWAIT;
+            // SAFETY: `waitid` only writes `exit`, which outlives the call.
+            let waited = unsafe { libc::waitid(libc::P_PID, pid, exit.as_mut_ptr(), peek) };
+            assert_eq!(waited, 0, "{}", io::Error::last_os_error());
         }
-        terminate_and_reap_failed_start(child, reservation, &tokio_util::task::TaskTracker::new());
+        terminate_and_reap_failed_start(
+            OwnedChild::new(child, exit_observer),
+            reservation,
+            &service.inner,
+        );
         assert_eq!(
             registry.record_slots.available_permits(),
             PROCESS_RECORD_LIMIT - 1
@@ -560,6 +661,31 @@ async fn failed_start_retains_admission_until_the_child_is_reaped() {
         );
         assert_eq!(result, Err(nix::errno::Errno::ECHILD));
     }
+}
+
+// The command is running by the time the runtime takes its child over. When
+// that fails, nothing else holds the child, so the spawn thread must stop it:
+// a child that only exited by itself would outlive this wait.
+#[tokio::test]
+async fn a_child_the_runtime_cannot_take_over_is_killed_and_reaped() {
+    REFUSE_ADOPTION.set(true);
+    let spawn_thread = SpawnThread::start(None).expect("spawn thread");
+    REFUSE_ADOPTION.set(false);
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "exec sleep 30"]).process_group(0);
+    let (spawned, _) = spawn_thread.spawn(command, None).await.expect("outcome");
+    let Err(SpawnFailure::Adoption { pid, reaped, .. }) = spawned else {
+        panic!("the adoption must fail");
+    };
+    tokio::time::timeout(Duration::from_secs(5), reaped)
+        .await
+        .expect("the child was not reaped")
+        .expect_err("the spawn thread only closes the channel");
+    let result = nix::sys::wait::waitpid(
+        nix::unistd::Pid::from_raw(pid.try_into().unwrap()),
+        Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+    );
+    assert_eq!(result, Err(nix::errno::Errno::ECHILD));
 }
 
 #[test]
@@ -656,6 +782,11 @@ async fn attached_output_backpressures_and_disconnect_releases_the_producer() {
 #[tokio::test]
 async fn slow_output_delivery_preserves_descendant_with_closed_output() {
     use futures_util::FutureExt;
+    // A sibling test can stall between fork and exec with a copy of our
+    // pipe writer. Only the process under test should determine EOF.
+    if !pplx_space_test_env::enter_test_process(&[]) {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let pid_file = directory.path().join("descendant");
     let service = cancellation_service();
@@ -1145,7 +1276,7 @@ async fn login_tty_pty_supports_output_input_and_resize() {
     unsafe {
         command.pre_exec(configure);
     }
-    let mut child = spawn_child(&mut command).expect("spawn pty child");
+    let mut child = spawn_child(|| command.spawn()).expect("spawn pty child");
     drop(control_fd);
 
     set_pty_size(
@@ -1277,6 +1408,10 @@ fn open_pidfds() -> usize {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn exited_process_releases_its_observer_pidfd_before_record_retention_ends() {
+    // /proc/self/fd counts every concurrent test's pidfds too.
+    if !pplx_space_test_env::enter_test_process(&[]) {
+        return;
+    }
     let service = cancellation_service();
     let baseline = open_pidfds();
     let response = Process::start(&service, cancellation_start_request())
@@ -1414,6 +1549,10 @@ async fn a_repeated_start_whose_process_is_gone_says_its_replay_expired() {
     drop(slots);
     for reuse in [false, true] {
         if reuse {
+            // Expire only the evicted ID. The original start key must still
+            // identify the old instance after a successor claims the ID.
+            *registry.evicted_ids().0.get_mut(&process_id).unwrap() -=
+                COMPLETED_PROCESS_RETENTION + Duration::from_secs(1);
             let mut next = cancellation_start_request();
             next.get_mut().process_id = Some(id.clone());
             next.get_mut().idempotency_key = Some("successor".into());
@@ -1435,6 +1574,113 @@ async fn a_repeated_start_whose_process_is_gone_says_its_replay_expired() {
         );
     }
     shut_down(&service).await;
+}
+
+// A record evicted under pressure leaves its process id claimed until its
+// retention would have ended: a start that reuses the id under a new key must
+// not run the command again.
+#[tokio::test]
+async fn an_evicted_process_id_stays_claimed_until_its_retention_ends() {
+    let service = cancellation_service();
+    let start = |key: &str, process_id: &str| {
+        Process::start(
+            &service,
+            Request::new(StartRequest {
+                command: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+                idempotency_key: Some(key.into()),
+                process_id: Some(process_id.into()),
+                ..Default::default()
+            }),
+        )
+    };
+    let mut events = start("first", "evicted")
+        .await
+        .expect("first start")
+        .into_inner();
+    while let Some(event) = events.next().await {
+        event.expect("first start's events");
+    }
+    drop(events);
+    let registry = &service.inner.processes;
+    // The process task may hold the record's slot briefly after the exit.
+    let held = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut held = Vec::new();
+        while !registry.records.is_empty() {
+            if let Ok(reservation) = registry.reserve(None) {
+                held.push(reservation);
+            }
+            tokio::task::yield_now().await;
+        }
+        held
+    })
+    .await
+    .expect("pressure evicts the completed record");
+    drop(held);
+
+    assert!(
+        registry.has_records(),
+        "a live eviction claim defers update"
+    );
+    for key in ["first", "second"] {
+        let Err(error) = start(key, "evicted").await else {
+            panic!("an evicted process id must not start again");
+        };
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+        assert_eq!(
+            start_reason(&error),
+            Some(pplx_space_guest_process::status::PROCESS_REPLAY_EXPIRED)
+        );
+    }
+
+    // The refusal leaves another process's record alone, even with no free slot.
+    let events = start("survivor", "survivor").await.expect("survivor start");
+    let events = events.into_inner().collect::<Vec<_>>().await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    let slots = registry.record_slots.available_permits();
+    let _held = registry
+        .record_slots
+        .try_acquire_many(slots.try_into().unwrap())
+        .expect("every free slot");
+    assert!(start("fourth", "evicted").await.is_err());
+    let survivor = ProcessId::parse("survivor").unwrap();
+    assert!(registry.is_published(&survivor));
+    // An eviction that resumes late can name an earlier process with this id.
+    registry.evict(
+        &survivor,
+        &Arc::new(()),
+        tokio::time::Instant::now() - COMPLETED_PROCESS_RETENTION,
+    );
+    assert!(registry.is_published(&survivor));
+    assert!(!registry.evicted_ids().0.contains_key(&survivor));
+
+    for completed_at in registry.evicted_ids().0.values_mut() {
+        *completed_at -= COMPLETED_PROCESS_RETENTION + Duration::from_secs(1);
+    }
+    start("third", "evicted")
+        .await
+        .expect("the id is free once its retention ends");
+    service.cancel();
+}
+
+#[test]
+fn evicted_process_ids_expire_on_their_own_and_are_bounded() {
+    let mut evicted = EvictedProcessIds::default();
+    let now = tokio::time::Instant::now();
+    let id = |n: usize| ProcessId::parse(format!("process-{n}")).unwrap();
+    evicted.insert(id(0), now);
+    evicted.insert(
+        id(1),
+        now - COMPLETED_PROCESS_RETENTION - Duration::from_secs(1),
+    );
+    assert!(evicted.contains(&id(0)));
+    assert!(!evicted.contains(&id(1)), "an older claim expires first");
+
+    for n in 1..=EVICTED_PROCESS_ID_LIMIT {
+        evicted.insert(id(n), now + Duration::from_millis(1));
+    }
+    assert_eq!(evicted.0.len(), EVICTED_PROCESS_ID_LIMIT);
+    assert!(!evicted.contains(&id(0)), "the oldest id is forgotten");
+    assert!(evicted.contains(&id(EVICTED_PROCESS_ID_LIMIT)));
 }
 
 fn start_reason(status: &Status) -> Option<&str> {
@@ -1461,7 +1707,7 @@ fn failed_spawn_status(
     account
         .configure_child_credentials(&mut command, IdentityPolicy::Guest, working_dir, &progress)
         .expect("current account's credentials");
-    progress.record_exec(&mut command);
+    progress.record_exec(&mut command, None);
     let error = command.spawn().expect_err("the spawn must fail");
     after_spawn();
     spawn_error_status(error, progress.stage())
@@ -1994,7 +2240,8 @@ async fn an_exited_process_task_does_not_wait_out_its_record_retention() {
         event.expect("process stream remains successful");
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while service.inner.process_tasks.len() != 1
+        while !service.inner.process_tasks.is_empty()
+            || service.inner.processes.retention.len() != 1
             || !service
                 .inner
                 .processes
@@ -2060,6 +2307,7 @@ async fn a_completed_process_exit_stays_connectable_until_its_retention_ends() {
         Process::connect_process(
             &service,
             Request::new(ConnectProcessRequest {
+                dispatch_id: None,
                 process_id: process_id.into(),
                 timeout: None,
                 output_cursor: None,
@@ -2209,6 +2457,7 @@ async fn a_completed_process_releases_its_output_after_the_idempotency_window() 
     let events = Process::connect_process(
         &service,
         Request::new(ConnectProcessRequest {
+            dispatch_id: None,
             process_id: process_id.into(),
             timeout: None,
             output_cursor: None,
@@ -2301,6 +2550,9 @@ async fn the_reaper_releases_a_later_exit_output_on_time() {
 #[tokio::test]
 async fn a_write_in_flight_at_exit_closes_stdin_when_it_returns() {
     use pplx_space_spaced_guest_protocol::proto::bridge_guest::SendSignalRequest;
+    if !pplx_space_test_env::enter_test_process(&[]) {
+        return;
+    }
     let service = cancellation_service();
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("stdin-closed");
@@ -2384,6 +2636,9 @@ async fn a_write_in_flight_at_exit_closes_stdin_when_it_returns() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_exited_process_closes_its_stdin_for_descendants() {
+    if !pplx_space_test_env::enter_test_process(&[]) {
+        return;
+    }
     let service = cancellation_service();
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("stdin-closed");

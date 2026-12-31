@@ -8,26 +8,42 @@ pub(super) const PROCESS_LIST_MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) const PROCESS_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub(super) fn connect_process_request(
-    process_id: &ProcessId,
-    timeout: Option<ReadyTimeout>,
-    output_cursor: Option<u64>,
-    resume_from_oldest_retained: bool,
-) -> ConnectProcessRequest {
-    ConnectProcessRequest {
-        process_id: process_id.as_str().to_string(),
-        timeout: timeout.map(proto_duration),
-        output_cursor,
-        resume_from_oldest_retained,
-    }
-}
-
 impl SpacedHostClient {
+    pub async fn start_dispatch(
+        &self,
+        request: proto::StartRequest,
+    ) -> Result<tonic::Streaming<proto::ProcessEvent>, tonic::Status> {
+        request
+            .dispatch()?
+            .ok_or_else(|| tonic::Status::invalid_argument("missing dispatch"))?;
+        self.process
+            .clone()
+            .start(request)
+            .await
+            .map(Response::into_inner)
+    }
+
+    pub async fn close_dispatch(
+        &self,
+        dispatch: proto::ProcessDispatch,
+    ) -> Result<proto::DispatchClosure, tonic::Status> {
+        self.process
+            .clone()
+            .close_dispatch(dispatch)
+            .await
+            .map(Response::into_inner)
+    }
+
     pub async fn start_process_stream_with_options(
         &self,
         options: StartProcessOptions,
     ) -> Result<tonic::Streaming<proto::ProcessEvent>, tonic::Status> {
         let confinement = options.confinement;
+        if confinement.as_ref().is_some_and(|p| p.dispatch.is_some()) {
+            return Err(tonic::Status::invalid_argument(
+                "ordinary start cannot dispatch",
+            ));
+        }
         if let Some(limits) = confinement
             .as_ref()
             .and_then(|policy| policy.limits.as_ref())
@@ -93,33 +109,22 @@ impl SpacedHostClient {
         .await
     }
 
-    pub async fn connect_process_stream_with_cursor(
+    pub async fn connect_process(
         &self,
-        process_id: String,
-        timeout: Option<std::time::Duration>,
-        output_cursor: Option<u64>,
-        resume_from_oldest_retained: bool,
+        request: ConnectProcessRequest,
     ) -> Result<tonic::Streaming<proto::ProcessEvent>, tonic::Status> {
-        let process_id = ProcessId::parse(process_id).map_err(invalid_argument_status)?;
-        let timeout = timeout
-            .map(ReadyTimeout::new)
-            .transpose()
-            .map_err(invalid_argument_status)?;
+        ProcessId::parse(&request.process_id).map_err(invalid_argument_status)?;
+        pplx_space_spaced_guest_protocol::validate_optional_timeout(request.timeout)?;
         pplx_space_spaced_client::retry_status(
             "spaced host",
             "process_connect",
             self.config.command_retry_policy,
             || {
                 let mut client = self.process.clone();
-                let process_id = process_id.clone();
+                let request = request.clone();
                 async move {
                     client
-                        .connect_process(connect_process_request(
-                            &process_id,
-                            timeout,
-                            output_cursor,
-                            resume_from_oldest_retained,
-                        ))
+                        .connect_process(request)
                         .await
                         .map(Response::into_inner)
                 }
@@ -128,13 +133,9 @@ impl SpacedHostClient {
         .await
     }
 
-    /// Running processes, and with `include_exited` also those that have
-    /// exited but are still retained. With `process_id`, a guest that
-    /// supports the filter lists only that process; an older one lists all.
     pub async fn list_processes(
         &self,
-        include_exited: bool,
-        process_id: Option<&str>,
+        request: ListProcessesRequest,
     ) -> Result<Vec<proto::ProcessInfo>, tonic::Status> {
         tokio::time::timeout(
             PROCESS_LIST_TIMEOUT,
@@ -144,14 +145,9 @@ impl SpacedHostClient {
                 self.config.command_retry_policy,
                 || {
                     let mut client = self.process.clone();
+                    let query = request.clone();
                     async move {
-                        let mut stream = client
-                            .list_processes(ListProcessesRequest {
-                                include_exited,
-                                process_id: process_id.map(str::to_owned),
-                            })
-                            .await?
-                            .into_inner();
+                        let mut stream = client.list_processes(query).await?.into_inner();
                         let mut processes = Vec::new();
                         let mut encoded_bytes = 0usize;
                         while let Some(process) = stream.message().await? {

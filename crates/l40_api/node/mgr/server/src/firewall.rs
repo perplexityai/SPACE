@@ -12,6 +12,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::process::Output;
 pub mod assignment;
 pub mod config_version;
+pub mod guest_egress;
 mod host_cache;
 pub mod rules;
 
@@ -37,6 +38,10 @@ const PRE_TPROXY_GUARDRAILS_CHAIN: &str = "pre_tproxy_guardrails";
 const DHCP_BOOTSTRAP_COMMENT: &str = "execution-dhcp-bootstrap";
 const UDP443_COMMENT: &str = "platform-egress-pre-tproxy-guardrail-quic-udp443";
 const MPTCP_GUARD_COMMENT: &str = "drop-guest-mptcp";
+const ESTABLISHED_RETURN_COMMENT: &str = "pre-tproxy-allow-established-related";
+const UNTRACKED_GUEST_DROP_COMMENT: &str =
+    "platform-egress-pre-tproxy-guardrail-ct-invalid-untracked";
+const SOURCE_GUARD_COMMENT: &str = "drop-spoofed-guest-source";
 const PRE_TPROXY_GUARDRAILS_PRIO: i32 = -175;
 const PRE_TPROXY_GUARDRAILS_POLICY_PATH: &str =
     "/etc/space/nftables/sandbox-pre-tproxy-guardrails.json";
@@ -126,6 +131,8 @@ pub enum FirewallError {
         #[source]
         source: std::io::Error,
     },
+    #[error(transparent)]
+    GuestEgressPolicy(#[from] guest_egress::GuestEgressPolicyError),
     #[error("nft exec failed: {0}")]
     Exec(#[source] std::io::Error),
     #[error("nft apply failed: {stderr}\ninput: {input}")]
@@ -264,14 +271,16 @@ pub fn setup_namespace_rules(
     vpeer_ip: &str,
     guest_ip: &str,
 ) -> FirewallResult<()> {
-    let pre_tproxy_guardrail_rules = load_pre_tproxy_guardrail_rules()?;
+    let rules = namespace_rules_with_installed_exceptions(
+        vpeer,
+        vpeer_ip,
+        guest_ip,
+        &load_pre_tproxy_guardrail_rules()?,
+    )?;
     // Guest L2 filtering first, so the TAP drops VLAN frames before the
     // namespace's routing and NAT rules exist.
     apply_nft_script(&guest_l2_ingress_policy_script(), Some(ns))?;
-    apply_nft_json(
-        &namespace_rules_json(vpeer, vpeer_ip, guest_ip, &pre_tproxy_guardrail_rules),
-        Some(ns),
-    )?;
+    apply_nft_json(&rules, Some(ns))?;
     ensure_namespace_forward_drop_rules(ns, vpeer)
 }
 
@@ -300,7 +309,7 @@ fn namespace_rules_json(
   {{ "add": {{ "chain": {{ "family": "ip", "table": "{SANDBOX_TABLE}", "name": "{PRE_TPROXY_GUARDRAILS_CHAIN}",
     "type": "filter", "hook": "prerouting", "prio": {PRE_TPROXY_GUARDRAILS_PRIO} }} }} }},
   {{ "add": {{ "rule": {{ "family": "ip", "table": "{SANDBOX_TABLE}", "chain": "{PRE_TPROXY_GUARDRAILS_CHAIN}",
-    "comment": "drop-spoofed-guest-source",
+    "comment": "{SOURCE_GUARD_COMMENT}",
     "expr": [
       {{ "match": {{ "left": {{ "meta": {{ "key": "iifname" }} }},
                      "right": "tap0", "op": "==" }} }},
@@ -441,7 +450,7 @@ fn guest_dhcp_bootstrap_rule() -> serde_json::Value {
     })
 }
 
-fn load_pre_tproxy_guardrail_rules() -> FirewallResult<String> {
+pub(crate) fn load_pre_tproxy_guardrail_rules() -> FirewallResult<String> {
     let policy = fs::read_to_string(PRE_TPROXY_GUARDRAILS_POLICY_PATH).map_err(|source| {
         FirewallError::ReadPreTproxyPolicy {
             path: PRE_TPROXY_GUARDRAILS_POLICY_PATH,
@@ -823,10 +832,135 @@ pub fn validate_namespace_firewall_config(
     validate_guest_l2_ingress_chain(&guest_l2_ingress)?;
     validate_guest_l2_ingress_binding(ns)?;
     // A rollback must fence idle namespaces that still carry a newer verdict.
-    let policy = load_pre_tproxy_guardrail_rules()?;
+    validate_pre_tproxy_chain(
+        &pre_tproxy_guardrails,
+        guest_ip,
+        &load_pre_tproxy_guardrail_rules()?,
+    )
+}
+
+/// The namespace ruleset with `policy` and the operator exceptions startup
+/// installed.
+pub(crate) fn namespace_rules_with_installed_exceptions(
+    vpeer: &str,
+    vpeer_ip: &str,
+    guest_ip: &str,
+    policy: &str,
+) -> FirewallResult<String> {
+    let pre_tproxy_guardrail_rules = guest_egress::installed().wrap_pre_tproxy_policy(policy)?;
+    Ok(namespace_rules_json(
+        vpeer,
+        vpeer_ip,
+        guest_ip,
+        &pre_tproxy_guardrail_rules,
+    ))
+}
+
+/// Checks a listed pre-TPROXY chain against `policy` and the operator
+/// exceptions startup installed.
+pub(crate) fn validate_pre_tproxy_chain(
+    chain: &serde_json::Value,
+    guest_ip: &str,
+    policy: &str,
+) -> Result<(), FirewallValidationError> {
     let packaged: Vec<serde_json::Value> =
-        serde_json::from_str(&format!("[{}]", policy)).map_err(PackagedPolicyError)?;
-    validate_pre_tproxy_guardrails_chain(&pre_tproxy_guardrails, guest_ip, &packaged)
+        serde_json::from_str(&format!("[{policy}]")).map_err(PackagedPolicyError)?;
+    validate_pre_tproxy_guardrails_chain(chain, guest_ip, &packaged)?;
+    guest_egress::installed()
+        .validate_chain(chain)
+        .map_err(FirewallValidationError::Missing)
+}
+
+/// The check for a namespace about to take a new lease: everything
+/// [`validate_namespace_firewall_config`] requires, plus the drop of guest
+/// packets that conntrack cannot track. Startup adds that drop to live
+/// namespaces; a lease that still lacks it is not marked degraded.
+pub(crate) fn validate_reusable_namespace_firewall_config(
+    ns: &str,
+    vpeer: &str,
+    guest_ip: &str,
+) -> Result<(), FirewallValidationError> {
+    validate_namespace_firewall_config(ns, vpeer, guest_ip)?;
+    let chain = nft_chain_json(Some(ns), "ip", SANDBOX_TABLE, PRE_TPROXY_GUARDRAILS_CHAIN)?;
+    validate_untracked_guest_drop(chain.as_ref())
+}
+
+fn untracked_guest_match() -> [serde_json::Value; 2] {
+    [
+        serde_json::json!({
+            "match": { "left": { "meta": { "key": "iifname" } }, "right": "tap0", "op": "==" }
+        }),
+        serde_json::json!({
+            "match": {
+                "left": { "ct": { "key": "state" } },
+                "right": { "set": ["invalid", "untracked"] },
+                "op": "in"
+            }
+        }),
+    ]
+}
+
+/// Adds the drop of guest packets that conntrack cannot track to a namespace
+/// built without it, so a live lease gets it at node-manager start instead of
+/// at its next reset. Does nothing when the drop is already there.
+pub(crate) fn ensure_untracked_guest_drop(ns: &str) -> FirewallResult<()> {
+    // A namespace without the chain has no guardrail to extend; its lease
+    // check already reports the missing chain.
+    let Some(chain) = nft_chain_json(Some(ns), "ip", SANDBOX_TABLE, PRE_TPROXY_GUARDRAILS_CHAIN)?
+    else {
+        return Ok(());
+    };
+    if validate_untracked_guest_drop(Some(&chain)).is_ok() {
+        return Ok(());
+    }
+    let [interface, state] = untracked_guest_match();
+    let mut rule = serde_json::json!({
+        "family": "ip", "table": SANDBOX_TABLE, "chain": PRE_TPROXY_GUARDRAILS_CHAIN,
+        "comment": UNTRACKED_GUEST_DROP_COMMENT,
+        "expr": [interface, state, { "counter": null }, { "drop": null }]
+    });
+    // As in a fresh namespace, the drop goes before the rule that follows the
+    // established return. Without one, appending still drops these packets.
+    let next_handle = chain
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("rule"))
+        .skip_while(|rule| {
+            rule.get("comment").and_then(serde_json::Value::as_str)
+                != Some(ESTABLISHED_RETURN_COMMENT)
+        })
+        .nth(1)
+        .and_then(|rule| rule.get("handle"))
+        .and_then(serde_json::Value::as_u64);
+    let verb = match (next_handle, rule.as_object_mut()) {
+        (Some(handle), Some(fields)) => {
+            fields.insert("handle".into(), handle.into());
+            "insert"
+        }
+        _ => "add",
+    };
+    apply_nft_json(
+        &serde_json::json!({ "nftables": [{ verb: { "rule": rule } }] }).to_string(),
+        Some(ns),
+    )
+}
+
+fn validate_untracked_guest_drop(
+    chain: Option<&serde_json::Value>,
+) -> Result<(), FirewallValidationError> {
+    let [interface, state] = untracked_guest_match();
+    let drop = [interface, state, serde_json::json!({ "drop": null })];
+    chain
+        .and_then(|chain| nft_chain_rule_position(chain, &drop))
+        .map(|_| ())
+        .ok_or_else(|| {
+            FirewallValidationError::Missing(
+                "namespace pre-TPROXY guardrails chain is missing tap0 invalid/untracked drop"
+                    .to_string(),
+            )
+        })
 }
 
 fn validate_guest_l2_ingress_chain(

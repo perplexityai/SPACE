@@ -7,6 +7,31 @@ fn mode(path: &Path) -> u32 {
 }
 
 #[test]
+fn retirement_is_one_monotonic_fence_per_sandbox() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ExecutionStore::at(temp.path().join("executions"));
+    let sandbox = SandboxId::new();
+    let first = SandboxActivationAttemptId::new();
+    let mut last = first;
+    for _ in 0..32 {
+        last = SandboxActivationAttemptId::new_after(last).unwrap();
+        store.mark_stopped(sandbox, last).unwrap();
+    }
+    store.mark_stopped(sandbox, first).unwrap();
+    assert_eq!(fs::read_dir(&store.root).unwrap().count(), 1);
+    assert!(store.stopped(sandbox, first).unwrap());
+    assert!(store.stopped(sandbox, last).unwrap());
+    assert!(
+        !store
+            .stopped(
+                sandbox,
+                SandboxActivationAttemptId::new_after(last).unwrap()
+            )
+            .unwrap()
+    );
+}
+
+#[test]
 fn execution_store_recovers_atomic_writes_and_rejects_unsafe_entries() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("executions");

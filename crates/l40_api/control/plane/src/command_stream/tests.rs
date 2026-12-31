@@ -1,5 +1,6 @@
 use super::*;
 use crate::routes::AppState;
+use axum::http::Request;
 use axum::{
     Router,
     extract::{Path, State},
@@ -7,7 +8,8 @@ use axum::{
     routing::get,
 };
 use futures_util::FutureExt;
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Empty};
+use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioExecutor};
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db};
 use pplx_space_public_api::{DATA_PLANE_SESSION_EVENTS_PATH_TEMPLATE, PublicSandboxId};
@@ -219,13 +221,15 @@ fn proxy(origin: &str) -> CommandStreamProxy {
 }
 
 #[test]
-fn internal_origin_must_be_plain_http_origin() {
+fn only_https_origins_can_forward_guarded_commands() {
+    assert!(proxy("https://data-plane:8090").supports_guarded());
     for valid in ["http://data-plane:8090", "http://127.0.0.1:8090/"] {
         let proxy = CommandStreamProxy::new(valid, CancellationToken::new()).unwrap();
         assert!(!proxy.origin.ends_with('/'), "{}", proxy.origin);
+        assert!(!proxy.supports_guarded());
     }
     for invalid in [
-        "https://data-plane:8090",
+        "https://user@data-plane:8090",
         "data-plane:8090",
         "http://data-plane:8090/v1",
         "http://data-plane:8090?x=1",

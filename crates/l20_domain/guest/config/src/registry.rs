@@ -254,8 +254,8 @@ pub fn admit_guest_config(
     config: &GuestConfigV1,
     environment: GuestConfigEnvironment<'_>,
 ) -> Result<(), GuestConfigAdmissionError> {
-    if let Some(profile) = &config.confinement {
-        if !profile.is_valid() {
+    if config.has_confinement() {
+        if !config.valid_confinement() {
             return Err(GuestConfigAdmissionError::InvalidConfinement);
         }
         if environment.isolation != IsolationClass::HardwareVm
@@ -314,7 +314,7 @@ pub const fn create_environment(runtime: RuntimeKind) -> GuestConfigEnvironment<
 
 /// Minimum requested or actual acknowledged coverage, independent of the
 /// guest mechanism. An RPC-only guest cannot constrain a program's own I/O.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum ConfinementLevel {

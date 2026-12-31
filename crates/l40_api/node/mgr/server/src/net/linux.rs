@@ -3,8 +3,9 @@ use std::net::{IpAddr, Ipv4Addr};
 
 pub use pplx_space_netns::{
     add_netns, add_tproxy_rule_tolerant, clear_tproxy_policy_routing, default_iface,
-    delete_default_route_for_link, delete_link, delete_netns, flush_neighbours, link_exists,
-    ns_exists, read_sysctl, replace_tproxy_route, try_link_exists, try_tap_ownership, write_sysctl,
+    delete_default_route_for_link, delete_link, delete_netns, flush_conntrack, flush_neighbours,
+    link_exists, ns_exists, read_sysctl, replace_tproxy_route, try_link_exists, try_tap_ownership,
+    write_sysctl,
 };
 pub(crate) use pplx_space_netns::{
     command_output_in_ns, command_output_in_pinned_ns, command_output_with_stdin_in_ns,

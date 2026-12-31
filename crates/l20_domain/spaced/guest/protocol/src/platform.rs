@@ -4,6 +4,38 @@ use tonic::Status;
 
 use crate::proto::operations::{ConfinementAck, ConfinementLevel, ConfinementProfile};
 
+impl crate::proto::operations::StartRequest {
+    /// A spent dispatch cannot be interpreted as an ordinary start, even if
+    /// a forwarding layer accidentally strips confinement.
+    pub fn dispatch(&self) -> Result<Option<&crate::proto::operations::DispatchStart>, Status> {
+        let Some(policy) = &self.confinement else {
+            return Ok(None);
+        };
+        let Some(dispatch) = &policy.dispatch else {
+            return Ok(None);
+        };
+        if policy.limits.is_some()
+            || !self.command.is_empty()
+            || self.cwd.is_some()
+            || !self.env.is_empty()
+            || self.user.is_some()
+            || self.timeout.is_some()
+            || self.background
+            || self.idempotency_key.is_some()
+            || self.tag.is_some()
+            || self.stdin
+            || self.pty.is_some()
+            || self.clean_env
+            || self.process_id.is_some()
+        {
+            return Err(Status::invalid_argument(
+                "dispatch cannot carry ordinary start options",
+            ));
+        }
+        Ok(Some(dispatch))
+    }
+}
+
 impl ConfinementProfile {
     pub fn validate(&self) -> Result<(), Status> {
         use prost::Message;
@@ -19,9 +51,27 @@ impl ConfinementProfile {
         Ok(())
     }
 
-    /// Check at both forwarding boundaries: an old peer can ignore a field.
+    pub fn profile_digest(&self, maximum: Option<&Self>) -> Result<Vec<u8>, Status> {
+        use prost::Message;
+        use sha2::{Digest, Sha256};
+
+        if maximum.is_some_and(|m| self.allow_rpc_only || m.allow_rpc_only) {
+            return Err(Status::invalid_argument("split profiles require Landlock"));
+        }
+        let mut digest = Sha256::new();
+        for profile in std::iter::once(self).chain(maximum) {
+            profile.validate()?;
+            let bytes = profile.encode_to_vec();
+            digest.update((bytes.len() as u64).to_be_bytes());
+            digest.update(bytes);
+        }
+        Ok(digest.finalize().to_vec())
+    }
+
+    /// Check the policy actually installed by this guest instance.
     pub fn verify_ack(
         &self,
+        maximum: Option<&Self>,
         ack: Option<&ConfinementAck>,
         generation: u64,
         service: &str,
@@ -32,6 +82,8 @@ impl ConfinementProfile {
             || service.is_empty()
             || ack.generation != generation
             || ack.service_generation != service
+            || ((maximum.is_some() || !ack.profile_digest.is_empty())
+                && ack.profile_digest != self.profile_digest(maximum)?)
             || !(ack.level() == ConfinementLevel::Landlock
                 || self.allow_rpc_only && ack.level() == ConfinementLevel::RpcOnly)
         {

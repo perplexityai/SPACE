@@ -106,7 +106,10 @@ pub(super) struct ExecutionServiceInner {
     pub(super) process_tasks: tokio_util::task::TaskTracker,
     // Serializes process identity reservations without holding the gate across
     // a spawn that could stall unrelated starts. Lifecycle guards own admission.
-    pub(super) start_gate: std::sync::Mutex<()>,
+    pub(super) start_gate: std::sync::Mutex<crate::process::StartGate>,
+    // Closure must not wait for the profile writer or require admission readiness.
+    #[cfg(target_os = "linux")]
+    pub(super) dispatch_daemon: std::sync::OnceLock<String>,
     pub(super) process_payload_slots: Arc<Semaphore>,
     pub(super) start_admission: process::StartAdmissionBound,
     pub(super) default_operation_user: GuestUserName,
@@ -244,7 +247,9 @@ impl ExecutionService {
                 drain_gate: Mutex::new(()),
                 shutdown,
                 process_tasks: tokio_util::task::TaskTracker::new(),
-                start_gate: std::sync::Mutex::new(()),
+                start_gate: Default::default(),
+                #[cfg(target_os = "linux")]
+                dispatch_daemon: Default::default(),
                 process_payload_slots: Arc::new(Semaphore::new(
                     pplx_space_spaced_guest_protocol::process_limits::PAYLOAD_SLOTS,
                 )),
@@ -311,6 +316,8 @@ impl ExecutionService {
                 self.inner.filesystem.drain(),
                 self.inner.process_tasks.wait()
             );
+            self.inner.processes.retention.close();
+            self.inner.processes.retention.wait().await;
         };
         if tokio::time::timeout(timeout, settle).await.is_err() {
             self.cancel();

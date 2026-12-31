@@ -1,5 +1,34 @@
 use super::*;
 
+#[test]
+fn launch_approval_fills_one_exact_gap_only() {
+    let normal = SandboxConfinement {
+        minimum_level: crate::registry::ConfinementLevel::ProcessTree,
+        execute: vec!["/bin/ordinary".into()],
+        ..Default::default()
+    };
+    let mut maximum = normal.clone();
+    maximum.execute.push("/bin/report".into());
+    let mut config = GuestConfigV1 {
+        confinement: Some(normal),
+        maximum_confinement: Some(maximum),
+        ..Default::default()
+    };
+    assert!(config.eligible_launch("/bin/report"));
+    assert!(!config.eligible_launch("/bin/ordinary"));
+    assert!(!config.eligible_launch("/bin/other"));
+    config
+        .maximum_confinement
+        .as_mut()
+        .unwrap()
+        .execute
+        .push("/bin/other".into());
+    assert!(config.eligible_launch("/bin/report"));
+    assert!(config.eligible_launch("/bin/other"));
+    assert!(!config.eligible_launch("/bin/ordinary"));
+    assert!(!config.eligible_launch("/bin/not-approved"));
+}
+
 fn doc(elevation: PrivilegeElevation) -> GuestConfigV1 {
     GuestConfigV1 {
         access: Some(GuestAccessConfigV1 {
@@ -98,6 +127,7 @@ fn patch_sets_and_clears_section_independently() {
 
     config.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::Set {
                     value: PrivilegeElevation::Enabled,
@@ -122,6 +152,7 @@ fn patch_sets_and_clears_section_independently() {
 
     config.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::InheritTemplateDefault),
                 ..Default::default()
@@ -137,6 +168,7 @@ fn patch_sets_and_clears_section_independently() {
 #[test]
 fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
     let patch = GuestConfigPatch {
+        confinement: None,
         access: Some(GuestAccessConfigPatch {
             privilege_elevation: Some(SettingPatch::Set {
                 value: PrivilegeElevation::Enabled,
@@ -170,6 +202,7 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
     // Patching a known setting must preserve unknown fields at both levels.
     forward.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::Set {
                     value: PrivilegeElevation::Disabled,
@@ -199,6 +232,7 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
     // unknown fields remain in either `access` or the top-level document.
     forward.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::InheritTemplateDefault),
                 ..Default::default()
@@ -235,6 +269,7 @@ fn escalation_timeout_defaults_to_five_minutes_and_revokes_on_expiry() {
     // Omitting `timeout` when enabling privilege elevation defaults to 300s.
     config.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::Set {
                     value: PrivilegeElevation::Enabled,
@@ -300,6 +335,7 @@ fn escalation_timeout_none_grants_permanent_elevation() {
 
     config.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::Set {
                     value: PrivilegeElevation::Enabled,
@@ -367,6 +403,7 @@ fn ssh_policy_resolves_narrows_and_expires_independently_of_privilege_elevation(
     // Enable privilege_elevation for 600s and ssh for 120s -> next expiry is ssh (+120s).
     override_doc.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::Set {
                     value: PrivilegeElevation::Enabled,
@@ -431,6 +468,7 @@ fn stored_ssh_policy_preserves_unknown_fields_while_patch_rejects_them() {
     // Updating ssh via patch preserves unknown future fields on write-back.
     doc.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: None,
                 ssh: Some(SettingPatch::Set {
@@ -531,20 +569,23 @@ fn stored_ssh_setting_that_cannot_be_read_is_disabled_and_keeps_the_rest() {
 #[test]
 fn stored_unknown_confinement_survives_access_edits_but_is_not_a_request() {
     use serde_json::json;
-    for profile in [json!("legacy"), json!({"read_only":["/bin"],"future":true})] {
-        let document = json!({"confinement":profile,"template_revision":7,
+    let unknown = json!({"read_only":["/bin"],"future":true});
+    for (key, profile) in [
+        ("confinement", json!("invalid")),
+        ("confinement", unknown.clone()),
+        ("maximum_confinement", unknown),
+    ] {
+        let mut document = json!({"confinement":{},"template_revision":7,
             "access":{"privilege_elevation":"enabled","privilege_elevation_expires_at":"1970-01-01T00:00:00Z"}});
+        document[key] = profile.clone();
         serde_json::from_value::<GuestConfigV1>(document.clone()).unwrap_err();
         let mut stored = serde_json::from_value::<crate::StoredGuestConfigV1>(document)
             .expect("one unknown profile must not block a batch")
             .0;
         assert!(stored.has_confinement());
-        assert!(stored.confinement.is_none());
+        assert!(!stored.valid_confinement());
         assert!(stored.revoke_expired_escalations(OffsetDateTime::UNIX_EPOCH));
         assert_eq!(stored.template_revision, Some(7));
-        assert_eq!(
-            serde_json::to_value(stored).unwrap()["confinement"],
-            profile
-        );
+        assert_eq!(serde_json::to_value(stored).unwrap()[key], profile);
     }
 }

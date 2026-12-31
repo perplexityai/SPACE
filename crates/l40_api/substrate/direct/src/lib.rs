@@ -734,6 +734,24 @@ fn direct_restore_start_request(
     request
 }
 
+fn paused_restore_request(request: StartRequest) -> pplx_space_sbx_mgr_client::proto::WakeRequest {
+    use pplx_space_sbx_mgr_client::proto::{WakeRequest, WakeStartContext, WakeTargetState};
+    WakeRequest {
+        sandbox_id: request.sandbox_id,
+        blocking: true,
+        target_state: WakeTargetState::Paused as i32,
+        start_context: Some(WakeStartContext {
+            vcpu: request.vcpu,
+            route_identity: request.route_identity,
+            suspend_restore_storage_uri: request.suspend_restore_storage_uri,
+            suspend_restore_source_node: request.suspend_restore_source_node,
+            activation_auto_lifecycle: request.activation_auto_lifecycle,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 fn direct_wake_request(
     sandbox_id: SandboxId,
     vcpu: Option<u32>,
@@ -1136,20 +1154,6 @@ fn direct_create_start_status_error(status: tonic::Status) -> SubstrateError {
 }
 
 impl DirectSubstrate {
-    async fn activation_auto_lifecycle(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<pplx_space_sbx_mgr_client::proto::AutoLifecyclePolicy, SubstrateError> {
-        pplx_space_sandbox_store::auto_lifecycle_policy(&self.pool, sandbox_id)
-            .await
-            .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
-            .db_context("failed to reload activation auto lifecycle policy")?
-            .map(Into::into)
-            .ok_or_else(|| SubstrateError::NotFound {
-                message: format!("sandbox not found: {sandbox_id}"),
-            })
-    }
-
     async fn activation_vcpu(&self, sandbox_id: SandboxId) -> Result<Option<u32>, SubstrateError> {
         let sandbox = pplx_space_substrate::fetch_sandbox(&self.pool, sandbox_id)
             .await
@@ -1163,6 +1167,8 @@ impl DirectSubstrate {
     async fn wake_request_with_policy(
         &self,
         sandbox: &Sandbox,
+        client: &RuntimeClient,
+        observed: Option<u64>,
         route_identity: Option<pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity>,
         expected_execution_generation: Option<i64>,
         activity: Option<ExecutionActivityKind>,
@@ -1171,7 +1177,11 @@ impl DirectSubstrate {
         let vcpu = sandbox.vcpu.and_then(|value| u32::try_from(value).ok());
         let mut request = direct_wake_request(sandbox_id, vcpu, route_identity, activity);
         let context = request.start_context.get_or_insert_default();
-        context.activation_auto_lifecycle = Some(self.activation_auto_lifecycle(sandbox_id).await?);
+        context.activation_auto_lifecycle = Some(
+            pplx_space_substrate::activation_policy(&self.pool, sandbox_id, client, observed)
+                .await?
+                .into(),
+        );
         context.expected_execution_generation = expected_execution_generation;
         Ok(request)
     }
@@ -3105,6 +3115,130 @@ impl DirectSubstrate {
         Ok(())
     }
 
+    // A new destination has no local policy row to inspect. Restore without
+    // thawing, synchronize the gateway, then resume only that execution.
+    async fn restore_with_projection(
+        &self,
+        id: SandboxId,
+        client: &mut RuntimeClient,
+        request: StartRequest,
+        required: u64,
+        lease: DirectRestoreLease,
+    ) -> Result<tonic::Response<pplx_space_sbx_mgr_client::proto::StartResponse>, SubstrateError>
+    {
+        use pplx_space_net_common::{
+            EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, network_policy_hash,
+        };
+        use pplx_space_sbx_mgr_client::proto::{
+            ResumeRequest, SetNetworkPolicyRequest, StartResponse,
+        };
+        let pending = || SubstrateError::Unavailable {
+            message: "remote restore network projection pending".into(),
+        };
+        let expected =
+            parse_direct_route_identity(id, request.route_identity.clone().ok_or_else(pending)?)
+                .map_err(|_| pending())?;
+        let blocking = request.blocking;
+        let ready_timeout_secs = request.ready_timeout_secs;
+        let paused = client
+            .internal_client()
+            .wake_sandbox(paused_restore_request(request))
+            .await
+            .map_err(|_| pending())?
+            .into_inner();
+        if paused.sandbox_id != id.to_string()
+            || parse_direct_route_identity(id, paused.route_identity.clone().ok_or_else(pending)?)
+                .map_err(|_| pending())?
+                != expected
+        {
+            return Err(pending());
+        }
+        let row = pplx_space_substrate::fetch_sandbox(&self.pool, id)
+            .await
+            .db_context("read remote restore network policy")?
+            .ok_or_else(pending)?;
+        if u64::try_from(row.network_policy_generation).ok() != Some(required) {
+            return Err(pending());
+        }
+        let (scope, owner, generation, policy) = match row.network_policy.as_ref() {
+            Some(policy) => (
+                EffectiveNetworkPolicyRefScope::Sandbox,
+                id.to_string(),
+                required,
+                policy,
+            ),
+            None => (
+                EffectiveNetworkPolicyRefScope::Template,
+                row.template_id.ok_or_else(pending)?,
+                row.template_network_policy_generation
+                    .and_then(|g| g.try_into().ok())
+                    .ok_or_else(pending)?,
+                row.template_network_policy.as_ref().ok_or_else(pending)?,
+            ),
+        };
+        let reference = EffectiveNetworkPolicyRef::cluster(
+            scope,
+            owner,
+            generation,
+            network_policy_hash(policy),
+        )
+        .map_err(|_| pending())?
+        .to_string();
+        let installed = client
+            .set_sandbox_network_policy(SetNetworkPolicyRequest {
+                sandbox_id: id.to_string(),
+                policy: override_request_policy(row.network_policy.as_ref()),
+                inherit_template: row.network_policy.is_none(),
+                template_network_policy: row
+                    .network_policy
+                    .is_none()
+                    .then(|| network_policy_to_proto(policy)),
+                template_network_policy_generation: if row.network_policy.is_none() {
+                    generation
+                } else {
+                    0
+                },
+                template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                policy_generation: required,
+                authority: PolicyAuthority::Cluster.as_proto_i32(),
+                sync_to_gateway: true,
+                expected_policy_ref: reference.clone(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|_| pending())?
+            .into_inner();
+        if installed.applied_policy_ref != reference || installed.applied_generation != generation {
+            return Err(pending());
+        }
+        let (lifecycle, current) =
+            pplx_space_substrate::activation_snapshot(&self.pool, id).await?;
+        if current != Some(required) {
+            return Err(pending());
+        }
+        self.renew_direct_restore_lease(id, lease).await?;
+        let resumed = client
+            .resume_sandbox(ResumeRequest {
+                sandbox_id: id.to_string(),
+                blocking,
+                ready_timeout_secs,
+                activation_auto_lifecycle: Some(lifecycle.into()),
+                expected_execution_generation: Some(expected.execution_generation().get()),
+            })
+            .await
+            .map_err(|_| pending())?
+            .into_inner();
+        if resumed.route_identity != paused.route_identity {
+            return Err(pending());
+        }
+        Ok(tonic::Response::new(StartResponse {
+            sandbox_id: paused.sandbox_id,
+            route_identity: resumed.route_identity,
+            effective_shape: resumed.effective_shape,
+            ..Default::default()
+        }))
+    }
+
     async fn restore_execution_with_candidates(
         &self,
         sandbox_id: SandboxId,
@@ -3255,9 +3389,9 @@ impl DirectSubstrate {
                 &candidate,
                 Some(route_identity.clone()),
             );
-            request.activation_auto_lifecycle =
-                match self.activation_auto_lifecycle(sandbox_id).await {
-                    Ok(policy) => Some(policy),
+            let (policy, required) =
+                match pplx_space_substrate::activation_snapshot(&self.pool, sandbox_id).await {
+                    Ok(policy) => policy,
                     Err(error) => {
                         self.release_direct_restore_lease_for_attempt(
                             sandbox_id,
@@ -3269,12 +3403,40 @@ impl DirectSubstrate {
                         return Err(error);
                     }
                 };
+            request.activation_auto_lifecycle = Some(policy.into());
+            if !remote_restore
+                && let Some(generation) = required
+                && let Err(error) =
+                    pplx_space_substrate::verify_projection(sandbox_id, &client, generation, None)
+                        .await
+            {
+                failures.push(format!("{}: {error}", candidate.node.id));
+                continue;
+            }
             // Once a worker is asked to start the sandbox, the lease fences
             // what that worker may still be doing and must not be released by
             // the undispatched-lease drop guard.
             undispatched_lease.settled();
-            let restore_result =
-                tokio::time::timeout_at(attempt_deadline, client.start_sandbox(request)).await;
+            let restore_result = if remote_restore && let Some(generation) = required {
+                // Nothing after staging can prove that another destination is
+                // safe. Leave ambiguous attempts with the existing lease owner.
+                Ok(Ok(tokio::time::timeout_at(
+                    attempt_deadline,
+                    self.restore_with_projection(
+                        sandbox_id,
+                        &mut client,
+                        request,
+                        generation,
+                        lease,
+                    ),
+                )
+                .await
+                .map_err(|_| SubstrateError::Unavailable {
+                    message: "remote projection deadline elapsed".into(),
+                })??))
+            } else {
+                tokio::time::timeout_at(attempt_deadline, client.start_sandbox(request)).await
+            };
             match restore_result {
                 Ok(Ok(response)) => {
                     let persist_result = self
@@ -3571,6 +3733,8 @@ impl DirectSubstrate {
             .wake_sandbox(
                 self.wake_request_with_policy(
                     sandbox,
+                    &observer,
+                    Some(record.network_policy_generation),
                     None,
                     Some(record_generation),
                     wake_activity,
@@ -4954,7 +5118,11 @@ impl SubstrateAdapter for DirectSubstrate {
             .map_err(|error| SubstrateError::Unavailable {
                 message: error.to_string(),
             })?;
-        let activation_auto_lifecycle = Some(self.activation_auto_lifecycle(sandbox_id).await?);
+        let activation_auto_lifecycle = Some(
+            pplx_space_substrate::activation_policy(&self.pool, sandbox_id, &client, None)
+                .await?
+                .into(),
+        );
         let vcpu = self.activation_vcpu(sandbox_id).await?;
         let response = client
             .start_sandbox(pplx_space_sbx_mgr_client::proto::StartRequest {
@@ -5165,26 +5333,21 @@ impl SubstrateAdapter for DirectSubstrate {
         // Keep the generation through transitional states: a Pausing or
         // Checkpointing resident may settle to Paused before Wake admits it.
         // This fences only resident resume.
-        let observed = observer
-            .sandbox_state(pplx_space_sbx_mgr_client::proto::StateRequest {
-                sandbox_ids: vec![sandbox_id.to_string()],
-            })
-            .await;
-        let resident = match observed {
-            Ok(response) => response
-                .into_inner()
-                .sandboxes
-                .into_iter()
-                .find(|row| row.sandbox_id == sandbox_id.to_string()),
-            Err(error) if error.code() == Code::NotFound => None,
-            Err(error) => {
-                return Err(SubstrateError::Unavailable {
-                    message: format!("cannot observe resident execution before wake: {error}"),
-                });
-            }
-        };
+        let resident = pplx_space_substrate::activation_resident(sandbox_id, &observer).await?;
+        // Only a required projection makes a missing row ineligible for Wake.
+        // Otherwise let the worker hydrate local state before trying restore.
+        if resident.is_none()
+            && wake_lifecycle_allows_restore_fallback(&sandbox.lifecycle)
+            && pplx_space_substrate::activation_snapshot(&self.pool, sandbox_id)
+                .await?
+                .1
+                .is_some()
+        {
+            return self.restore_for_wake(sandbox, timeout, &charge).await;
+        }
         let expected_execution_generation =
             resident.as_ref().and_then(|row| row.execution_generation);
+        let observed_policy = resident.as_ref().map(|row| row.network_policy_generation);
         // A dormant resident wakes by restore or start, which needs a reserved
         // identity, so reserve it before the first attempt rather than after a
         // refusal. The answers below still cover a resident that changed state
@@ -5201,6 +5364,8 @@ impl SubstrateAdapter for DirectSubstrate {
             .wake_sandbox(
                 self.wake_request_with_policy(
                     sandbox,
+                    &observer,
+                    observed_policy,
                     initial_identity,
                     expected_execution_generation,
                     wake_activity,
@@ -5223,6 +5388,8 @@ impl SubstrateAdapter for DirectSubstrate {
                     .wake_sandbox(
                         self.wake_request_with_policy(
                             sandbox,
+                            &observer,
+                            observed_policy,
                             Some(route_identity),
                             expected_execution_generation,
                             wake_activity,
@@ -5243,6 +5410,8 @@ impl SubstrateAdapter for DirectSubstrate {
                     .wake_sandbox(
                         self.wake_request_with_policy(
                             sandbox,
+                            &observer,
+                            observed_policy,
                             Some(route_identity),
                             expected_execution_generation,
                             wake_activity,

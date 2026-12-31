@@ -162,18 +162,17 @@ impl FlushHook {
         thread.spawn(move || {
             // A hook that was replaced is never told.
             let Ok(run) = told.recv() else { return };
-            let end = match catch_unwind(AssertUnwindSafe(hook)) {
+            let end = catch_unwind(AssertUnwindSafe(hook));
+            // The end before its log: a subscriber can block.
+            run.send_replace(match end {
                 Ok(Ok(())) => HookRun::Done,
-                Ok(Err(error)) => {
-                    tracing::error!(%error, "the flush hook failed");
-                    HookRun::Failed
-                }
-                Err(_) => {
-                    tracing::error!("the flush hook panicked");
-                    HookRun::Failed
-                }
-            };
-            run.send_replace(end);
+                _ => HookRun::Failed,
+            });
+            match end {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::error!(%error, "the flush hook failed"),
+                Err(_) => tracing::error!("the flush hook panicked"),
+            }
         })?;
         Ok(Self(tell))
     }
@@ -217,8 +216,8 @@ impl ArmedHook {
         let Self { hook, run } = self;
         // The thread waits until it is told, so it is there.
         if hook.0.send(run.clone()).is_err() {
-            tracing::error!("the thread of the flush hook is gone");
             run.send_replace(HookRun::Failed);
+            tracing::error!("the thread of the flush hook is gone");
         }
     }
 }
@@ -472,20 +471,26 @@ impl ServerLock {
     }
 
     pub(crate) fn note_answered_failure(&self) {
-        self.tell_other_processes();
+        let untold = self.tell_other_processes();
         self.failure_answered.store(true, Ordering::SeqCst);
+        Self::log_untold(untold);
     }
 
     /// Before a queue failure is told in this process: lets go of the byte that
     /// says that none was. When that fails, the failure is still told here and
     /// the lock is marked, but another process can take the server for one
-    /// that serves.
-    pub(crate) fn tell_other_processes(&self) {
-        if let Some(file) = &self.file
-            && let Err(error) = unlock_byte(file, SERVES)
-        {
+    /// that serves. The error is for [`Self::log_untold`], once the failure is
+    /// recorded here.
+    #[must_use]
+    pub(crate) fn tell_other_processes(&self) -> Option<io::Error> {
+        let error = unlock_byte(self.file.as_ref()?, SERVES).err()?;
+        self.mark_end_not_known();
+        Some(error)
+    }
+
+    pub(crate) fn log_untold(error: Option<io::Error>) {
+        if let Some(error) = error {
             tracing::error!(%error, "a queue failure is not told to other processes");
-            self.mark_end_not_known();
         }
     }
 

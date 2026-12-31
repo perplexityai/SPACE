@@ -1068,6 +1068,92 @@ pub(super) mod service_tests {
         assert_eq!(unreadable.sandbox_vcpu_capacity, Some(48));
     }
 
+    #[tokio::test]
+    async fn cutoff_checks_peer_owner_and_vm_state_before_forwarding() {
+        use pplx_space_execution_common::proto::{
+            ArmExecutionCutoffRequest, ExecutionCutoffTarget,
+        };
+        let service = service_for_unit_tests().await;
+        let sandbox_id = SandboxId::new().to_string();
+        let current = bind_test_execution(&service, &sandbox_id);
+        for (actor, fence, expected) in [
+            (
+                users::SPACE_NODECTL,
+                current.clone(),
+                tonic::Code::PermissionDenied,
+            ),
+            (
+                users::SPACE_SBXMGR,
+                stale_test_fence(),
+                tonic::Code::FailedPrecondition,
+            ),
+            (users::SPACE_SBXMGR, current, tonic::Code::Unimplemented),
+        ] {
+            let target = ExecutionCutoffTarget {
+                sandbox_id: sandbox_id.clone(),
+                execution_id: fence.execution_id,
+                operation_id: uuid::Uuid::now_v7().to_string(),
+                ..Default::default()
+            };
+            let peer = PeerIdentity::new(actor.uid, actor.primary_group.gid, None);
+            let mut arm = Request::new(ArmExecutionCutoffRequest {
+                target: Some(target.clone()),
+                ..Default::default()
+            });
+            arm.extensions_mut().insert(peer.clone());
+            let mut running = Request::new(arm.get_ref().clone());
+            running.extensions_mut().insert(peer.clone());
+            let error = service
+                .arm_with_probe(running, async |id| {
+                    assert_eq!(id.to_string(), sandbox_id);
+                    Ok(crate::proto::VmState::Running)
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), expected);
+            if expected == tonic::Code::Unimplemented {
+                assert!(error.message().contains("ArmExecutionCutoff"));
+            }
+            let mut report = Request::new(
+                pplx_space_execution_common::proto::ReportExecutionWithdrawalRequest {
+                    target: Some(target.clone()),
+                    ..Default::default()
+                },
+            );
+            report.extensions_mut().insert(peer.clone());
+            assert_eq!(
+                service
+                    .report_execution_withdrawal(report)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            let mut inspect = Request::new(target);
+            inspect.extensions_mut().insert(peer);
+            assert_eq!(
+                service.arm_execution_cutoff(arm).await.unwrap_err().code(),
+                if expected == tonic::Code::Unimplemented
+                    && std::env::var("SPACE_POLICY_DISPATCH").as_deref() == Ok("1")
+                {
+                    tonic::Code::Unavailable
+                } else if expected == tonic::Code::Unimplemented {
+                    tonic::Code::FailedPrecondition
+                } else {
+                    expected
+                }
+            );
+            assert_eq!(
+                service
+                    .inspect_execution_cutoff(inspect)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+        }
+    }
+
     pub(in crate::service) fn bind_test_execution(
         service: &NodeManagerService,
         sandbox_id: &str,
@@ -1597,7 +1683,9 @@ pub(super) mod service_tests {
 
     #[tokio::test]
     async fn startup_rpc_admission_shares_work_and_waits_for_cleanup() {
-        let service = service_for_unit_tests().await;
+        let mut service = service_for_unit_tests().await;
+        service.runtime_supervisor =
+            crate::runtime_supervisor_client::tests::scripted_in_process_client(Default::default());
         service.pool.set_all_slots_ready_for_test();
         let sandbox_id = SandboxId::new().to_string();
         let execution_fence = bind_test_execution(&service, &sandbox_id);

@@ -425,6 +425,7 @@ pub(super) struct K8sTokenAuthConfig {
     template_transfer_usernames: BTreeSet<String>,
     node_api_internal_allowed_usernames: BTreeSet<String>,
     cluster_api_allowed_usernames: BTreeSet<String>,
+    dispatch_usernames: BTreeSet<String>,
     /// Empty unless configured: no node-ctl principal is approved by default.
     firewall_rules_fetch_usernames: BTreeSet<String>,
     /// Configured apart from the fetch grant, so fetching never permits a
@@ -499,6 +500,9 @@ impl K8sTokenAuthConfig {
             ),
             cluster_api_allowed_usernames: qualified_env_set(
                 SPACE_CLUSTER_API_AUTH_ALLOWED_SERVICE_ACCOUNTS_ENV,
+            ),
+            dispatch_usernames: qualified_env_set(
+                "SPACE_CLUSTER_API_AUTH_DISPATCH_SERVICE_ACCOUNTS",
             ),
             firewall_rules_fetch_usernames: qualified_env_set(
                 SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS_ENV,
@@ -623,6 +627,7 @@ impl K8sTokenAuthConfig {
             service_port_usernames: &self.node_api_service_port_usernames,
             trusted_policy_usernames,
             template_transfer_usernames: &self.template_transfer_usernames,
+            dispatch_usernames: &self.dispatch_usernames,
             firewall_rules_fetch_usernames: &self.firewall_rules_fetch_usernames,
             firewall_rules_report_usernames: &self.firewall_rules_report_usernames,
         })
@@ -661,6 +666,7 @@ struct AuthPolicy<'a> {
     service_port_usernames: &'a BTreeSet<String>,
     trusted_policy_usernames: Option<&'a BTreeSet<String>>,
     template_transfer_usernames: &'a BTreeSet<String>,
+    dispatch_usernames: &'a BTreeSet<String>,
     firewall_rules_fetch_usernames: &'a BTreeSet<String>,
     firewall_rules_report_usernames: &'a BTreeSet<String>,
 }
@@ -816,6 +822,13 @@ impl AuthPolicy<'_> {
             self.data_plane_session_refresh_authority(username),
         );
         caller.node_identity = node_identity;
+        caller.process_dispatch = self.role == NodeRole::Cluster
+            && self.dispatch_usernames.contains(username)
+            && !self.guest_bridge_usernames.contains(username)
+            && matches!(
+                caller.node_identity,
+                AuthenticatedNodeIdentity::Kubernetes(_)
+            );
         if matches!(self.role, NodeRole::Worker | NodeRole::Builder)
             && self.template_transfer_usernames.contains(username)
             && !self.guest_bridge_usernames.contains(username)

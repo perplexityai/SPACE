@@ -573,8 +573,9 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         }))
         .await;
     assert!(matches!(pending, Err(e) if e.code() == tonic::Code::FailedPrecondition));
-    let install =
-        |profile, generation| service.install_confinement(profile, generation, "guest".into());
+    let install = |profile, generation| {
+        service.install_confinement(profile, None, generation, "guest".into())
+    };
     if expected == ConfinementLevel::RpcOnly {
         assert_eq!(
             install(ConfinementProfile::default(), 7)
@@ -582,7 +583,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
                 .code(),
             tonic::Code::FailedPrecondition
         );
-        assert!(service.confinement_ack().is_none());
+        assert!(service.confinement_ack().unwrap().is_none());
     }
     let slot = allowed.join("slot");
     std::fs::write(&slot, b"").unwrap();
@@ -599,8 +600,10 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
             .code(),
         tonic::Code::FailedPrecondition
     );
-    let ack = service.confinement_ack().unwrap();
-    wire(&limits).verify_ack(Some(&ack), 7, "guest").unwrap();
+    let ack = service.confinement_ack().unwrap().unwrap();
+    wire(&limits)
+        .verify_ack(None, Some(&ack), 7, "guest")
+        .unwrap();
     assert_eq!(
         service.confinement_state(),
         ConfinementState::Active(expected)
@@ -617,6 +620,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
     linked_tool.execute.push(link.display().to_string());
     let mut probe = start(vec![tool.display().to_string()], "linked_tool-grant");
     probe.get_mut().confinement = Some(LaunchConfinement {
+        dispatch: None,
         expected: Some(ack.clone()),
         limits: Some(linked_tool),
     });
@@ -624,6 +628,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         Err(error) if error.code() == tonic::Code::FailedPrecondition));
     let mut request = start(vec![tool.display().to_string()], "one-tool");
     request.get_mut().confinement = Some(LaunchConfinement {
+        dispatch: None,
         expected: Some(ack.clone()),
         limits: Some(one_tool),
     });
@@ -749,7 +754,11 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
     let attempt = |expected, limits| {
         let mut request = scoped_start().into_inner();
         request.idempotency_key = Some("wire".into());
-        request.confinement = Some(LaunchConfinement { expected, limits });
+        request.confinement = Some(LaunchConfinement {
+            expected,
+            limits,
+            dispatch: None,
+        });
         service.start(tonic::Request::new(request))
     };
     let mut stale = ack.clone();

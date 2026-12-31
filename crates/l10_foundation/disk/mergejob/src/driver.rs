@@ -401,7 +401,10 @@ impl<H: Helper, R: Send + Sync, U: Send + Sync> Helper for Watched<H, R, U> {
         let outcome = self.helper.build(request).await;
         match &outcome {
             BuildOutcome::Mismatch => self.saw(Reason::Mismatch),
-            BuildOutcome::Failed { .. } => self.saw(Reason::Helper),
+            BuildOutcome::Failed { .. }
+            | BuildOutcome::NoRoom { .. }
+            | BuildOutcome::OutOfMemory { .. }
+            | BuildOutcome::Unmergeable { .. } => self.saw(Reason::Helper),
             BuildOutcome::Built { .. } | BuildOutcome::LowGain { .. } => {}
         }
         outcome

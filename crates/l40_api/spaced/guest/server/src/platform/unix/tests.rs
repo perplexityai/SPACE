@@ -43,6 +43,7 @@ async fn managed_guest_publishes_only_after_access_settings_succeed() {
                         ssh: None,
                     }),
                     confinement,
+                    maximum_confinement: None,
                 }),
                 generation,
             }),
@@ -55,13 +56,13 @@ async fn managed_guest_publishes_only_after_access_settings_succeed() {
     let access = apply(9, None).await.unwrap().into_inner();
     assert_eq!(access.applied_generation, 9);
     assert!(access.confinement.is_none());
-    assert!(service.inner.execution.confinement_ack().is_none());
+    assert!(service.inner.execution.confinement_ack().unwrap().is_none());
     std::fs::write(&sudoers, b"not a directory").unwrap();
     assert_eq!(
         apply(7, profile.clone()).await.unwrap_err().code(),
         tonic::Code::Internal
     );
-    assert!(service.inner.execution.confinement_ack().is_none());
+    assert!(service.inner.execution.confinement_ack().unwrap().is_none());
     std::fs::remove_file(sudoers).unwrap();
     let result = apply(7, profile.clone()).await.unwrap().into_inner();
     assert_eq!(result.applied_generation, 7);
@@ -86,6 +87,7 @@ async fn managed_guest_publishes_only_after_access_settings_succeed() {
     );
     let request = Request::new(StartRequest {
         confinement: Some(LaunchConfinement {
+            dispatch: None,
             expected: result.confinement,
             limits: None,
         }),

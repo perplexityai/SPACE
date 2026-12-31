@@ -189,6 +189,19 @@ fn confinement_is_create_only_and_overrides_inherited_access() {
         ..Default::default()
     };
     assert!(!confined.is_empty());
+    let mut split = GuestConfigV1 {
+        maximum_confinement: Some(crate::SandboxConfinement {
+            minimum_level: ConfinementLevel::ProcessTree,
+            execute: vec!["/usr/bin/tool".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    admit_guest_config(&split, linux).unwrap_err();
+    split.confinement = confined.confinement.clone();
+    admit_guest_config(&split, linux).unwrap_err();
+    split.confinement.as_mut().unwrap().minimum_level = ConfinementLevel::ProcessTree;
+    admit_guest_config(&split, linux).unwrap();
     admit_guest_config(&confined, linux).unwrap();
     admit_guest_config(&confined, create_environment(RuntimeKind::CloudHypervisor)).unwrap();
     for os in [GuestOperatingSystem::Windows, GuestOperatingSystem::Macos] {
@@ -319,6 +332,7 @@ fn an_agent_that_predates_ssh_does_not_block_a_later_enable() {
 #[test]
 fn a_patch_is_admitted_for_the_settings_it_names() {
     let access = |access| GuestConfigPatch {
+        confinement: None,
         access: Some(access),
     };
     let elevation = |value| {

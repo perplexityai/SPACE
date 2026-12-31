@@ -33,6 +33,13 @@ struct RejectingControlService {
 
 #[tonic::async_trait]
 impl proto::process_server::Process for RejectingControlService {
+    async fn close_dispatch(
+        &self,
+        _request: Request<proto::ProcessDispatch>,
+    ) -> Result<tonic::Response<proto::DispatchClosure>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
     type StartStream = EventStream;
     type ConnectProcessStream = EventStream;
     type ListProcessesStream = ProcessInfoStream;
@@ -41,7 +48,7 @@ impl proto::process_server::Process for RejectingControlService {
         &self,
         _request: Request<proto::StartRequest>,
     ) -> Result<tonic::Response<Self::StartStream>, Status> {
-        Err(Status::unimplemented("unused"))
+        self.reject()
     }
 
     async fn connect_process(
@@ -118,17 +125,6 @@ impl RejectingControlService {
     }
 }
 
-#[test]
-fn connect_process_request_preserves_output_cursor() {
-    let process_id = ProcessId::new();
-
-    let request = connect_process_request(&process_id, None, Some(7), true);
-
-    assert_eq!(request.process_id, process_id.as_str());
-    assert_eq!(request.output_cursor, Some(7));
-    assert!(request.resume_from_oldest_retained);
-}
-
 #[tokio::test]
 async fn single_attempt_controls_do_not_replay_retryable_failures() {
     let temp_dir = tempfile::tempdir().unwrap();
@@ -172,6 +168,17 @@ async fn single_attempt_controls_do_not_replay_retryable_failures() {
 
     for error in [
         client
+            .start_dispatch(proto::StartRequest {
+                confinement: Some(proto::LaunchConfinement {
+                    expected: Some(Default::default()),
+                    dispatch: Some(Default::default()),
+                    limits: None,
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect_err("dispatch failure"),
+        client
             .send_input(process_id.clone(), SECRET_INPUT.to_vec())
             .await
             .expect_err("input failure"),
@@ -198,7 +205,7 @@ async fn single_attempt_controls_do_not_replay_retryable_failures() {
     ] {
         assert_eq!(error.code(), tonic::Code::Unavailable);
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
 
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());

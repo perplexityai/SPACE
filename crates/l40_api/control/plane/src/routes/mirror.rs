@@ -146,6 +146,27 @@ pub async fn create_command_session(
     idempotency: RouteIdempotency,
     admit: impl FnOnce() -> Result<(), PublicApiError> + Send,
 ) -> Result<PublicCommand, PublicApiError> {
+    command_with_approval(
+        store,
+        (org_id, actor_user_id),
+        sandbox_id,
+        request,
+        idempotency,
+        None,
+        admit,
+    )
+    .await
+}
+
+pub(crate) async fn command_with_approval(
+    store: &PublicSessionStore,
+    (org_id, actor_user_id): (OrgId, UserId),
+    sandbox_id: PublicSandboxId,
+    request: CreateCommandRequest,
+    idempotency: RouteIdempotency,
+    approval: Option<&crate::public_sessions::grants::Reservation>,
+    admit: impl FnOnce() -> Result<(), PublicApiError> + Send,
+) -> Result<PublicCommand, PublicApiError> {
     let request = CreateProcessRequest::from(request);
     validate_process_request(&request)?;
     let request_json = serde_json::to_value(&request).map_err(|error| {
@@ -161,7 +182,7 @@ pub async fn create_command_session(
         &request_json,
     );
     let session = store
-        .create_session(
+        .create_with_reservation(
             CreatePublicSession {
                 org_id,
                 actor_user_id: Some(actor_user_id),
@@ -178,6 +199,7 @@ pub async fn create_command_session(
                     key: &idempotency.key,
                 },
             },
+            approval,
             admit,
         )
         .await

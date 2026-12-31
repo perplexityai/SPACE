@@ -2680,7 +2680,8 @@ type ConnectProcessRequest struct {
 	// The guest chooses the start under the lock that also gives the stream
 	// its reader position, so output written meanwhile cannot evict it, and
 	// reports it in `ProcessConnected.output_cursor`. Older guests ignore it.
-	ResumeFromOldestRetained bool `protobuf:"varint,4,opt,name=resume_from_oldest_retained,json=resumeFromOldestRetained,proto3" json:"resume_from_oldest_retained,omitempty"`
+	ResumeFromOldestRetained bool   `protobuf:"varint,4,opt,name=resume_from_oldest_retained,json=resumeFromOldestRetained,proto3" json:"resume_from_oldest_retained,omitempty"`
+	DispatchId               []byte `protobuf:"bytes,5,opt,name=dispatch_id,json=dispatchId,proto3,oneof" json:"dispatch_id,omitempty"`
 	unknownFields            protoimpl.UnknownFields
 	sizeCache                protoimpl.SizeCache
 }
@@ -2743,6 +2744,13 @@ func (x *ConnectProcessRequest) GetResumeFromOldestRetained() bool {
 	return false
 }
 
+func (x *ConnectProcessRequest) GetDispatchId() []byte {
+	if x != nil {
+		return x.DispatchId
+	}
+	return nil
+}
+
 type ListProcessesRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Also list processes that have exited but are still retained, with their
@@ -2751,6 +2759,7 @@ type ListProcessesRequest struct {
 	// List only this process. Older guests ignore it and list every process,
 	// so a caller still selects the one it wants.
 	ProcessId     *string `protobuf:"bytes,2,opt,name=process_id,json=processId,proto3,oneof" json:"process_id,omitempty"`
+	DispatchId    []byte  `protobuf:"bytes,3,opt,name=dispatch_id,json=dispatchId,proto3,oneof" json:"dispatch_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2797,6 +2806,13 @@ func (x *ListProcessesRequest) GetProcessId() string {
 		return *x.ProcessId
 	}
 	return ""
+}
+
+func (x *ListProcessesRequest) GetDispatchId() []byte {
+	if x != nil {
+		return x.DispatchId
+	}
+	return nil
 }
 
 type ProcessInfo struct {
@@ -4244,6 +4260,11 @@ type ConfinementAck struct {
 	Generation        uint64                 `protobuf:"varint,1,opt,name=generation,proto3" json:"generation,omitempty"`
 	ServiceGeneration string                 `protobuf:"bytes,2,opt,name=service_generation,json=serviceGeneration,proto3" json:"service_generation,omitempty"`
 	Level             ConfinementLevel       `protobuf:"varint,3,opt,name=level,proto3,enum=space.spaced.operations.v1.ConfinementLevel" json:"level,omitempty"`
+	// SHA-256 of the normal profile encoding followed by the maximum if set.
+	// Prefix each encoding with its uint64 big-endian length.
+	ProfileDigest []byte `protobuf:"bytes,4,opt,name=profile_digest,json=profileDigest,proto3" json:"profile_digest,omitempty"`
+	// Exact guest paths to independently pinned launch digests. At most 16.
+	QualifiedLaunches map[string][]byte `protobuf:"bytes,5,rep,name=qualified_launches,json=qualifiedLaunches,proto3" json:"qualified_launches,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -4299,11 +4320,27 @@ func (x *ConfinementAck) GetLevel() ConfinementLevel {
 	return ConfinementLevel_CONFINEMENT_LEVEL_UNSPECIFIED
 }
 
+func (x *ConfinementAck) GetProfileDigest() []byte {
+	if x != nil {
+		return x.ProfileDigest
+	}
+	return nil
+}
+
+func (x *ConfinementAck) GetQualifiedLaunches() map[string][]byte {
+	if x != nil {
+		return x.QualifiedLaunches
+	}
+	return nil
+}
+
 type LaunchConfinement struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Expected *ConfinementAck        `protobuf:"bytes,1,opt,name=expected,proto3" json:"expected,omitempty"`
 	// Intersection with the sandbox profile, never a replacement.
-	Limits        *ConfinementProfile `protobuf:"bytes,2,opt,name=limits,proto3" json:"limits,omitempty"`
+	Limits *ConfinementProfile `protobuf:"bytes,2,opt,name=limits,proto3" json:"limits,omitempty"`
+	// Exclusive with limits and all ordinary Start fields.
+	Dispatch      *DispatchStart `protobuf:"bytes,3,opt,name=dispatch,proto3" json:"dispatch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4350,6 +4387,326 @@ func (x *LaunchConfinement) GetLimits() *ConfinementProfile {
 		return x.Limits
 	}
 	return nil
+}
+
+func (x *LaunchConfinement) GetDispatch() *DispatchStart {
+	if x != nil {
+		return x.Dispatch
+	}
+	return nil
+}
+
+type DispatchReference struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ProcessId     string                 `protobuf:"bytes,1,opt,name=process_id,json=processId,proto3" json:"process_id,omitempty"`
+	DispatchId    []byte                 `protobuf:"bytes,2,opt,name=dispatch_id,json=dispatchId,proto3" json:"dispatch_id,omitempty"`
+	OperationId   []byte                 `protobuf:"bytes,3,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DispatchReference) Reset() {
+	*x = DispatchReference{}
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[68]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DispatchReference) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DispatchReference) ProtoMessage() {}
+
+func (x *DispatchReference) ProtoReflect() protoreflect.Message {
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[68]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DispatchReference.ProtoReflect.Descriptor instead.
+func (*DispatchReference) Descriptor() ([]byte, []int) {
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{68}
+}
+
+func (x *DispatchReference) GetProcessId() string {
+	if x != nil {
+		return x.ProcessId
+	}
+	return ""
+}
+
+func (x *DispatchReference) GetDispatchId() []byte {
+	if x != nil {
+		return x.DispatchId
+	}
+	return nil
+}
+
+func (x *DispatchReference) GetOperationId() []byte {
+	if x != nil {
+		return x.OperationId
+	}
+	return nil
+}
+
+type DispatchStart struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Only a manager accepts a reference; only a guest accepts a permit.
+	//
+	// Types that are valid to be assigned to Target:
+	//
+	//	*DispatchStart_Reference
+	//	*DispatchStart_Binding
+	Target        isDispatchStart_Target `protobuf_oneof:"target"`
+	StartBy       *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=start_by,json=startBy,proto3" json:"start_by,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DispatchStart) Reset() {
+	*x = DispatchStart{}
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[69]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DispatchStart) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DispatchStart) ProtoMessage() {}
+
+func (x *DispatchStart) ProtoReflect() protoreflect.Message {
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[69]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DispatchStart.ProtoReflect.Descriptor instead.
+func (*DispatchStart) Descriptor() ([]byte, []int) {
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{69}
+}
+
+func (x *DispatchStart) GetTarget() isDispatchStart_Target {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *DispatchStart) GetReference() *DispatchReference {
+	if x != nil {
+		if x, ok := x.Target.(*DispatchStart_Reference); ok {
+			return x.Reference
+		}
+	}
+	return nil
+}
+
+func (x *DispatchStart) GetBinding() *ProcessDispatch {
+	if x != nil {
+		if x, ok := x.Target.(*DispatchStart_Binding); ok {
+			return x.Binding
+		}
+	}
+	return nil
+}
+
+func (x *DispatchStart) GetStartBy() *timestamppb.Timestamp {
+	if x != nil {
+		return x.StartBy
+	}
+	return nil
+}
+
+type isDispatchStart_Target interface {
+	isDispatchStart_Target()
+}
+
+type DispatchStart_Reference struct {
+	Reference *DispatchReference `protobuf:"bytes,1,opt,name=reference,proto3,oneof"`
+}
+
+type DispatchStart_Binding struct {
+	Binding *ProcessDispatch `protobuf:"bytes,2,opt,name=binding,proto3,oneof"`
+}
+
+func (*DispatchStart_Reference) isDispatchStart_Target() {}
+
+func (*DispatchStart_Binding) isDispatchStart_Target() {}
+
+// Durable binding. Neither recovery nor Close supplies send authority.
+type ProcessDispatch struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	ProcessId           string                 `protobuf:"bytes,1,opt,name=process_id,json=processId,proto3" json:"process_id,omitempty"`
+	DispatchId          []byte                 `protobuf:"bytes,2,opt,name=dispatch_id,json=dispatchId,proto3" json:"dispatch_id,omitempty"`
+	OperationId         []byte                 `protobuf:"bytes,3,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	ActivationId        []byte                 `protobuf:"bytes,4,opt,name=activation_id,json=activationId,proto3" json:"activation_id,omitempty"`
+	ExecutionGeneration int64                  `protobuf:"varint,5,opt,name=execution_generation,json=executionGeneration,proto3" json:"execution_generation,omitempty"`
+	PolicyRevision      int64                  `protobuf:"varint,6,opt,name=policy_revision,json=policyRevision,proto3" json:"policy_revision,omitempty"`
+	DaemonId            string                 `protobuf:"bytes,7,opt,name=daemon_id,json=daemonId,proto3" json:"daemon_id,omitempty"`
+	LaunchDigest        []byte                 `protobuf:"bytes,8,opt,name=launch_digest,json=launchDigest,proto3" json:"launch_digest,omitempty"`
+	WithdrawBy          *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=withdraw_by,json=withdrawBy,proto3" json:"withdraw_by,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *ProcessDispatch) Reset() {
+	*x = ProcessDispatch{}
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[70]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProcessDispatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProcessDispatch) ProtoMessage() {}
+
+func (x *ProcessDispatch) ProtoReflect() protoreflect.Message {
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[70]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProcessDispatch.ProtoReflect.Descriptor instead.
+func (*ProcessDispatch) Descriptor() ([]byte, []int) {
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{70}
+}
+
+func (x *ProcessDispatch) GetProcessId() string {
+	if x != nil {
+		return x.ProcessId
+	}
+	return ""
+}
+
+func (x *ProcessDispatch) GetDispatchId() []byte {
+	if x != nil {
+		return x.DispatchId
+	}
+	return nil
+}
+
+func (x *ProcessDispatch) GetOperationId() []byte {
+	if x != nil {
+		return x.OperationId
+	}
+	return nil
+}
+
+func (x *ProcessDispatch) GetActivationId() []byte {
+	if x != nil {
+		return x.ActivationId
+	}
+	return nil
+}
+
+func (x *ProcessDispatch) GetExecutionGeneration() int64 {
+	if x != nil {
+		return x.ExecutionGeneration
+	}
+	return 0
+}
+
+func (x *ProcessDispatch) GetPolicyRevision() int64 {
+	if x != nil {
+		return x.PolicyRevision
+	}
+	return 0
+}
+
+func (x *ProcessDispatch) GetDaemonId() string {
+	if x != nil {
+		return x.DaemonId
+	}
+	return ""
+}
+
+func (x *ProcessDispatch) GetLaunchDigest() []byte {
+	if x != nil {
+		return x.LaunchDigest
+	}
+	return nil
+}
+
+func (x *ProcessDispatch) GetWithdrawBy() *timestamppb.Timestamp {
+	if x != nil {
+		return x.WithdrawBy
+	}
+	return nil
+}
+
+type DispatchClosure struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	AdmissionClosed bool                   `protobuf:"varint,1,opt,name=admission_closed,json=admissionClosed,proto3" json:"admission_closed,omitempty"`
+	TreeDrained     bool                   `protobuf:"varint,2,opt,name=tree_drained,json=treeDrained,proto3" json:"tree_drained,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *DispatchClosure) Reset() {
+	*x = DispatchClosure{}
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[71]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DispatchClosure) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DispatchClosure) ProtoMessage() {}
+
+func (x *DispatchClosure) ProtoReflect() protoreflect.Message {
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[71]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DispatchClosure.ProtoReflect.Descriptor instead.
+func (*DispatchClosure) Descriptor() ([]byte, []int) {
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{71}
+}
+
+func (x *DispatchClosure) GetAdmissionClosed() bool {
+	if x != nil {
+		return x.AdmissionClosed
+	}
+	return false
+}
+
+func (x *DispatchClosure) GetTreeDrained() bool {
+	if x != nil {
+		return x.TreeDrained
+	}
+	return false
 }
 
 var File_spaced_operations_v1_operations_proto protoreflect.FileDescriptor
@@ -4566,21 +4923,27 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"\x04rows\x18\x01 \x01(\rR\x04rows\x12\x12\n" +
 	"\x04cols\x18\x02 \x01(\rR\x04cols\"D\n" +
 	"\tPtyConfig\x127\n" +
-	"\x04size\x18\x01 \x01(\v2#.space.spaced.operations.v1.PtySizeR\x04size\"\xf7\x01\n" +
+	"\x04size\x18\x01 \x01(\v2#.space.spaced.operations.v1.PtySizeR\x04size\"\xad\x02\n" +
 	"\x15ConnectProcessRequest\x12\x1d\n" +
 	"\n" +
 	"process_id\x18\x01 \x01(\tR\tprocessId\x128\n" +
 	"\atimeout\x18\x02 \x01(\v2\x19.google.protobuf.DurationH\x00R\atimeout\x88\x01\x01\x12(\n" +
 	"\routput_cursor\x18\x03 \x01(\x04H\x01R\foutputCursor\x88\x01\x01\x12=\n" +
-	"\x1bresume_from_oldest_retained\x18\x04 \x01(\bR\x18resumeFromOldestRetainedB\n" +
+	"\x1bresume_from_oldest_retained\x18\x04 \x01(\bR\x18resumeFromOldestRetained\x12$\n" +
+	"\vdispatch_id\x18\x05 \x01(\fH\x02R\n" +
+	"dispatchId\x88\x01\x01B\n" +
 	"\n" +
 	"\b_timeoutB\x10\n" +
-	"\x0e_output_cursor\"p\n" +
+	"\x0e_output_cursorB\x0e\n" +
+	"\f_dispatch_id\"\xa6\x01\n" +
 	"\x14ListProcessesRequest\x12%\n" +
 	"\x0einclude_exited\x18\x01 \x01(\bR\rincludeExited\x12\"\n" +
 	"\n" +
-	"process_id\x18\x02 \x01(\tH\x00R\tprocessId\x88\x01\x01B\r\n" +
-	"\v_process_id\"\xe7\x03\n" +
+	"process_id\x18\x02 \x01(\tH\x00R\tprocessId\x88\x01\x01\x12$\n" +
+	"\vdispatch_id\x18\x03 \x01(\fH\x01R\n" +
+	"dispatchId\x88\x01\x01B\r\n" +
+	"\v_process_idB\x0e\n" +
+	"\f_dispatch_id\"\xe7\x03\n" +
 	"\vProcessInfo\x12\x1d\n" +
 	"\n" +
 	"process_id\x18\x01 \x01(\tR\tprocessId\x12\x10\n" +
@@ -4684,16 +5047,49 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"read_write\x18\x02 \x03(\tR\treadWrite\x12\x18\n" +
 	"\aexecute\x18\x03 \x03(\tR\aexecute\x12$\n" +
 	"\x0eallow_rpc_only\x18\x04 \x01(\bR\fallowRpcOnly\x12#\n" +
-	"\rexecute_roots\x18\x05 \x03(\tR\fexecuteRoots\"\xa3\x01\n" +
+	"\rexecute_roots\x18\x05 \x03(\tR\fexecuteRoots\"\x82\x03\n" +
 	"\x0eConfinementAck\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x01 \x01(\x04R\n" +
 	"generation\x12-\n" +
 	"\x12service_generation\x18\x02 \x01(\tR\x11serviceGeneration\x12B\n" +
-	"\x05level\x18\x03 \x01(\x0e2,.space.spaced.operations.v1.ConfinementLevelR\x05level\"\xa3\x01\n" +
+	"\x05level\x18\x03 \x01(\x0e2,.space.spaced.operations.v1.ConfinementLevelR\x05level\x12%\n" +
+	"\x0eprofile_digest\x18\x04 \x01(\fR\rprofileDigest\x12p\n" +
+	"\x12qualified_launches\x18\x05 \x03(\v2A.space.spaced.operations.v1.ConfinementAck.QualifiedLaunchesEntryR\x11qualifiedLaunches\x1aD\n" +
+	"\x16QualifiedLaunchesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\xea\x01\n" +
 	"\x11LaunchConfinement\x12F\n" +
 	"\bexpected\x18\x01 \x01(\v2*.space.spaced.operations.v1.ConfinementAckR\bexpected\x12F\n" +
-	"\x06limits\x18\x02 \x01(\v2..space.spaced.operations.v1.ConfinementProfileR\x06limits*~\n" +
+	"\x06limits\x18\x02 \x01(\v2..space.spaced.operations.v1.ConfinementProfileR\x06limits\x12E\n" +
+	"\bdispatch\x18\x03 \x01(\v2).space.spaced.operations.v1.DispatchStartR\bdispatch\"v\n" +
+	"\x11DispatchReference\x12\x1d\n" +
+	"\n" +
+	"process_id\x18\x01 \x01(\tR\tprocessId\x12\x1f\n" +
+	"\vdispatch_id\x18\x02 \x01(\fR\n" +
+	"dispatchId\x12!\n" +
+	"\foperation_id\x18\x03 \x01(\fR\voperationId\"\xe8\x01\n" +
+	"\rDispatchStart\x12M\n" +
+	"\treference\x18\x01 \x01(\v2-.space.spaced.operations.v1.DispatchReferenceH\x00R\treference\x12G\n" +
+	"\abinding\x18\x02 \x01(\v2+.space.spaced.operations.v1.ProcessDispatchH\x00R\abinding\x125\n" +
+	"\bstart_by\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\astartByB\b\n" +
+	"\x06target\"\xf4\x02\n" +
+	"\x0fProcessDispatch\x12\x1d\n" +
+	"\n" +
+	"process_id\x18\x01 \x01(\tR\tprocessId\x12\x1f\n" +
+	"\vdispatch_id\x18\x02 \x01(\fR\n" +
+	"dispatchId\x12!\n" +
+	"\foperation_id\x18\x03 \x01(\fR\voperationId\x12#\n" +
+	"\ractivation_id\x18\x04 \x01(\fR\factivationId\x121\n" +
+	"\x14execution_generation\x18\x05 \x01(\x03R\x13executionGeneration\x12'\n" +
+	"\x0fpolicy_revision\x18\x06 \x01(\x03R\x0epolicyRevision\x12\x1b\n" +
+	"\tdaemon_id\x18\a \x01(\tR\bdaemonId\x12#\n" +
+	"\rlaunch_digest\x18\b \x01(\fR\flaunchDigest\x12;\n" +
+	"\vwithdraw_by\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"withdrawBy\"_\n" +
+	"\x0fDispatchClosure\x12)\n" +
+	"\x10admission_closed\x18\x01 \x01(\bR\x0fadmissionClosed\x12!\n" +
+	"\ftree_drained\x18\x02 \x01(\bR\vtreeDrained*~\n" +
 	"\bFileType\x12\x19\n" +
 	"\x15FILE_TYPE_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eFILE_TYPE_FILE\x10\x01\x12\x17\n" +
@@ -4740,7 +5136,7 @@ func file_spaced_operations_v1_operations_proto_rawDescGZIP() []byte {
 }
 
 var file_spaced_operations_v1_operations_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_spaced_operations_v1_operations_proto_msgTypes = make([]protoimpl.MessageInfo, 70)
+var file_spaced_operations_v1_operations_proto_msgTypes = make([]protoimpl.MessageInfo, 75)
 var file_spaced_operations_v1_operations_proto_goTypes = []any{
 	(FileType)(0),                       // 0: space.spaced.operations.v1.FileType
 	(FileEventKind)(0),                  // 1: space.spaced.operations.v1.FileEventKind
@@ -4816,59 +5212,70 @@ var file_spaced_operations_v1_operations_proto_goTypes = []any{
 	(*ConfinementProfile)(nil),          // 71: space.spaced.operations.v1.ConfinementProfile
 	(*ConfinementAck)(nil),              // 72: space.spaced.operations.v1.ConfinementAck
 	(*LaunchConfinement)(nil),           // 73: space.spaced.operations.v1.LaunchConfinement
-	nil,                                 // 74: space.spaced.operations.v1.StartRequest.EnvEntry
-	nil,                                 // 75: space.spaced.operations.v1.ProcessInfo.EnvEntry
-	(*timestamppb.Timestamp)(nil),       // 76: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),         // 77: google.protobuf.Duration
+	(*DispatchReference)(nil),           // 74: space.spaced.operations.v1.DispatchReference
+	(*DispatchStart)(nil),               // 75: space.spaced.operations.v1.DispatchStart
+	(*ProcessDispatch)(nil),             // 76: space.spaced.operations.v1.ProcessDispatch
+	(*DispatchClosure)(nil),             // 77: space.spaced.operations.v1.DispatchClosure
+	nil,                                 // 78: space.spaced.operations.v1.StartRequest.EnvEntry
+	nil,                                 // 79: space.spaced.operations.v1.ProcessInfo.EnvEntry
+	nil,                                 // 80: space.spaced.operations.v1.ConfinementAck.QualifiedLaunchesEntry
+	(*timestamppb.Timestamp)(nil),       // 81: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),         // 82: google.protobuf.Duration
 }
 var file_spaced_operations_v1_operations_proto_depIdxs = []int32{
 	8,  // 0: space.spaced.operations.v1.StatResponse.info:type_name -> space.spaced.operations.v1.FileInfo
 	0,  // 1: space.spaced.operations.v1.FileInfo.file_type:type_name -> space.spaced.operations.v1.FileType
-	76, // 2: space.spaced.operations.v1.FileInfo.modified_at:type_name -> google.protobuf.Timestamp
+	81, // 2: space.spaced.operations.v1.FileInfo.modified_at:type_name -> google.protobuf.Timestamp
 	70, // 3: space.spaced.operations.v1.FileInfo.windows_metadata:type_name -> space.spaced.operations.v1.WindowsFileMetadata
 	13, // 4: space.spaced.operations.v1.WriteRequest.open:type_name -> space.spaced.operations.v1.WriteOpen
 	15, // 5: space.spaced.operations.v1.WriteBatchRequest.entries:type_name -> space.spaced.operations.v1.WriteBatchEntry
 	1,  // 6: space.spaced.operations.v1.FileEvent.kind:type_name -> space.spaced.operations.v1.FileEventKind
-	76, // 7: space.spaced.operations.v1.FileEvent.observed_at:type_name -> google.protobuf.Timestamp
+	81, // 7: space.spaced.operations.v1.FileEvent.observed_at:type_name -> google.protobuf.Timestamp
 	27, // 8: space.spaced.operations.v1.GetWatcherEventsResponse.events:type_name -> space.spaced.operations.v1.FileEvent
-	76, // 9: space.spaced.operations.v1.EnableFileChangesResponse.observed_since:type_name -> google.protobuf.Timestamp
-	77, // 10: space.spaced.operations.v1.GetModifiedFilesRequest.window:type_name -> google.protobuf.Duration
-	76, // 11: space.spaced.operations.v1.GetModifiedFilesRequest.since:type_name -> google.protobuf.Timestamp
-	76, // 12: space.spaced.operations.v1.ModifiedFile.last_modified_at:type_name -> google.protobuf.Timestamp
+	81, // 9: space.spaced.operations.v1.EnableFileChangesResponse.observed_since:type_name -> google.protobuf.Timestamp
+	82, // 10: space.spaced.operations.v1.GetModifiedFilesRequest.window:type_name -> google.protobuf.Duration
+	81, // 11: space.spaced.operations.v1.GetModifiedFilesRequest.since:type_name -> google.protobuf.Timestamp
+	81, // 12: space.spaced.operations.v1.ModifiedFile.last_modified_at:type_name -> google.protobuf.Timestamp
 	1,  // 13: space.spaced.operations.v1.ModifiedFile.kinds:type_name -> space.spaced.operations.v1.FileEventKind
 	39, // 14: space.spaced.operations.v1.GetModifiedFilesResponse.files:type_name -> space.spaced.operations.v1.ModifiedFile
-	76, // 15: space.spaced.operations.v1.GetModifiedFilesResponse.observed_since:type_name -> google.protobuf.Timestamp
-	76, // 16: space.spaced.operations.v1.GetModifiedFilesResponse.retained_since:type_name -> google.protobuf.Timestamp
-	74, // 17: space.spaced.operations.v1.StartRequest.env:type_name -> space.spaced.operations.v1.StartRequest.EnvEntry
-	77, // 18: space.spaced.operations.v1.StartRequest.timeout:type_name -> google.protobuf.Duration
+	81, // 15: space.spaced.operations.v1.GetModifiedFilesResponse.observed_since:type_name -> google.protobuf.Timestamp
+	81, // 16: space.spaced.operations.v1.GetModifiedFilesResponse.retained_since:type_name -> google.protobuf.Timestamp
+	78, // 17: space.spaced.operations.v1.StartRequest.env:type_name -> space.spaced.operations.v1.StartRequest.EnvEntry
+	82, // 18: space.spaced.operations.v1.StartRequest.timeout:type_name -> google.protobuf.Duration
 	43, // 19: space.spaced.operations.v1.StartRequest.pty:type_name -> space.spaced.operations.v1.PtyConfig
 	73, // 20: space.spaced.operations.v1.StartRequest.confinement:type_name -> space.spaced.operations.v1.LaunchConfinement
 	42, // 21: space.spaced.operations.v1.PtyConfig.size:type_name -> space.spaced.operations.v1.PtySize
-	77, // 22: space.spaced.operations.v1.ConnectProcessRequest.timeout:type_name -> google.protobuf.Duration
-	75, // 23: space.spaced.operations.v1.ProcessInfo.env:type_name -> space.spaced.operations.v1.ProcessInfo.EnvEntry
+	82, // 22: space.spaced.operations.v1.ConnectProcessRequest.timeout:type_name -> google.protobuf.Duration
+	79, // 23: space.spaced.operations.v1.ProcessInfo.env:type_name -> space.spaced.operations.v1.ProcessInfo.EnvEntry
 	61, // 24: space.spaced.operations.v1.ProcessInfo.exit:type_name -> space.spaced.operations.v1.ProcessExit
-	76, // 25: space.spaced.operations.v1.ProcessInfo.ended_at:type_name -> google.protobuf.Timestamp
+	81, // 25: space.spaced.operations.v1.ProcessInfo.ended_at:type_name -> google.protobuf.Timestamp
 	42, // 26: space.spaced.operations.v1.ResizePtyRequest.size:type_name -> space.spaced.operations.v1.PtySize
 	58, // 27: space.spaced.operations.v1.ProcessEvent.started:type_name -> space.spaced.operations.v1.ProcessStarted
 	59, // 28: space.spaced.operations.v1.ProcessEvent.connected:type_name -> space.spaced.operations.v1.ProcessConnected
 	60, // 29: space.spaced.operations.v1.ProcessEvent.stdout:type_name -> space.spaced.operations.v1.ProcessOutput
 	60, // 30: space.spaced.operations.v1.ProcessEvent.stderr:type_name -> space.spaced.operations.v1.ProcessOutput
 	61, // 31: space.spaced.operations.v1.ProcessEvent.exit:type_name -> space.spaced.operations.v1.ProcessExit
-	76, // 32: space.spaced.operations.v1.ProcessStarted.start_time:type_name -> google.protobuf.Timestamp
+	81, // 32: space.spaced.operations.v1.ProcessStarted.start_time:type_name -> google.protobuf.Timestamp
 	62, // 33: space.spaced.operations.v1.ProcessExit.exited:type_name -> space.spaced.operations.v1.ProcessExited
 	63, // 34: space.spaced.operations.v1.ProcessExit.signaled:type_name -> space.spaced.operations.v1.ProcessSignaled
 	64, // 35: space.spaced.operations.v1.ProcessExit.timed_out:type_name -> space.spaced.operations.v1.ProcessTimedOut
 	65, // 36: space.spaced.operations.v1.ProcessExit.unknown:type_name -> space.spaced.operations.v1.ProcessUnknown
-	77, // 37: space.spaced.operations.v1.OpenLoopbackBridgeRequest.wait_timeout:type_name -> google.protobuf.Duration
+	82, // 37: space.spaced.operations.v1.OpenLoopbackBridgeRequest.wait_timeout:type_name -> google.protobuf.Duration
 	2,  // 38: space.spaced.operations.v1.OpenLoopbackBridgeResponse.status:type_name -> space.spaced.operations.v1.LoopbackBridgeStatus
 	5,  // 39: space.spaced.operations.v1.ConfinementAck.level:type_name -> space.spaced.operations.v1.ConfinementLevel
-	72, // 40: space.spaced.operations.v1.LaunchConfinement.expected:type_name -> space.spaced.operations.v1.ConfinementAck
-	71, // 41: space.spaced.operations.v1.LaunchConfinement.limits:type_name -> space.spaced.operations.v1.ConfinementProfile
-	42, // [42:42] is the sub-list for method output_type
-	42, // [42:42] is the sub-list for method input_type
-	42, // [42:42] is the sub-list for extension type_name
-	42, // [42:42] is the sub-list for extension extendee
-	0,  // [0:42] is the sub-list for field type_name
+	80, // 40: space.spaced.operations.v1.ConfinementAck.qualified_launches:type_name -> space.spaced.operations.v1.ConfinementAck.QualifiedLaunchesEntry
+	72, // 41: space.spaced.operations.v1.LaunchConfinement.expected:type_name -> space.spaced.operations.v1.ConfinementAck
+	71, // 42: space.spaced.operations.v1.LaunchConfinement.limits:type_name -> space.spaced.operations.v1.ConfinementProfile
+	75, // 43: space.spaced.operations.v1.LaunchConfinement.dispatch:type_name -> space.spaced.operations.v1.DispatchStart
+	74, // 44: space.spaced.operations.v1.DispatchStart.reference:type_name -> space.spaced.operations.v1.DispatchReference
+	76, // 45: space.spaced.operations.v1.DispatchStart.binding:type_name -> space.spaced.operations.v1.ProcessDispatch
+	81, // 46: space.spaced.operations.v1.DispatchStart.start_by:type_name -> google.protobuf.Timestamp
+	81, // 47: space.spaced.operations.v1.ProcessDispatch.withdraw_by:type_name -> google.protobuf.Timestamp
+	48, // [48:48] is the sub-list for method output_type
+	48, // [48:48] is the sub-list for method input_type
+	48, // [48:48] is the sub-list for extension type_name
+	48, // [48:48] is the sub-list for extension extendee
+	0,  // [0:48] is the sub-list for field type_name
 }
 
 func init() { file_spaced_operations_v1_operations_proto_init() }
@@ -4921,13 +5328,17 @@ func file_spaced_operations_v1_operations_proto_init() {
 	file_spaced_operations_v1_operations_proto_msgTypes[57].OneofWrappers = []any{}
 	file_spaced_operations_v1_operations_proto_msgTypes[58].OneofWrappers = []any{}
 	file_spaced_operations_v1_operations_proto_msgTypes[64].OneofWrappers = []any{}
+	file_spaced_operations_v1_operations_proto_msgTypes[69].OneofWrappers = []any{
+		(*DispatchStart_Reference)(nil),
+		(*DispatchStart_Binding)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_spaced_operations_v1_operations_proto_rawDesc), len(file_spaced_operations_v1_operations_proto_rawDesc)),
 			NumEnums:      6,
-			NumMessages:   70,
+			NumMessages:   75,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

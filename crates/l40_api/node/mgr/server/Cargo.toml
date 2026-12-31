@@ -127,6 +127,9 @@ pplx-space-rpc-auth = { workspace = true, features = ["test-support"] }
 pplx-space-sql-locator = { workspace = true }
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio"] }
 tokio-stream = { workspace = true, features = ["net"] }
+# The firewall tests send an ICMP packet conntrack calls invalid through a raw
+# socket (Type::RAW).
+socket2 = { workspace = true, features = ["all"] }
 pplx-space-test-hooks = { workspace = true, features = ["test-hooks"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

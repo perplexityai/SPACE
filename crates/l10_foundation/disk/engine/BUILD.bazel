@@ -1,7 +1,7 @@
 load("//bazel:rust.bzl", "space_privileged_rbe_test_wrapper", "space_rust_library", "space_rust_test")
 
-# No crate depends on this crate. The visibility of lib and unit_test names this package; Bazel also lets //bazel see them, because the macros _space_rust_library and _space_rust_test of bazel/rust.bzl make them. A target in the package of another crate that names the library does not build.
-# gazelle:rust_visibility //crates/l10_foundation/disk/engine:__pkg__
+# The visibility of lib names this package and those of the disk merge and disk merge job crates; that of unit_test names this package. Bazel also lets //bazel see them, because the macros _space_rust_library and _space_rust_test of bazel/rust.bzl make them. A target in the package of any other crate that names the library does not build.
+# gazelle:rust_visibility //crates/l10_foundation/disk/engine:__pkg__ //crates/l10_foundation/disk/merge:__pkg__ //crates/l10_foundation/disk/mergejob:__pkg__
 
 exports_files(
     ["Cargo.toml"],
@@ -13,9 +13,11 @@ space_rust_library(
     srcs = [
         "src/io_ring.rs",
         "src/io_ring/error.rs",
+        "src/io_ring/future_store.rs",
         "src/io_ring/id_allocator.rs",
         "src/io_ring/sparse_table.rs",
         "src/io_ring/uring.rs",
+        "src/io_ring/worker.rs",
         "src/lib.rs",
         "src/lsmt_file.rs",
         "src/lsmt_file/aligned_buffer.rs",
@@ -29,6 +31,10 @@ space_rust_library(
         "src/lsmt_file/io/vfile_io.rs",
         "src/lsmt_file/io/virtual_file.rs",
         "src/lsmt_file/layer_digest.rs",
+        "src/lsmt_file/merge.rs",
+        "src/lsmt_file/merge/copy.rs",
+        "src/lsmt_file/merge/run.rs",
+        "src/lsmt_file/merge/write.rs",
         "src/lsmt_file/read_back.rs",
         "src/lsmt_file/read_plan.rs",
         "src/lsmt_file/readonly.rs",
@@ -53,7 +59,11 @@ space_rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
-    visibility = ["//crates/l10_foundation/disk/engine:__pkg__"],
+    visibility = [
+        "//crates/l10_foundation/disk/engine:__pkg__",
+        "//crates/l10_foundation/disk/merge:__pkg__",
+        "//crates/l10_foundation/disk/mergejob:__pkg__",
+    ],
     deps = [
         "@crates//:bytes-1.12.1",
         "@crates//:futures-util-0.3.34",
@@ -74,17 +84,23 @@ space_rust_library(
     }),
 )
 
-# The tests of `io_ring::uring::tests::real_ring` ask the kernel for a real
-# io_uring. The ordinary and the privileged target run the same libtest binary:
-# `unit_test` skips these tests, and `privileged_unit_test` runs only them. The
-# wrapper's inventory check compares these substrings to the nextest group.
-_PRIVILEGED_FILTERS = ["io_ring::uring::tests::real_ring::"]
+# The tests of `io_ring::uring::tests::real_ring` and of
+# `io_ring::worker::tests::real_ring` ask the kernel for a real io_uring. The
+# ordinary and the privileged target run the same libtest binary: `unit_test`
+# skips these tests, and `privileged_unit_test` runs only them. The wrapper's
+# inventory check compares these substrings to the nextest group.
+_PRIVILEGED_FILTERS = [
+    "io_ring::uring::tests::real_ring::",
+    "io_ring::worker::tests::real_ring::",
+]
 
 space_rust_test(
     name = "unit_test",
     srcs = [
         "src/io_ring.rs",
         "src/io_ring/error.rs",
+        "src/io_ring/future_store.rs",
+        "src/io_ring/future_store/tests.rs",
         "src/io_ring/id_allocator.rs",
         "src/io_ring/id_allocator/tests.rs",
         "src/io_ring/id_allocator/tests/carried.rs",
@@ -94,6 +110,12 @@ space_rust_test(
         "src/io_ring/uring.rs",
         "src/io_ring/uring/tests.rs",
         "src/io_ring/uring/tests/real_ring.rs",
+        "src/io_ring/uring/tests/real_ring/send.rs",
+        "src/io_ring/uring/tests/ring_future.rs",
+        "src/io_ring/uring/tests/send_entry.rs",
+        "src/io_ring/worker.rs",
+        "src/io_ring/worker/tests.rs",
+        "src/io_ring/worker/tests/real_ring.rs",
         "src/lib.rs",
         "src/lsmt_file.rs",
         "src/lsmt_file/aligned_buffer.rs",
@@ -114,6 +136,18 @@ space_rust_test(
         "src/lsmt_file/io/vfile_io.rs",
         "src/lsmt_file/io/virtual_file.rs",
         "src/lsmt_file/layer_digest.rs",
+        "src/lsmt_file/merge.rs",
+        "src/lsmt_file/merge/copy.rs",
+        "src/lsmt_file/merge/run.rs",
+        "src/lsmt_file/merge/tests.rs",
+        "src/lsmt_file/merge/tests/cases.rs",
+        "src/lsmt_file/merge/tests/copy_cases.rs",
+        "src/lsmt_file/merge/tests/files.rs",
+        "src/lsmt_file/merge/tests/model.rs",
+        "src/lsmt_file/merge/tests/random.rs",
+        "src/lsmt_file/merge/tests/run_cases.rs",
+        "src/lsmt_file/merge/tests/write_cases.rs",
+        "src/lsmt_file/merge/write.rs",
         "src/lsmt_file/read_back.rs",
         "src/lsmt_file/read_plan.rs",
         "src/lsmt_file/readonly.rs",
@@ -133,6 +167,7 @@ space_rust_test(
         "src/lsmt_file/tests/carried_file.rs",
         "src/lsmt_file/tests/carried_readonly.rs",
         "src/lsmt_file/tests/carried_readwrite.rs",
+        "src/lsmt_file/tests/merge_proof.rs",
         "src/lsmt_file/tests/port_digest.rs",
         "src/lsmt_file/tests/port_file.rs",
         "src/lsmt_file/tests/port_freeze.rs",

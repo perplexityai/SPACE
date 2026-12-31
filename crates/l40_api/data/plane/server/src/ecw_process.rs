@@ -402,6 +402,7 @@ pub(super) async fn process_connect(
     let message = SpacedConnectProcessRequest {
         sandbox_id: route.sandbox_id.to_string(),
         operation: Some(spaced_ops::ConnectProcessRequest {
+            dispatch_id: None,
             process_id,
             timeout,
             output_cursor: None,
@@ -1000,6 +1001,7 @@ async fn list_processes(
         sandbox_id: route.sandbox_id.to_string(),
         // E2B lists and selects running processes only.
         operation: Some(spaced_ops::ListProcessesRequest {
+            dispatch_id: None,
             include_exited: false,
             process_id: None,
         }),

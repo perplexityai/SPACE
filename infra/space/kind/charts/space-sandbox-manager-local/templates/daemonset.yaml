@@ -196,6 +196,20 @@ spec:
             - name: SPACE_NET_GATEWAY_KNOWN_EGRESS_DOMAINS
               value: {{ . | quote }}
             {{- end }}
+            {{- $reservedDns := .Values.reservedDns }}
+            {{- if kindIs "invalid" $reservedDns }}
+            {{- $reservedDns = dict }}
+            {{- else if not (kindIs "map" $reservedDns) }}
+            {{- fail (printf "reservedDns must be a map with an optional `upstreams` key, got %s" (kindOf $reservedDns)) }}
+            {{- end }}
+            {{- $reservedDnsUpstreams := $reservedDns.upstreams }}
+            {{- if and (not (kindIs "invalid" $reservedDnsUpstreams)) (not (kindIs "string" $reservedDnsUpstreams)) }}
+            {{- fail (printf "reservedDns.upstreams must be a comma-separated string, got %s; sandbox-manager parses it as one and rejects any other shape whole" (kindOf $reservedDnsUpstreams)) }}
+            {{- end }}
+            {{- with $reservedDnsUpstreams }}
+            - name: SPACE_NET_GATEWAY_RESERVED_DNS_UPSTREAMS
+              value: {{ . | quote }}
+            {{- end }}
           {{- include "space-node-service.probes" $ctx | nindent 10 }}
           volumeMounts:
             {{- include "space-node-service.mount.run" . | nindent 12 }}

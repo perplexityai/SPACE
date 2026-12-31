@@ -262,6 +262,26 @@ async fn unclean_close_of_a_reused_connection_is_left_to_the_lookup() {
     .unwrap();
 }
 
+// Default DNS-over-TLS mode must keep connection setup and answer waiting on
+// separate budgets instead of sharing plain DNS's per-server stage deadline.
+#[tokio::test]
+async fn dns_over_tls_keeps_separate_connect_and_answer_budgets() {
+    let upstream = TestUpstream::start(true).await;
+    let resolver = upstream.tls_recovering_resolver(Duration::from_millis(500));
+    upstream.hold_handshakes(true);
+    upstream.set_answer_delay(Duration::from_millis(350));
+
+    let release = async {
+        upstream
+            .until(|connections| connections.accepted == 1)
+            .await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        upstream.hold_handshakes(false);
+    };
+    let (result, ()) = tokio::join!(lookup(&resolver, "slow-tls.example."), release);
+    result.expect("separate connect and answer budgets must let a slow cold TLS lookup succeed");
+}
+
 /// A DNS-over-TCP or DNS-over-TLS upstream that answers every query. On
 /// request it closes connections like an idle timeout, stops answering on them
 /// without closing, drops them without TLS close_notify when the next query
@@ -283,6 +303,7 @@ struct UpstreamState {
     // One per accepted connection, in accept order.
     controls: Mutex<Vec<Arc<ConnectionControl>>>,
     hold_handshakes: watch::Sender<bool>,
+    answer_delay: Mutex<Duration>,
 }
 
 #[derive(Default)]
@@ -327,12 +348,17 @@ impl TestUpstream {
             addr: listener.local_addr().unwrap(),
             acceptor: tls.then_some(acceptor),
             client_tls,
-            provider: LoggingConnectionProvider::new(runtime(), ReservedResolver::Google),
+            provider: LoggingConnectionProvider::new(
+                runtime(),
+                ReservedResolver::Google,
+                ResolverOpts::default().timeout,
+            ),
             state: Arc::new(UpstreamState {
                 connections: watch::Sender::default(),
                 queries: Mutex::default(),
                 controls: Mutex::default(),
                 hold_handshakes: watch::Sender::new(false),
+                answer_delay: Mutex::new(Duration::ZERO),
             }),
             listener: None,
         };
@@ -389,6 +415,29 @@ impl TestUpstream {
             ReservedResolver::Google,
         )
         .unwrap()
+    }
+
+    fn tls_recovering_resolver(&self, timeout: Duration) -> RecoveringResolver {
+        let mut server = NameServerConfig::tcp(self.addr.ip());
+        server.connections = vec![self.connection_config()];
+        let mut options = ResolverOpts::default();
+        options.timeout = timeout;
+        options.attempts = 0;
+        options.max_active_requests = MAX_CONCURRENT_LOOKUPS;
+        options.use_hosts_file = ResolveHosts::Never;
+        let tls = self.client_tls.clone();
+        RecoveringResolver::new_with_builder(
+            ResolverConfig::from_parts(None, Vec::new(), vec![server]),
+            options,
+            runtime(),
+            ReservedResolver::Google,
+            |builder| builder.with_tls_config(tls),
+        )
+        .unwrap()
+    }
+
+    fn set_answer_delay(&self, delay: Duration) {
+        *self.state.answer_delay.lock() = delay;
     }
 
     // A bare Hickory resolver on this upstream's provider, with only the
@@ -550,6 +599,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         if control.stall.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
         }
+        let delay = *state.answer_delay.lock();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         response.answers.push(Record::from_rdata(
             name,
             60,
@@ -571,6 +624,7 @@ fn runtime() -> GatewayRuntimeProvider {
         handle: TokioHandle::default(),
         outbound_mark: None,
         lookup_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)),
+        plain_dns: None,
     }
 }
 

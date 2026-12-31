@@ -1,6 +1,334 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_os = "linux")]
+struct ChildGuard(std::process::Child);
+#[cfg(target_os = "linux")]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cutoff_is_durable_and_cannot_be_extended_or_transferred() {
+    use pplx_space_node_runtime_core::proto::{ArmExecutionCutoffRequest, ExecutionCutoffTarget};
+    use pplx_space_sandbox_model::SandboxActivationAttemptId;
+    use std::time::SystemTime;
+    let temp = tempfile::tempdir().unwrap();
+    let store = crate::execution_store::ExecutionStore::at(temp.path().join("executions"));
+    let sandbox = SandboxId::new();
+    let execution = SandboxActivationAttemptId::new();
+    let successor = SandboxActivationAttemptId::new();
+    store.write(sandbox, execution).unwrap();
+    let service = RuntimeSupervisorService {
+        execution_store: store.clone(),
+        ..Default::default()
+    };
+    let peer = ChildGuard(
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap(),
+    );
+    let caller = || launch::ProcessHandle::open(peer.0.id()).unwrap();
+    let target = ExecutionCutoffTarget {
+        sandbox_id: sandbox.to_string(),
+        execution_id: execution.to_string(),
+        operation_id: uuid::Uuid::now_v7().to_string(),
+        launch_digest: vec![3; 32],
+        daemon_id: uuid::Uuid::now_v7().to_string(),
+        dispatch_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let now = SystemTime::now();
+    let mut request = ArmExecutionCutoffRequest {
+        target: Some(target.clone()),
+        allow_vm_fence: false,
+        withdraw_at: Some((now + Duration::from_secs(50)).into()),
+        stop_by: Some((now + Duration::from_secs(60)).into()),
+    };
+    assert_eq!(
+        service
+            .arm_cutoff(request.clone(), caller())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(store.cutoffs().unwrap().is_empty());
+    request.allow_vm_fence = true;
+    let mut delayed = request.clone();
+    let early = delayed.target.as_mut().unwrap();
+    early.operation_id = uuid::Uuid::now_v7().to_string();
+    early.dispatch_id = uuid::Uuid::now_v7().to_string();
+    let early = early.clone();
+    let closed = service
+        .report_withdrawal(
+            pplx_space_node_runtime_core::proto::ReportExecutionWithdrawalRequest {
+                target: Some(early.clone()),
+                settlement_committed: false,
+                admission_closed: true,
+                tree_drained: true,
+            },
+            caller(),
+        )
+        .await
+        .unwrap();
+    assert!(closed.withdrawn_at.is_some() && closed.stop_by.is_none());
+    service
+        .arm_cutoff(delayed.clone(), caller())
+        .await
+        .unwrap_err();
+    let first = service.arm_cutoff(request.clone(), caller()).await.unwrap();
+    assert!(first.armed);
+    let capture = ExecutionCutoffTarget {
+        sandbox_id: target.sandbox_id.clone(),
+        execution_id: target.execution_id.clone(),
+        ..Default::default()
+    };
+    service.inspect_cutoff(capture.clone()).await.unwrap_err();
+    assert_eq!(
+        service.arm_cutoff(request.clone(), caller()).await.unwrap(),
+        first
+    );
+    request.stop_by = Some((now + Duration::from_secs(90)).into());
+    assert_eq!(
+        service
+            .arm_cutoff(request.clone(), caller())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::AlreadyExists
+    );
+    assert_eq!(service.inspect_cutoff(target.clone()).await.unwrap(), first);
+    service.require_unfenced(sandbox, execution).unwrap_err();
+    let restarted = RuntimeSupervisorService {
+        execution_store: store.clone(),
+        ..Default::default()
+    };
+    // Recover the record without scheduling a stop against host paths.
+    let [(id, recovered)] = store.cutoffs().unwrap().try_into().unwrap();
+    restarted.remember_cutoff(id, recovered, tokio::time::Instant::now(), true);
+    assert!(
+        !restarted
+            .inspect_cutoff(target.clone())
+            .await
+            .unwrap()
+            .armed
+    );
+    restarted.require_unfenced(sandbox, execution).unwrap_err();
+    restarted.require_unfenced(sandbox, successor).unwrap();
+    request.stop_by = first.stop_by;
+    use pplx_space_node_runtime_core::proto::ReportExecutionWithdrawalRequest;
+    let mut report = ReportExecutionWithdrawalRequest {
+        target: Some(target.clone()),
+        settlement_committed: false,
+        admission_closed: false,
+        tree_drained: true,
+    };
+    service
+        .report_withdrawal(report.clone(), caller())
+        .await
+        .unwrap_err();
+    report.admission_closed = true;
+    report.tree_drained = false;
+    service
+        .report_withdrawal(report.clone(), caller())
+        .await
+        .unwrap_err();
+    report.tree_drained = true;
+    restarted
+        .report_withdrawal(report.clone(), caller())
+        .await
+        .unwrap_err();
+    report.target.as_mut().unwrap().launch_digest[0] ^= 1;
+    service
+        .report_withdrawal(report.clone(), caller())
+        .await
+        .unwrap_err();
+    service.require_unfenced(sandbox, execution).unwrap_err();
+    report.target = Some(target.clone());
+    let done = service
+        .report_withdrawal(report.clone(), caller())
+        .await
+        .unwrap();
+    assert!(!done.armed && done.withdrawn_at.is_some() && done.stopped_at.is_none());
+    assert_eq!(
+        service.report_withdrawal(report, caller()).await.unwrap(),
+        done
+    );
+    service.require_unfenced(sandbox, execution).unwrap();
+    service.inspect_cutoff(capture).await.unwrap();
+    service
+        .arm_cutoff(request.clone(), caller())
+        .await
+        .unwrap_err();
+    let recovered = RuntimeSupervisorService {
+        execution_store: store.clone(),
+        ..Default::default()
+    };
+    recovered.recover_cutoffs().unwrap();
+    recovered.arm_cutoff(delayed, caller()).await.unwrap_err();
+    assert_eq!(
+        recovered.inspect_cutoff(early.clone()).await.unwrap(),
+        closed
+    );
+    recovered.require_unfenced(sandbox, execution).unwrap();
+    assert_eq!(recovered.inspect_cutoff(target).await.unwrap(), done);
+    restarted
+        .arm_cutoff(request.clone(), caller())
+        .await
+        .unwrap_err();
+    store.mark_stopped(sandbox, execution).unwrap();
+    recovered
+        .check_parsed_execution(sandbox, execution, None, true)
+        .await
+        .unwrap();
+    recovered
+        .check_parsed_execution(sandbox, execution, None, false)
+        .await
+        .unwrap_err();
+    store.write(sandbox, successor).unwrap();
+    recovered
+        .check_parsed_execution(sandbox, execution, None, true)
+        .await
+        .unwrap_err();
+    assert_eq!(recovered.inspect_cutoff(early).await.unwrap(), closed);
+    assert!(store.cutoffs().unwrap().is_empty());
+    let mut failed = RuntimeSupervisorService {
+        execution_store: store.clone(),
+        ..Default::default()
+    };
+    failed.execution_store.fail_cutoff_sync = true;
+    let target = request.target.as_mut().unwrap();
+    target.execution_id = successor.to_string();
+    let target = target.clone();
+    assert_eq!(
+        failed
+            .arm_cutoff(request.clone(), caller())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
+    );
+    assert_eq!(store.cutoffs().unwrap().len(), 1);
+    failed.require_unfenced(sandbox, successor).unwrap_err();
+    assert!(!failed.inspect_cutoff(target.clone()).await.unwrap().armed);
+    failed.arm_cutoff(request, caller()).await.unwrap_err();
+    failed.execution_store.fail_cutoff_sync = false;
+    failed
+        .retire_execution_owned(
+            pplx_space_node_runtime_core::proto::RetireExecutionRequest {
+                sandbox_id: sandbox.to_string(),
+                execution_id: successor.to_string(),
+            },
+            caller(),
+        )
+        .await
+        .unwrap();
+    assert!(store.read(sandbox).unwrap().is_none());
+    let stopped = recovered.inspect_cutoff(target.clone()).await.unwrap();
+    assert!(stopped.stopped_at.is_some() && !stopped.armed);
+    let operation = *uuid::Uuid::parse_str(&target.operation_id)
+        .unwrap()
+        .as_bytes();
+    assert!(
+        store
+            .cutoff(sandbox, successor, operation)
+            .unwrap()
+            .is_some()
+    );
+    let ack = ReportExecutionWithdrawalRequest {
+        target: Some(target.clone()),
+        settlement_committed: true,
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        recovered
+            .report_withdrawal(ack.clone(), caller())
+            .await
+            .unwrap();
+    }
+    assert!(
+        store
+            .cutoff(sandbox, successor, operation)
+            .unwrap()
+            .is_none()
+    );
+    let fresh = RuntimeSupervisorService {
+        execution_store: store,
+        ..Default::default()
+    };
+    for id in [successor, SandboxActivationAttemptId::new()] {
+        let result = fresh
+            .bind_execution_owned(
+                pplx_space_node_runtime_core::proto::BindExecutionRequest {
+                    sandbox_id: sandbox.to_string(),
+                    execution_id: id.to_string(),
+                    previous_id: None,
+                },
+                caller(),
+                fresh.runtime_lock(sandbox).write_owned().await,
+            )
+            .await;
+        if id == successor {
+            assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+            fresh
+                .retire_execution_owned(
+                    pplx_space_node_runtime_core::proto::RetireExecutionRequest {
+                        sandbox_id: sandbox.to_string(),
+                        execution_id: id.to_string(),
+                    },
+                    caller(),
+                )
+                .await
+                .unwrap();
+            assert!(fresh.execution_store.read(sandbox).unwrap().is_none());
+        } else {
+            result.unwrap();
+            fresh
+                .retire_execution_owned(
+                    pplx_space_node_runtime_core::proto::RetireExecutionRequest {
+                        sandbox_id: sandbox.to_string(),
+                        execution_id: id.to_string(),
+                    },
+                    caller(),
+                )
+                .await
+                .unwrap();
+            let restarted = RuntimeSupervisorService {
+                execution_store: fresh.execution_store.clone(),
+                ..Default::default()
+            };
+            let mut delayed = target.clone();
+            delayed.execution_id = id.to_string();
+            assert!(
+                restarted
+                    .inspect_cutoff(delayed)
+                    .await
+                    .unwrap()
+                    .stopped_at
+                    .is_some()
+            );
+            let error = restarted
+                .bind_execution_owned(
+                    pplx_space_node_runtime_core::proto::BindExecutionRequest {
+                        sandbox_id: sandbox.to_string(),
+                        execution_id: id.to_string(),
+                        previous_id: None,
+                    },
+                    caller(),
+                    restarted.runtime_lock(sandbox).write_owned().await,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        }
+    }
+}
+
 #[tokio::test]
 async fn retirement_failure_does_not_skip_locked_runtime_cleanup() {
     #[derive(Clone, Copy, Debug)]
@@ -492,14 +820,6 @@ fn incomplete_sidecar_launch_is_killed_and_reaped() -> Result<(), Box<dyn std::e
 #[test]
 fn completed_sidecar_launch_disarms_cleanup() -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::MetadataExt;
-    struct ChildGuard(std::process::Child);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let executable = "sleep";
     let mut child = ChildGuard(std::process::Command::new(executable).arg("30").spawn()?);
     let pid = child.0.id();

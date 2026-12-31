@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use pplx_space_disk_engine::lsmt_file::MAX_STAND_INS;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -18,7 +19,7 @@ use crate::job::{
     self, Built, JOB_FILE, JOB_TEMPORARY_FILE, Job, Stage, State, merged_file_name,
     merged_temporary_name,
 };
-use crate::pick::{Layer, PickError, Settings, pick_run};
+use crate::pick::{Layer, PickError, Settings, pick_run_where};
 use crate::ports::{
     BuildOutcome, BuildRequest, LayerIds, LeastGain, RegisterOutcome, RegistryOutcome, SourceLayer,
     UploadOutcome, UploadRequest,
@@ -43,6 +44,11 @@ pub struct ListLayer {
     pub file: Option<String>,
     /// Key of the layer in the store, if there is one.
     pub key: Option<String>,
+    /// The other ids that this layer answers to, as its file names them. Empty
+    /// for a layer that no merge made. A caller that adopts a merged layer
+    /// records here the `stands_for` of its build request: the newest id of
+    /// the run, then the ids that that layer answered to.
+    pub stands_for: Vec<Uuid>,
 }
 
 impl From<&ListLayer> for Layer {
@@ -753,7 +759,15 @@ impl VolumeMerge {
                 self.drop_job()?;
                 return Ok(Committed::HeldBack { mappings });
             }
-            (State::Planned, Outcome::Build(BuildOutcome::Failed { reason }))
+            (
+                State::Planned,
+                Outcome::Build(
+                    BuildOutcome::Failed { reason }
+                    | BuildOutcome::NoRoom { reason }
+                    | BuildOutcome::OutOfMemory { reason }
+                    | BuildOutcome::Unmergeable { reason },
+                ),
+            )
             | (State::Built { .. }, Outcome::Register(RegisterOutcome::Unreachable { reason }))
             | (State::Registered { .. }, Outcome::Upload(UploadOutcome::Unreachable { reason })) => {
                 return self.failed_try(job, reason);
@@ -943,7 +957,13 @@ impl VolumeMerge {
         }
         check_sources(list)?;
         let mut layers: Vec<Layer> = list.iter().map(Layer::from).collect();
-        let Some(run) = pick_run(&layers, &self.config.pick)? else {
+        // The merged layer answers to the newest layer of its run and to every
+        // id of that one.
+        let room = |newest: usize| {
+            list.get(newest)
+                .is_some_and(|layer| layer.stands_for.len() < MAX_STAND_INS)
+        };
+        let Some(run) = pick_run_where(&layers, &self.config.pick, room)? else {
             // Would the pick find a run if every layer had its proof?
             let unproven: Vec<Uuid> = layers
                 .iter()
@@ -953,7 +973,7 @@ impl VolumeMerge {
             for layer in &mut layers {
                 layer.unproven = false;
             }
-            let stopped: Vec<Uuid> = pick_run(&layers, &self.config.pick)?
+            let stopped: Vec<Uuid> = pick_run_where(&layers, &self.config.pick, room)?
                 .map(|run| run.ids)
                 .unwrap_or_default()
                 .into_iter()
@@ -991,6 +1011,8 @@ impl VolumeMerge {
     }
 
     fn build_request(&self, job: &Job, list: &[ListLayer], first: usize) -> BuildRequest {
+        let under = first.checked_sub(1).and_then(|under| list.get(under));
+        let newest = list.iter().skip(first).take(job.run.len()).next_back();
         BuildRequest {
             directory: self.directory.clone(),
             run: list
@@ -1000,7 +1022,7 @@ impl VolumeMerge {
                 .map(|layer| SourceLayer {
                     id: layer.id,
                     size: layer.size,
-                    mappings: layer.mappings,
+                    mappings: Some(layer.mappings),
                     digest: layer.digest.clone(),
                     file: layer.file.clone(),
                     key: layer.key.clone(),
@@ -1008,11 +1030,17 @@ impl VolumeMerge {
                 .collect(),
             merged: job.merged,
             file: merged_file_name(job.merged),
-            under: first
-                .checked_sub(1)
-                .and_then(|under| list.get(under))
-                .map(|layer| layer.id),
+            under: under.map(|layer| layer.id),
+            under_stands_for: under.map_or_else(Vec::new, |layer| layer.stands_for.clone()),
+            // The merged layer answers for the newest layer of the run, and for
+            // every id that that layer answered to.
+            stands_for: newest.map_or_else(Vec::new, |layer| {
+                std::iter::once(layer.id)
+                    .chain(layer.stands_for.iter().copied())
+                    .collect()
+            }),
             least_gain: self.least_gain(list, first, job.run.len()),
+            name_by_piece_list: false,
         }
     }
 

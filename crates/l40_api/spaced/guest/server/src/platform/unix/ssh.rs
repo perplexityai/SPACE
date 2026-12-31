@@ -28,11 +28,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nix::unistd::{Pid, User};
+use nix::unistd::User;
 use pplx_space_guest_process::GuestUserName;
 use pplx_space_pty::{PtyIo, configure_child_pty, open_pty_pair, set_winsize};
 use pplx_space_spaced_guest_execution::{
-    AttachedCommand, AttachedProgram, ExecutionService, WorkerExecutable,
+    AttachedChild, AttachedCommand, AttachedProgram, ExecutionService, WorkerExecutable,
 };
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     SshAccessConfig, SshAccessState, SshRelayFrame,
@@ -42,7 +42,6 @@ use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Handle, Msg, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -616,19 +615,21 @@ impl SshSessionHandler {
         };
         // SFTP is a binary protocol, so a terminal requested for it is ignored.
         let is_worker = matches!(program, AttachedProgram::Worker { .. });
-        let started = prepared.and_then(|command| match pending.pty {
-            Some(pty_spec) if !is_worker => {
+        let started = match (prepared, pending.pty) {
+            (Err(error), _) => Err(error),
+            (Ok(command), Some(pty_spec)) if !is_worker => {
                 self.spawn_pty_command(channel, command, pty_spec, handle)
+                    .await
             }
-            _ => self.spawn_pipe_command(channel, command, handle),
-        });
+            (Ok(command), _) => self.spawn_pipe_command(channel, command, handle).await,
+        };
         if let Err(error) = &started {
             tracing::warn!(%error, requested = event, "failed to start SSH channel program");
         }
         started.is_ok()
     }
 
-    fn spawn_pty_command(
+    async fn spawn_pty_command(
         &mut self,
         channel_id: ChannelId,
         mut attached: AttachedCommand,
@@ -645,7 +646,6 @@ impl SshSessionHandler {
         };
         let (master_fd, slave_fd) =
             open_pty_pair(&winsize).map_err(|err| format!("failed to open PTY pair: {err}"))?;
-        let slave_raw = slave_fd.as_raw_fd();
         // Before the spawn, so a failure here leaves no program behind.
         let master_dup = master_fd
             .try_clone()
@@ -655,10 +655,9 @@ impl SshSessionHandler {
         let pty_master = Arc::new(master_fd);
 
         let setup_pty = move || {
-            // SAFETY: `slave_raw` is an open PTY slave fd owned by the parent
-            // until after `spawn()` returns, and `configure_child_pty` calls
+            // SAFETY: the hook owns the slave through spawn. The child calls
             // only async-signal-safe syscalls (`setsid`, `ioctl(TIOCSCTTY)`, `dup2`).
-            unsafe { configure_child_pty(slave_raw) }
+            unsafe { configure_child_pty(slave_fd.as_raw_fd()) }
         };
         // SAFETY: `pre_exec` runs `setup_pty` between `fork` and `exec` in the
         // child process.
@@ -668,13 +667,8 @@ impl SshSessionHandler {
 
         let mut child = attached
             .spawn()
+            .await
             .map_err(|err| format!("failed to spawn PTY command: {err}"))?;
-        drop(slave_fd);
-
-        let child_pid = child
-            .id()
-            .ok_or_else(|| "spawned PTY child exited before PID was read".to_string())?;
-        let child_pgid = Pid::from_raw(child_pid as i32);
 
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(64);
         let cancel = self.session_cancel.child_token();
@@ -701,7 +695,7 @@ impl SshSessionHandler {
                 // The last open handle to the terminal: closing it hangs up.
                 drop(pty_reader);
             }
-            let exit_code = wait_unless_revoked(&mut child, child_pgid, &revoked).await;
+            let exit_code = wait_unless_revoked(&mut child, &revoked).await;
             active_channels.retire(channel_id);
             let _ = read_handle.exit_status_request(channel_id, exit_code).await;
             let _ = read_handle.eof(channel_id).await;
@@ -717,7 +711,7 @@ impl SshSessionHandler {
         Ok(())
     }
 
-    fn spawn_pipe_command(
+    async fn spawn_pipe_command(
         &mut self,
         channel_id: ChannelId,
         mut attached: AttachedCommand,
@@ -740,11 +734,8 @@ impl SshSessionHandler {
 
         let mut child = attached
             .spawn()
+            .await
             .map_err(|err| format!("failed to spawn command: {err}"))?;
-        let child_pid = child
-            .id()
-            .ok_or_else(|| "spawned child exited before PID was read".to_string())?;
-        let child_pgid = Pid::from_raw(child_pid as i32);
 
         let mut child_stdin = child.stdin.take();
         let mut child_stdout = child.stdout.take();
@@ -792,7 +783,7 @@ impl SshSessionHandler {
                 .await;
             drop((child_stdout, child_stderr));
 
-            let exit_code = wait_unless_revoked(&mut child, child_pgid, &revoked).await;
+            let exit_code = wait_unless_revoked(&mut child, &revoked).await;
             active_channels.retire(channel_id);
             let _ = handle.exit_status_request(channel_id, exit_code).await;
             let _ = handle.eof(channel_id).await;
@@ -1235,11 +1226,11 @@ impl russh::server::Handler for SshSessionHandler {
 /// The program's exit code. When SSH is disabled, first kills everything in its
 /// process group. That comes before reaping the program, which keeps the group's
 /// ID from being reused.
-async fn wait_unless_revoked(child: &mut Child, pgid: Pid, revoked: &CancellationToken) -> u32 {
+async fn wait_unless_revoked(child: &mut AttachedChild, revoked: &CancellationToken) -> u32 {
     let exited = tokio::select! {
         biased;
         () = revoked.cancelled() => {
-            let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+            child.kill();
             child.wait().await
         }
         exited = child.wait() => exited,

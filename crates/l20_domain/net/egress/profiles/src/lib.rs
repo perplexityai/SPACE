@@ -54,7 +54,7 @@ impl EgressProfileSelection {
 struct ProfileName(String);
 
 #[derive(Debug, thiserror::Error)]
-#[error("profile names must contain only lowercase letters, digits, and hyphens")]
+#[error("profile names must contain 1 to 255 lowercase letters, digits, or hyphens")]
 pub struct InvalidProfileName;
 
 impl TryFrom<String> for ProfileName {
@@ -62,6 +62,7 @@ impl TryFrom<String> for ProfileName {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if value.is_empty()
+            || value.len() > 255
             || !value
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
@@ -72,12 +73,18 @@ impl TryFrom<String> for ProfileName {
     }
 }
 
+#[test]
+fn profile_index_keys_are_bounded() {
+    ProfileName::try_from("a".repeat(255)).unwrap();
+    ProfileName::try_from("a".repeat(256)).unwrap_err();
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EgressProfile {
     #[serde(default)]
     default: bool,
-    allow: Vec<EgressDestinationV1>,
+    allow: Vec<EgressAllowV1>,
     #[serde(default)]
     tls_interception_exemptions: Vec<EgressDestinationV1>,
 }
@@ -96,24 +103,19 @@ impl<'de> Deserialize<'de> for EgressProfiles {
             fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                 let mut profiles = BTreeMap::new();
                 while let Some((name, profile)) = map.next_entry::<ProfileName, EgressProfile>()? {
-                    if profile.allow.is_empty() {
-                        return Err(de::Error::custom("profile allow must not be empty"));
+                    if profile.allow.is_empty() && !profile.tls_interception_exemptions.is_empty() {
+                        return Err(de::Error::custom("withdrawn profile cannot exempt TLS"));
                     }
-                    if profile
-                        .allow
+                    if profile.allow.iter().any(|rule| {
+                        matches!(rule.destination(), EgressDestinationV1::WildcardDomain(_))
+                            && rule.ports().is_empty()
+                    }) || profile
+                        .tls_interception_exemptions
                         .iter()
-                        .chain(&profile.tls_interception_exemptions)
-                        .any(|d| {
-                            !matches!(
-                                d,
-                                EgressDestinationV1::Ip(_)
-                                    | EgressDestinationV1::Cidr(_)
-                                    | EgressDestinationV1::Domain(_)
-                            )
-                        })
+                        .any(|d| matches!(d, EgressDestinationV1::WildcardDomain(_)))
                     {
                         return Err(de::Error::custom(
-                            "profiles accept only IP, CIDR, and exact domain destinations",
+                            "wildcards require bounded allow ports and cannot exempt TLS",
                         ));
                     }
                     if profiles.insert(name, profile).is_some() {
@@ -155,6 +157,18 @@ pub struct UnconfiguredSavedProfile(pub String);
 pub struct NoTemplatePolicy;
 
 impl EgressProfiles {
+    /// Stable per-source fingerprints shared by refresh and activation.
+    pub fn revisions(&self) -> Result<BTreeMap<String, String>, serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        self.0
+            .iter()
+            .map(|(name, profile)| {
+                let bytes = serde_json::to_value(profile)?.to_string();
+                Ok((name.0.clone(), hex::encode(Sha256::digest(bytes))))
+            })
+            .collect()
+    }
+
     /// Profiles from the [`ENV_VAR`] lookup result; none when it is unset.
     pub fn from_environment(
         value: Result<String, std::env::VarError>,
@@ -264,8 +278,23 @@ impl EgressProfiles {
         Ok(tokens)
     }
 
-    /// The definitions of a saved selection's names. Fails on the first name
-    /// this process has no definition for.
+    /// Refresh keeps missing names bound but grants only configured contributions.
+    pub fn available(&self, selection: &EgressProfileSelection) -> Self {
+        Self(
+            selection
+                .names
+                .iter()
+                .filter_map(|name| {
+                    self.0
+                        .get_key_value(name)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                })
+                .collect(),
+        )
+    }
+
+    /// An explicit empty allow list withdraws the contribution without losing
+    /// its saved binding. A missing definition is not evidence of withdrawal.
     pub fn resolve(
         &self,
         selection: &EgressProfileSelection,
@@ -295,8 +324,11 @@ impl EgressProfiles {
         let mut policy = base.clone();
         for profile in self.0.values() {
             for destination in &profile.allow {
-                if !policy.egress.allow.iter().any(|allow| allow == destination) {
-                    policy.egress.allow.push(destination.clone().into());
+                if !policy.egress.allow.contains(destination)
+                    && (destination.ports().is_empty()
+                        || policy.default_action() == EgressDefaultAction::Deny)
+                {
+                    policy.egress.allow.push(destination.clone());
                 }
             }
             for destination in &profile.tls_interception_exemptions {
@@ -306,7 +338,9 @@ impl EgressProfiles {
             }
         }
         // Template policies bypass ECW translation; profile hostnames still need DNS.
-        if !self.0.is_empty() && policy.default_action() == EgressDefaultAction::Deny {
+        if self.0.values().any(|profile| !profile.allow.is_empty())
+            && policy.default_action() == EgressDefaultAction::Deny
+        {
             policy.egress.allow = dns_resolver_allows(policy.egress.allow);
         }
         policy
@@ -318,7 +352,7 @@ impl EgressProfiles {
         template: Option<&NetworkPolicyV1>,
         dns_resolver_allows: fn(Vec<EgressAllowV1>) -> Vec<EgressAllowV1>,
     ) -> Result<Option<NetworkPolicyV1>, NoTemplatePolicy> {
-        if self.0.is_empty() {
+        if self.0.values().all(|profile| profile.allow.is_empty()) {
             return Ok(policy);
         }
         // An explicit tenant replacement takes precedence over the template base.

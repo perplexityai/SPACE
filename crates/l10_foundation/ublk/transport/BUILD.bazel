@@ -107,6 +107,7 @@ space_rust_test(
         "src/linux_cap.rs",
         "src/linux_cap/added_tests.rs",
         "src/linux_cap/tests.rs",
+        "src/log_order_tests.rs",
         "src/probe.rs",
         "src/queue.rs",
         "src/queue/ring.rs",

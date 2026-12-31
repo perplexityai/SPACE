@@ -116,6 +116,7 @@ fn node_execution_cleanup_acknowledgements_are_retryable_and_fenced() {
     assert!(first.previous().is_none(), "staging was never allocated");
     assert!(acknowledge_node_cleanup(&conn, &id, first, Some(first.current())).unwrap());
     let second = activate();
+    assert!(second.current() > first.current());
     assert_eq!(second.previous(), Some(first.current()));
     assert!(!acknowledge_node_cleanup(&conn, &id, first, None).unwrap());
     // Allocate never reached the receiver: retained cleanup acknowledges the
@@ -128,6 +129,7 @@ fn node_execution_cleanup_acknowledgements_are_retryable_and_fenced() {
     assert_eq!(retry.current(), third.current());
     assert!(acknowledge_node_cleanup(&conn, &id, retry, None).unwrap());
     let fourth = activate();
+    assert!(fourth.current() > third.current());
     assert!(
         fourth.previous().is_none(),
         "retired authority cannot authorize a new binding"
@@ -558,6 +560,7 @@ fn quarantine_recovery_candidates_follow_the_complete_reason_policy() {
         SandboxQuarantineReasonCode::Unspecified,
         SandboxQuarantineReasonCode::RuntimeProbeInconsistent,
         SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed,
+        SandboxQuarantineReasonCode::VolumeSealFailed,
         SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
         SandboxQuarantineReasonCode::CreateInterrupted,
         SandboxQuarantineReasonCode::ColdActivationInterrupted,

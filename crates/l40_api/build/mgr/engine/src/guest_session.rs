@@ -201,7 +201,15 @@ impl GuestSession {
                 "process start",
                 &cleanup_process_id,
                 || client.start_process_stream_with_options(options),
-                |id| client.connect_process_stream_with_cursor(id, None, Some(0), false),
+                |id| {
+                    client.connect_process(
+                        pplx_space_spaced_host_client::proto::ConnectProcessRequest {
+                            process_id: id,
+                            output_cursor: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                },
             )
             .await?;
 
@@ -320,7 +328,15 @@ impl GuestSession {
                 "copy process start",
                 &cleanup_process_id,
                 || client.start_process_stream_with_options(options),
-                |id| client.connect_process_stream_with_cursor(id, None, Some(0), false),
+                |id| {
+                    client.connect_process(
+                        pplx_space_spaced_host_client::proto::ConnectProcessRequest {
+                            process_id: id,
+                            output_cursor: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                },
             )
             .await?;
 

@@ -2,6 +2,17 @@ use super::*;
 
 #[tonic::async_trait]
 impl Process for SpacedGuestService {
+    async fn close_dispatch(
+        &self,
+        request: Request<pplx_space_spaced_guest_protocol::proto::operations::ProcessDispatch>,
+    ) -> Result<
+        tonic::Response<pplx_space_spaced_guest_protocol::proto::operations::DispatchClosure>,
+        Status,
+    > {
+        self.require_ready()?;
+        self.inner.execution.close_dispatch(request).await
+    }
+
     type StartStream = <ExecutionService as Process>::StartStream;
     type ConnectProcessStream = <ExecutionService as Process>::ConnectProcessStream;
     type ListProcessesStream = <ExecutionService as Process>::ListProcessesStream;

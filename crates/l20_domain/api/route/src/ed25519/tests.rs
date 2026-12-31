@@ -56,6 +56,88 @@ fn signed_token_for_json(
 }
 
 #[test]
+fn guarded_attach_is_bound_to_actor_scope_epoch_and_token() {
+    let authority = SpaceApiRouteEd25519Authority {
+        issuer: issuer("cluster-api"),
+        cluster_id: ClusterId::parse("testing").unwrap(),
+        signer: signer(),
+    };
+    let resolver = signer();
+    let key = URL_SAFE_NO_PAD.encode(resolver.key_pair.public_key().as_ref());
+    for purpose in ["approved-read", "approved-launch"] {
+        let payload = URL_SAFE_NO_PAD.encode(b"{}");
+        let message = format!("space/{purpose}/v1.testing.{payload}");
+        let signature = resolver.key_pair.sign(message.as_bytes());
+        let proof = format!("{payload}.{}", URL_SAFE_NO_PAD.encode(signature.as_ref()));
+        assert_eq!(
+            authority.approved_read(key.clone(), &proof).is_some(),
+            purpose == "approved-read"
+        );
+        assert_eq!(
+            authority.approved_launch(key.clone(), &proof).is_some(),
+            purpose == "approved-launch"
+        );
+    }
+    let binding = GuardedAttach {
+        actor: "alice",
+        org: "example",
+        sandbox: "box",
+        session: "process",
+        epoch: 2,
+        org_epoch: 4,
+        scope: "process:connect",
+        token_hash: "token-a",
+    };
+    let proof = authority.attest_attach(&binding).unwrap();
+    assert!(authority.verifies_attach(&binding, proof.as_bytes()));
+    let raw = URL_SAFE_NO_PAD.decode(&proof).unwrap();
+    let expiry = u64::from_be_bytes(raw[..8].try_into().unwrap());
+    let earliest = expiry
+        - SpaceApiRouteEd25519Authority::ATTACH_TTL
+        - DEFAULT_SPACE_API_ROUTE_ED25519_CLOCK_SKEW_SECS;
+    for (now, valid) in [
+        (earliest - 1, false),
+        (earliest, true),
+        (expiry - 1, true),
+        (expiry, false),
+    ] {
+        assert_eq!(
+            authority.verifies_attach_at(&binding, proof.as_bytes(), now),
+            valid
+        );
+    }
+    assert!(!authority.verifies_attach(&binding, b""));
+    for changed in [
+        GuardedAttach {
+            actor: "bob",
+            ..binding
+        },
+        GuardedAttach {
+            org_epoch: 5,
+            ..binding
+        },
+        GuardedAttach {
+            epoch: 3,
+            ..binding
+        },
+        GuardedAttach {
+            scope: "terminal:connect",
+            ..binding
+        },
+        GuardedAttach {
+            token_hash: "token-b",
+            ..binding
+        },
+        GuardedAttach {
+            session: "other",
+            ..binding
+        },
+    ] {
+        assert!(!authority.verifies_attach(&changed, proof.as_bytes()));
+    }
+}
+
+#[test]
 fn ed25519_token_round_trips_and_is_redacted() {
     let signer = signer();
     let claims = SpaceApiRouteEd25519Claims::service_port_ingress(

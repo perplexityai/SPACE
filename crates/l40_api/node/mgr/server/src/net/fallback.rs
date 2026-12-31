@@ -186,6 +186,10 @@ pub fn clear_tproxy_policy_routing(ns: &str, mark: u32, table: u32) -> Result<()
     run_in_ns(ns, "ip", &["route", "flush", "table", &table])
 }
 
+pub fn flush_conntrack(ns: &str) -> Result<(), String> {
+    run_in_ns(ns, "conntrack", &["-F"])
+}
+
 pub fn flush_neighbours(ns: &str) -> Result<(), String> {
     run_in_ns(ns, "ip", &["neigh", "flush", "all"])
 }

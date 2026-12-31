@@ -11,6 +11,8 @@ mod carried_file;
 #[cfg(target_os = "linux")]
 mod carried_readonly;
 mod carried_readwrite;
+#[cfg(target_os = "linux")]
+mod merge_proof;
 mod port_digest;
 mod port_file;
 #[cfg(target_os = "linux")]

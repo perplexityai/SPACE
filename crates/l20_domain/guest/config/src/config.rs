@@ -484,12 +484,18 @@ pub struct GuestConfigV1 {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub access: Option<GuestAccessConfigV1>,
-    /// Create-only sandbox ceiling. Never inherited from a template.
+    /// Ordinary sandbox authority. Never inherited from a template.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub confinement: Option<SandboxConfinement>,
+    /// Optional create-only ceiling. Omission fixes authority at the normal profile.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub maximum_confinement: Option<SandboxConfinement>,
     #[cfg(feature = "serde")]
     #[serde(
         flatten,
@@ -502,7 +508,7 @@ pub struct GuestConfigV1 {
 /// Absolute guest paths. The current Linux adapter accepts slash-separated
 /// paths only. Read access never implies execution. An empty profile grants
 /// nothing through the checked interfaces.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct SandboxConfinement {
@@ -514,6 +520,25 @@ pub struct SandboxConfinement {
 }
 
 impl SandboxConfinement {
+    /// A live edit can drop entries or demote a writable anchor. Only the
+    /// guest can prove object identity, so no prefix substitutions here.
+    pub fn narrows(&self, old: &Self) -> bool {
+        use crate::registry::ConfinementLevel::ProcessTree;
+        self.minimum_level == ProcessTree
+            && old.minimum_level == ProcessTree
+            && self.is_valid()
+            && self
+                .read_only
+                .iter()
+                .all(|p| old.read_only.contains(p) || old.read_write.contains(p))
+            && self.read_write.iter().all(|p| old.read_write.contains(p))
+            && self.execute.iter().all(|p| old.execute.contains(p))
+            && self
+                .execute_roots
+                .iter()
+                .all(|p| old.execute_roots.contains(p))
+    }
+
     /// Bound the projected ConfigureGuest payload before persisting intent.
     /// Each path needs a one-byte field tag and at most two length bytes.
     pub fn is_valid(&self) -> bool {
@@ -560,14 +585,57 @@ impl GuestConfigV1 {
     /// An unreadable stored ceiling still excludes access changes and forks.
     pub fn has_confinement(&self) -> bool {
         #[cfg(feature = "serde")]
-        if self.extra.contains_key("confinement") {
+        if self.extra.contains_key("confinement") || self.extra.contains_key("maximum_confinement")
+        {
             return true;
         }
-        self.confinement.is_some()
+        self.confinement.is_some() || self.maximum_confinement.is_some()
+    }
+
+    /// The approval names one exact executable. The ceiling bounds that
+    /// choice; it does not select an executable on the caller's behalf.
+    pub fn eligible_launch(&self, executable: &str) -> bool {
+        use pplx_space_policy_decision::{Decision, Evidence};
+        let (Some(normal), Some(maximum)) = (&self.confinement, &self.maximum_confinement) else {
+            return false;
+        };
+        let gap = if !self.valid_confinement()
+            || !normal.execute_roots.is_empty()
+            || !maximum.execute_roots.is_empty()
+            || normal.execute.iter().any(|p| p == executable)
+            || !maximum.execute.iter().any(|p| p == executable)
+            || maximum
+                .execute
+                .iter()
+                .filter(|p| !normal.execute.contains(p))
+                .count()
+                > 16
+        {
+            Evidence::Prohibited(())
+        } else {
+            Evidence::Missing
+        };
+        gap.supplement(Evidence::Permitted).decision() == Decision::Allow
+    }
+
+    pub fn valid_confinement(&self) -> bool {
+        use crate::registry::ConfinementLevel::ProcessTree;
+        #[cfg(feature = "serde")]
+        if self.extra.contains_key("maximum_confinement") {
+            return false;
+        }
+        self.confinement.as_ref().is_some_and(|normal| {
+            normal.is_valid()
+                && self.maximum_confinement.as_ref().is_none_or(|maximum| {
+                    normal.minimum_level == ProcessTree
+                        && maximum.minimum_level == ProcessTree
+                        && maximum.is_valid()
+                })
+        })
     }
 
     pub fn is_empty(&self) -> bool {
-        if self.confinement.is_some() {
+        if self.has_confinement() {
             return false;
         }
         #[cfg(feature = "serde")]
@@ -596,20 +664,13 @@ impl GuestConfigV1 {
         &self,
         now: OffsetDateTime,
     ) -> Option<PrivilegeElevation> {
-        // Legacy overrides can predate the disabled settings pinned at create.
-        if self.has_confinement() {
-            return Some(PrivilegeElevation::Disabled);
-        }
-        let value = self.privilege_elevation()?;
-        if value == PrivilegeElevation::Enabled
-            && self
-                .privilege_elevation_expires_at()
-                .is_some_and(|exp| exp <= now)
-        {
-            Some(PrivilegeElevation::Disabled)
-        } else {
-            Some(value)
-        }
+        pplx_space_policy_decision::replacement(
+            self.privilege_elevation(),
+            PrivilegeElevation::Disabled,
+            self.has_confinement(),
+            self.privilege_elevation_expires_at(),
+            now,
+        )
     }
 
     /// Effective `privilege_elevation` at `OffsetDateTime::now_utc()`.
@@ -637,16 +698,13 @@ impl GuestConfigV1 {
     /// Effective `ssh` policy at `now`, treating an expired `Enabled` grant as
     /// `Disabled` even before the sweeper writes back.
     pub fn effective_ssh_at(&self, now: OffsetDateTime) -> Option<SshAccessPolicy> {
-        if self.has_confinement() {
-            return Some(SshAccessPolicy::disabled());
-        }
-        let value = self.ssh()?;
-        if value.state == SshAccess::Enabled && self.ssh_expires_at().is_some_and(|exp| exp <= now)
-        {
-            Some(SshAccessPolicy::disabled())
-        } else {
-            Some(value)
-        }
+        pplx_space_policy_decision::replacement(
+            self.ssh(),
+            SshAccessPolicy::disabled(),
+            self.has_confinement(),
+            self.ssh_expires_at(),
+            now,
+        )
     }
 
     /// Effective `ssh` policy at `OffsetDateTime::now_utc()`.
@@ -736,6 +794,9 @@ impl GuestConfigV1 {
     /// caller specifies a finite `timeout` or explicitly passes
     /// [`EscalationTimeout::None`].
     pub fn apply_patch_at(&mut self, patch: GuestConfigPatch, now: OffsetDateTime) {
+        if let Some(profile) = patch.confinement {
+            self.confinement = Some(profile);
+        }
         if let Some(access_patch) = patch.access {
             let access = self.access.get_or_insert_with(GuestAccessConfigV1::default);
             if let Some(elevation_patch) = access_patch.privilege_elevation {
@@ -799,9 +860,11 @@ impl TryFrom<serde_json::Value> for StoredGuestConfigV1 {
     type Error = serde_json::Error;
 
     fn try_from(mut document: serde_json::Value) -> Result<Self, Self::Error> {
-        let profile = document
-            .as_object_mut()
-            .and_then(|fields| fields.remove("confinement"));
+        let [normal, maximum] = ["confinement", "maximum_confinement"].map(|key| {
+            document
+                .as_object_mut()
+                .and_then(|fields| fields.remove(key))
+        });
         let mut config = if let Ok(mut config) = GuestConfigV1::deserialize(&document) {
             // Longer than the 15 digits that the store's queries accept.
             config
@@ -818,11 +881,19 @@ impl TryFrom<serde_json::Value> for StoredGuestConfigV1 {
             }
             serde_json::from_value(document)?
         };
-        if let Some(raw) = profile {
+        for (key, raw, destination) in [
+            ("confinement", normal, &mut config.confinement),
+            (
+                "maximum_confinement",
+                maximum,
+                &mut config.maximum_confinement,
+            ),
+        ] {
+            let Some(raw) = raw else { continue };
             match Option::<SandboxConfinement>::deserialize(&raw) {
-                Ok(profile) => config.confinement = profile,
+                Ok(profile) => *destination = profile,
                 Err(_) => {
-                    config.extra.insert("confinement".into(), raw);
+                    config.extra.insert(key.into(), raw);
                 }
             }
         }
@@ -873,6 +944,11 @@ pub struct GuestAccessConfigPatch {
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct GuestConfigPatch {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub confinement: Option<SandboxConfinement>,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")

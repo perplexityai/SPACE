@@ -183,8 +183,8 @@ fn serve<S: Submit, T: UVMUblkTarget>(
     if ender.ends(runtime, limit) {
         report.end(Ok(end));
     } else {
-        tracing::error!(?end, "the slots ended and work of the target still runs");
         report.end(Err(QueueWorkError::EndNotKnown));
+        tracing::error!(?end, "the slots ended and work of the target still runs");
     }
 }
 

@@ -14,6 +14,7 @@ load(
     _sh_test = "sh_test",
 )
 load("@with_cfg.bzl", "with_cfg")
+load("//bazel:rust_lint.bzl", "rust_lint_checks")
 load("//bazel/core:version.bzl", "WORKSPACE_VERSION")
 
 _REPO_ROOT = Label("//:Cargo.toml").workspace_root
@@ -1030,6 +1031,52 @@ def space_rust_path_test(name, test, path_tools, args, env = None, **kwargs):
         **kwargs
     )
 
+def _sharded_rust_test(name, tags, kwargs):
+    """Shards a standalone Rust test through the wrapper service tests use.
+
+    rules_rust's experimental_enable_sharding is not used: it passes `--exact`,
+    which also makes every `--skip` exact, so a skipped module prefix would run,
+    and it passes when listing the tests fails. For run_privileged_test, use the
+    raw `_<name>_raw` binary.
+    """
+    if any([tag.startswith("privileged-") for tag in tags]) or (native.package_name(), name) in _ISOLATED_FEATURE_VARIANTS:
+        fail("shard_count is not supported on privileged or feature-variant Rust tests: " + name)
+    if not _DEV_TEST_RULES_ENABLED:
+        return
+    raw_name = "_" + name + "_raw"
+    raw_kwargs = dict(kwargs)
+    runner_kwargs = {
+        attr: raw_kwargs.pop(attr)
+        for attr in ("env_inherit", "exec_properties", "flaky", "shard_count", "visibility")
+        if attr in raw_kwargs
+    }
+    for attr in ("size", "target_compatible_with", "timeout"):
+        if attr in kwargs:
+            runner_kwargs[attr] = kwargs[attr]
+
+    # Keep direct runs of the raw target local; .bazelrc drops the tag from compile actions.
+    raw_kwargs["tags"] = _raw_test_binary_tags(tags) + [tag for tag in tags if tag == "no-remote-exec"]
+    _space_rust_test(name = raw_name, visibility = ["//visibility:private"], **raw_kwargs)
+    rust_lint_checks(
+        name = name + "_lint",
+        testonly = True,
+        target = ":" + raw_name,
+        visibility = ["//visibility:private"],
+    )
+    extra_env_inherit = _extra_env_inherit(tags)
+    if extra_env_inherit:
+        runner_kwargs["env_inherit"] = _merge_env_inherit(runner_kwargs.get("env_inherit"), extra_env_inherit)
+    _sh_test(
+        name = name,
+        srcs = ["//bazel/itest:service_test_wrapper.sh"],
+        args = ["$(rlocationpath :%s)" % raw_name] + list(kwargs.get("args") or []),
+        data = [":" + raw_name],
+        env = _prefix_manifest_dir(kwargs.get("env")),
+        tags = tags,
+        deps = ["@rules_shell//shell/runfiles"],
+        **runner_kwargs
+    )
+
 def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), nonroot_flaky = False, doc_test_flags = [], variant_doc_test_visibility = {}, doc_test_deps = None, doc_test_extra_deps = None, test_hooks_binary = None, privileged_filters = (), path_tools = (), **kwargs):
     """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
 
@@ -1134,6 +1181,9 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
     if is_priv_rbe and "private-cgroup-ns" in tags:
         _private_cgroup_ns_rust_test(name, **kwargs)
         _nonroot_test(name, ":_" + name + "_raw", kwargs, companion)
+        return
+    if kwargs.get("shard_count"):
+        _sharded_rust_test(name, tags, kwargs)
         return
     if is_priv_btrfs or is_priv_rbe:
         _nonroot_test(name, ":" + name, kwargs, companion)

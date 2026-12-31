@@ -383,6 +383,11 @@ impl BridgeGuestMeta for SpacedGuestService {
         #[cfg(not(target_os = "linux"))]
         let managed = false;
         let installing = config.confinement.is_some();
+        if !installing && config.maximum_confinement.is_some() {
+            return Err(Status::invalid_argument(
+                "maximum requires a normal profile",
+            ));
+        }
         if installing && !managed {
             return Err(Status::failed_precondition(
                 "guest confinement mode mismatch",
@@ -425,6 +430,7 @@ impl BridgeGuestMeta for SpacedGuestService {
                 if let Some(profile) = config.confinement {
                     execution.install_confinement(
                         profile,
+                        config.maximum_confinement,
                         request.generation,
                         service_generation,
                     )?;
@@ -455,7 +461,7 @@ impl BridgeGuestMeta for SpacedGuestService {
         Ok(Response::new(ConfigureGuestResponse {
             #[cfg(target_os = "linux")]
             confinement: if installing {
-                self.inner.execution.confinement_ack()
+                self.inner.execution.confinement_ack()?
             } else {
                 None
             },

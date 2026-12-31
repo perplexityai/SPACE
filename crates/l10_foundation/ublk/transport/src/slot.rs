@@ -123,7 +123,9 @@ impl<T: UVMUblkTarget> DeviceTarget<T> {
     ) -> (i32, Option<String>) {
         let op = UblkDescOperation::of(&io_desc);
         if matches!(op, Ok(UblkDescOperation::Read)) {
-            return self.result_of_call(qid, tag, io_desc, buf).await;
+            let (result, panic, refused) = self.result_of_call(qid, tag, io_desc, buf).await;
+            log_refused(qid, tag, &io_desc, refused);
+            return (result, panic);
         }
         // Read before a call of the target, which can panic.
         let lock = self.tgt.write_guard().lock();
@@ -134,7 +136,7 @@ impl<T: UVMUblkTarget> DeviceTarget<T> {
         } else {
             None
         };
-        let answer = match turn {
+        let (result, panic, refused) = match turn {
             None => {
                 let answer = self.result_of_call(qid, tag, io_desc, buf).await;
                 // With no lock there is no write file to lose a write of.
@@ -148,30 +150,33 @@ impl<T: UVMUblkTarget> DeviceTarget<T> {
                 running.end(answer.0 >= 0);
                 answer
             }
-            Some(Turn::Done) if !self.panicked.load(Ordering::SeqCst) => (0, None),
-            Some(Turn::Done | Turn::Failed) => (-libc::EIO, None),
+            Some(Turn::Done) if !self.panicked.load(Ordering::SeqCst) => (0, None, None),
+            Some(Turn::Done | Turn::Failed) => (-libc::EIO, None, None),
         };
-        if answer.0 < 0
+        // After the failed flush is recorded: a subscriber can block.
+        log_refused(qid, tag, &io_desc, refused);
+        if result < 0
             && let Some(lock) = lock
         {
             lock.flush_hook_over().await;
         }
-        answer
+        (result, panic)
     }
 
     /// The result to commit for one request, and the message of the panic if
     /// the target panicked in this call. A write or a flush that failed is
     /// `EIO`, whatever number the target gave, and so is a read or a write of
-    /// another size than asked.
+    /// another size than asked. Last, the number of the target when it was
+    /// [`refused`], for [`log_refused`].
     async fn result_of_call(
         &self,
         qid: u16,
         tag: u16,
         io_desc: ublk_sys::ublksrv_io_desc,
         buf: &mut IOBuffer,
-    ) -> (i32, Option<String>) {
+    ) -> (i32, Option<String>, Option<i32>) {
         if self.panicked.load(Ordering::SeqCst) {
-            return (-libc::EIO, None);
+            return (-libc::EIO, None, None);
         }
         let mut call = pin!(async {
             // For a panic in the call that makes the future.
@@ -190,22 +195,19 @@ impl<T: UVMUblkTarget> DeviceTarget<T> {
         .await;
         match done {
             // A panic elsewhere while this call ran: its success is not trusted.
-            Ok(_) if self.panicked.load(Ordering::SeqCst) => (-libc::EIO, None),
-            Ok(result) => (committed(qid, tag, &io_desc, result), None),
+            Ok(_) if self.panicked.load(Ordering::SeqCst) => (-libc::EIO, None, None),
+            Ok(result) if refused(&io_desc, result) => (-libc::EIO, None, Some(result)),
+            Ok(result) => (result, None, None),
             Err(message) => {
                 self.panicked.store(true, Ordering::SeqCst);
-                tracing::error!(
-                    qid,
-                    tag,
-                    "the target panicked: the device fails each request"
-                );
-                (-libc::EIO, Some(format!("the target panicked: {message}")))
+                let message = format!("the target panicked: {message}");
+                (-libc::EIO, Some(message), None)
             }
         }
     }
 }
 
-/// Whether `result` of [`committed`] leaves data of a write not stored. A
+/// Whether the committed `result` leaves data of a write not stored. A
 /// write-zeroes or a write-same that is not supported changed nothing. A
 /// discard stores no data.
 fn lost_write(op: Result<UblkDescOperation, u32>, result: i32) -> bool {
@@ -219,39 +221,49 @@ fn lost_write(op: Result<UblkDescOperation, u32>, result: i32) -> bool {
         }
 }
 
-/// The result of the target as the kernel gets it. Some numbers have a meaning
-/// of their own to the block layer and to a filesystem, as `EOPNOTSUPP` for
-/// "not supported": a write or a flush that did not succeed must be seen as an
-/// I/O error. A read or a write succeeded only with exactly the bytes of its
-/// request: with another count the rest could be lost with no error. Flags, as
-/// FUA, do not change the operation.
-fn committed(qid: u16, tag: u16, io_desc: &ublk_sys::ublksrv_io_desc, result: i32) -> i32 {
+/// Whether the kernel gets `EIO` and not the result of the target. Some
+/// numbers have a meaning of their own to the block layer and to a filesystem,
+/// as `EOPNOTSUPP` for "not supported": a write or a flush that did not succeed
+/// must be seen as an I/O error. A read or a write succeeded only with exactly
+/// the bytes of its request: with another count the rest could be lost with no
+/// error. Flags, as FUA, do not change the operation.
+fn refused(io_desc: &ublk_sys::ublksrv_io_desc, result: i32) -> bool {
     let asked = u64::from(io_desc.nr_sectors) << 9;
     match UblkDescOperation::of(io_desc) {
-        Ok(op @ (UblkDescOperation::Read | UblkDescOperation::Write))
+        Ok(UblkDescOperation::Read | UblkDescOperation::Write)
             if u64::try_from(result).is_ok_and(|done| done != asked) =>
         {
-            tracing::error!(
-                qid,
-                tag,
-                ?op,
-                result,
-                asked,
-                "the target did another number of bytes: answered with EIO"
-            );
-            -libc::EIO
+            true
         }
-        Ok(op @ (UblkDescOperation::Write | UblkDescOperation::Flush)) if result < 0 => {
-            tracing::error!(
-                qid,
-                tag,
-                ?op,
-                result,
-                "the target failed the request: answered with EIO"
-            );
-            -libc::EIO
-        }
-        _ => result,
+        Ok(UblkDescOperation::Write | UblkDescOperation::Flush) => result < 0,
+        _ => false,
+    }
+}
+
+/// Logs the result of the target that was [`refused`], if one was.
+fn log_refused(qid: u16, tag: u16, io_desc: &ublk_sys::ublksrv_io_desc, refused: Option<i32>) {
+    let (Some(result), Ok(op)) = (refused, UblkDescOperation::of(io_desc)) else {
+        return;
+    };
+    // A count that was refused is not below zero, a failure is.
+    if result >= 0 {
+        let asked = u64::from(io_desc.nr_sectors) << 9;
+        tracing::error!(
+            qid,
+            tag,
+            ?op,
+            result,
+            asked,
+            "the target did another number of bytes: answered with EIO"
+        );
+    } else {
+        tracing::error!(
+            qid,
+            tag,
+            ?op,
+            result,
+            "the target failed the request: answered with EIO"
+        );
     }
 }
 
@@ -396,6 +408,12 @@ pub(crate) async fn serve_slots<R: QueueRing, T: UVMUblkTarget>(
                 let next = poll_fn(|cx| {
                     if let Poll::Ready(Some((tag, message))) = panicked.poll_recv(cx) {
                         failed(tag, ServeFailureKind::Panic, message);
+                        // After `failed`: a subscriber can block.
+                        tracing::error!(
+                            qid,
+                            tag,
+                            "the target panicked: the device fails each request"
+                        );
                     }
                     join_set.poll_join_next(cx)
                 });
@@ -404,16 +422,16 @@ pub(crate) async fn serve_slots<R: QueueRing, T: UVMUblkTarget>(
                     Ok((_, Ok(()))) => {}
                     // Any other end than ENODEV loses the slot.
                     Ok((tag, Err(err))) => {
-                        tracing::error!(qid, tag, ?err, "ublk queue slot failed");
                         failed(tag, kind_of(&err), chain(&err));
+                        tracing::error!(qid, tag, ?err, "ublk queue slot failed");
                         end.failed.push((tag, err));
                         break;
                     }
                     Err(err) => {
-                        tracing::error!(qid, ?err, "join slot_task failed");
                         if let Some((_, tag)) = tasks.iter().find(|(id, _)| *id == err.id()) {
                             failed(*tag, ServeFailureKind::Panic, err.to_string());
                         }
+                        tracing::error!(qid, ?err, "join slot_task failed");
                         end.panicked += 1;
                         break;
                     }

@@ -197,6 +197,67 @@ fn namespace_rules_json_matches_expected_shape() {
     });
 }
 
+// Catches an exception rendered where it has no effect, as an accept after
+// the RFC1918 drop it exempts from or a drop before a packaged accept-like
+// return, an accept before another packaged rule, and any change to the
+// rendered rules.
+#[test]
+fn guest_egress_exceptions_bracket_the_packaged_pre_tproxy_policy() {
+    let exceptions = guest_egress::GuestEgressExceptions::resolve(
+        &["10.0.0.5:443".to_string(), "172.20.0.10:5432".to_string()],
+        &["100.64.0.0/10".to_string(), "203.0.113.9/32".to_string()],
+        None,
+        None,
+    )
+    .unwrap();
+    let json = namespace_rules_json(
+        "vpeer-000000",
+        "10.12.128.2",
+        "169.254.0.21",
+        &exceptions
+            .wrap_pre_tproxy_policy(packaged_pre_tproxy_guardrails_policy())
+            .unwrap(),
+    );
+    let rendered: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let comments: Vec<&str> = rendered["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry.pointer("/add/rule"))
+        .filter(|rule| rule["chain"] == PRE_TPROXY_GUARDRAILS_CHAIN)
+        .map(|rule| rule["comment"].as_str().unwrap_or(""))
+        .collect();
+    let position = |comment: &str| {
+        comments
+            .iter()
+            .position(|candidate| *candidate == comment)
+            .unwrap_or_else(|| panic!("{comment} missing from {comments:?}"))
+    };
+    let rfc1918_first = position("platform-egress-pre-tproxy-guardrail-rfc1918-10");
+    let packaged_last = position("platform-egress-pre-tproxy-guardrail-rfc1918-192");
+    assert_eq!(
+        comments[rfc1918_first - 3..rfc1918_first],
+        [
+            "platform-egress-pre-tproxy-guardrail-aws-time-sync",
+            "operator-egress-allow-10.0.0.5-tcp-443",
+            "operator-egress-allow-172.20.0.10-tcp-5432"
+        ]
+    );
+    assert_eq!(
+        comments[packaged_last + 1..],
+        [
+            "operator-egress-deny-100.64.0.0-10",
+            "operator-egress-deny-203.0.113.9-32"
+        ]
+    );
+    insta::with_settings!({ snapshot_path => "../fixtures", prepend_module_to_snapshot => false }, {
+        insta::assert_json_snapshot!(
+            "namespace_rules_json_with_guest_egress_exceptions",
+            sorted_json(rendered)
+        );
+    });
+}
+
 fn guest_source_guard_exprs(guest_ip: &str) -> Vec<serde_json::Value> {
     vec![
         serde_json::json!({
@@ -826,6 +887,21 @@ fn udp443_validation_fixture() -> (serde_json::Value, Vec<serde_json::Value>) {
     let packaged =
         serde_json::from_str(&format!("[{}]", packaged_pre_tproxy_guardrails_policy())).unwrap();
     (chain, packaged)
+}
+
+// Catches an idle namespace from an earlier release taking a new lease without
+// the drop.
+#[test]
+fn reusable_namespace_requires_untracked_guest_drop() {
+    let (mut chain, packaged) = udp443_validation_fixture();
+    validate_untracked_guest_drop(Some(&chain)).unwrap();
+    chain["nftables"].as_array_mut().unwrap().retain(|entry| {
+        entry["rule"]["comment"] != "platform-egress-pre-tproxy-guardrail-ct-invalid-untracked"
+    });
+    validate_untracked_guest_drop(Some(&chain)).unwrap_err();
+    validate_untracked_guest_drop(None).unwrap_err();
+    // The check for a live lease does not require the drop.
+    validate_pre_tproxy_guardrails_chain(&chain, "169.254.0.21", &packaged).unwrap();
 }
 
 #[test]

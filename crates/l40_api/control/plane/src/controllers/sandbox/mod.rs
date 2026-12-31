@@ -493,6 +493,7 @@ pub struct SandboxController {
     pub(crate) egress_profiles: crate::egress_profiles::EgressProfilesHandle,
     /// Whether federated ECW forks may add egress profiles.
     pub(crate) fork_egress_profile_additions: bool,
+    pub(crate) live_network_policy: bool,
     tls_interception_exemptions:
         Option<crate::tls_interception_exemptions::TlsInterceptionExemptions>,
     federated_grant_audience: pplx_space_accounts::FederatedGrantAudience,
@@ -500,7 +501,7 @@ pub struct SandboxController {
     /// lifecycle methods own ([`lifecycle_controller::LifecycleController`]).
     lifecycle: lifecycle_controller::LifecycleController,
     twin_worker_reader: super::substrate::TwinWorkerReader,
-    route_ed25519_authority:
+    pub(crate) route_ed25519_authority:
         Option<std::sync::Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority>>,
     /// Estimated bytes after which a sandbox list page stops:
     /// [`list_page::MAX_SANDBOX_LIST_PAGE_BYTES`]. Tests shrink it to page
@@ -540,6 +541,10 @@ impl SandboxController {
         Self {
             egress_profiles: Default::default(),
             fork_egress_profile_additions: false,
+            live_network_policy: pplx_space_env_vars::env_flag_var(
+                "SPACE_LIVE_NETWORK_POLICY",
+                false,
+            ),
             tls_interception_exemptions: None,
             federated_grant_audience: crate::federated_identity::FederatedIdentityPolicy::default()
                 .grant_audience,
@@ -854,6 +859,7 @@ impl SandboxWakeSignal {
 mod guest_access;
 mod guest_access_delegates;
 mod ingress;
+mod launch;
 pub mod lifecycle;
 mod lifecycle_controller;
 mod lifecycle_delegates;

@@ -37,12 +37,17 @@ pub use cached_credentials::CachedDefaultChainCredentials;
 mod content_md5;
 mod copy;
 mod download;
+mod failure;
 #[cfg(test)]
 mod get_bytes_bounded_tests;
 pub mod metrics;
 #[cfg(test)]
 mod put_if_absent_tests;
 mod ranged_get;
+#[cfg(test)]
+mod refused_read_tests;
+#[cfg(test)]
+mod refused_request_tests;
 #[cfg(test)]
 mod test_support;
 mod timeouts;
@@ -53,6 +58,8 @@ use timeouts::{S3Timeouts, read_secs};
 
 pub use download::FinishingWrite;
 use download::{ReorderWindow, SequentialWriter, open_scratch};
+pub use failure::StoreFailure;
+use failure::{cause_chain, shown_error_code, shown_etag, shown_upload_id};
 pub use upload::{
     StreamingUpload, StreamingUploadError, StreamingUploadOptions, UploadBufferBudget, UploadSource,
 };
@@ -65,11 +72,26 @@ const UPLOAD_READ_BUFFER_SIZE: usize = 1024 * 1024;
 /// The credentials must remain valid for the duration of the call. Long
 /// multipart uploads carry one snapshot through every part; if the caller's
 /// credentials can expire mid-upload, the caller should retry.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ObjectCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: Option<String>,
+}
+
+/// Shows which values there are and none of the values.
+impl std::fmt::Debug for ObjectCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let not_shown = "(not shown)";
+        f.debug_struct("ObjectCredentials")
+            .field("access_key_id", &not_shown)
+            .field("secret_access_key", &not_shown)
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| not_shown),
+            )
+            .finish()
+    }
 }
 
 impl ObjectCredentials {
@@ -140,6 +162,16 @@ pub enum PutIfAbsent {
 }
 
 /// Errors raised by [`ObjectStore`] implementations.
+///
+/// An error of a request that the store refused says of the answer its
+/// HTTP status, its error code and its request id, as [`StoreFailure`]
+/// writes them. It repeats no other text of the answer: not its message,
+/// not its body and not its other headers. Two variants of a refused request
+/// are exceptions: [`Self::NotFound`] names only the key, and
+/// [`Self::ObjectChanged`] only the key and the entity tag. The log line of
+/// the refusal has all three. An error of a request that
+/// failed with no answer, or of a body that was cut, says its cause in the
+/// form that [`StoreFailure`] describes.
 #[derive(Debug, thiserror::Error)]
 pub enum ObjectStoreError {
     #[error("local I/O error: {0}")]
@@ -358,6 +390,9 @@ pub trait ObjectStore: Send + Sync {
     /// Reads the entire object body into memory. Prefer
     /// [`Self::get_bytes_bounded`] so an unexpectedly large object cannot grow
     /// the buffer without bound; large blobs belong on [`Self::get_file`].
+    ///
+    /// The bytes count as the object's only after `Ok`: a call that fails
+    /// returns none of them.
     async fn get_bytes(
         &self,
         creds: &ObjectCredentials,
@@ -371,6 +406,9 @@ pub trait ObjectStore: Send + Sync {
     /// The default implementation delegates to [`Self::get_bytes`] and checks
     /// the returned length so in-memory test fakes need not override it;
     /// [`S3ObjectStore`] enforces the cap while streaming the response body.
+    ///
+    /// The bytes count as the object's only after `Ok`: a call that fails
+    /// returns none of them.
     async fn get_bytes_bounded(
         &self,
         creds: &ObjectCredentials,
@@ -399,6 +437,10 @@ pub trait ObjectStore: Send + Sync {
 
     /// Streams the object body to a file at `dst`. Returns the number of
     /// bytes written.
+    ///
+    /// What is at `dst` counts as the object only after `Ok`. After an error,
+    /// or a dropped call, `dst` may be missing, partial, or hold bytes that did
+    /// not pass the checks: do not use it.
     async fn get_file(
         &self,
         creds: &ObjectCredentials,
@@ -412,6 +454,10 @@ pub trait ObjectStore: Send + Sync {
     /// stream safely fall back to the plain download and report
     /// `streamed: false`, leaving the wire bytes at `dst` for the caller's
     /// legacy transform pass. The default implementation never streams.
+    ///
+    /// What is at `dst` counts, as the object or as its transform, only after
+    /// `Ok`. After an error, or a dropped call, `dst` may be missing, partial,
+    /// or hold bytes that did not pass the checks: do not use it.
     async fn get_file_streamed(
         &self,
         creds: &ObjectCredentials,
@@ -430,6 +476,12 @@ pub trait ObjectStore: Send + Sync {
     /// ETag, and falls back to streaming the single GET body directly into the
     /// sink for small objects. `make_sink` receives the object's wire size in
     /// bytes. Returns `(wire_bytes, transformed)`.
+    ///
+    /// The sink sees bytes before the call returns, before the whole body has
+    /// been checked: they count only after `Ok`. After an error, or a dropped
+    /// call, throw away what the sink received, and whatever it passed on must
+    /// not be taken for the object. [`FinishingWrite::finish`] says when the
+    /// sink is told that the body is complete.
     async fn get_streamed_to_writer(
         &self,
         _creds: &ObjectCredentials,
@@ -817,14 +869,16 @@ where
         classification.code,
         &http_status,
     );
+    let failure = StoreFailure::of(err);
     warn!(
         operation = operation.as_str(),
         bucket,
         key,
         error_kind = classification.kind.as_str(),
-        error_code = classification.code,
+        error_code = shown_error_code(classification.code),
         http_status,
-        error = %DisplayErrorContext(err),
+        request_id = failure.request_id(),
+        error = %failure,
         "S3 object-store operation failed"
     );
 }
@@ -1023,9 +1077,7 @@ impl S3ObjectStore {
                 if let Some(error) = classify_terminal_s3_error(&err, target.key) {
                     return Err(error);
                 }
-                Err(ObjectStoreError::Head(
-                    DisplayErrorContext(&err).to_string(),
-                ))
+                Err(ObjectStoreError::Head(StoreFailure::of(&err).to_string()))
             }
         }
     }
@@ -1087,7 +1139,7 @@ impl ObjectStore for S3ObjectStore {
             .await
             .map_err(|err| {
                 observe_s3_error(S3Operation::PutObject, target.bucket, target.key, &err);
-                ObjectStoreError::Put(DisplayErrorContext(&err).to_string())
+                ObjectStoreError::Put(StoreFailure::of(&err).to_string())
             })?;
         Ok(())
     }
@@ -1127,11 +1179,13 @@ impl ObjectStore for S3ObjectStore {
             }
             Err(err) => {
                 observe_s3_error(S3Operation::PutObject, target.bucket, target.key, &err);
-                Err(ObjectStoreError::Put(DisplayErrorContext(&err).to_string()))
+                Err(ObjectStoreError::Put(StoreFailure::of(&err).to_string()))
             }
         }
     }
 
+    /// The bytes count as the object's only after `Ok`: a call that fails
+    /// returns none of them.
     async fn get_bytes(
         &self,
         creds: &ObjectCredentials,
@@ -1153,11 +1207,13 @@ impl ObjectStore for S3ObjectStore {
             .await
             .map_err(|err| {
                 self.single_get_body_failed(&target, read_started_at, &err);
-                ObjectStoreError::Get(DisplayErrorContext(&err).to_string())
+                ObjectStoreError::Get(cause_chain(&err))
             })
             .map(|aggregated| aggregated.to_vec())
     }
 
+    /// The bytes count as the object's only after `Ok`: a call that fails
+    /// returns none of them.
     async fn get_bytes_bounded(
         &self,
         creds: &ObjectCredentials,
@@ -1198,7 +1254,7 @@ impl ObjectStore for S3ObjectStore {
         let read_started_at = Instant::now();
         while let Some(part) = body.try_next().await.map_err(|err| {
             self.single_get_body_failed(&target, read_started_at, &err);
-            ObjectStoreError::Get(DisplayErrorContext(&err).to_string())
+            ObjectStoreError::Get(cause_chain(&err))
         })? {
             let next_len = buf
                 .len()
@@ -1245,7 +1301,7 @@ impl ObjectStore for S3ObjectStore {
                 bucket = target.bucket,
                 key = target.key,
                 size_bytes = size,
-                endpoint = target.endpoint.unwrap_or("aws-default"),
+                endpoint = %endpoint_span_label(target.endpoint),
                 path_style = target.path_style,
                 "uploading object with single put"
             );
@@ -1286,12 +1342,12 @@ impl ObjectStore for S3ObjectStore {
                 .await
                 .map_err(|err| {
                     observe_s3_error(S3Operation::PutObject, target.bucket, target.key, &err);
-                    let error = DisplayErrorContext(&err).to_string();
+                    let error = StoreFailure::of(&err).to_string();
                     warn!(
                         bucket = target.bucket,
                         key = target.key,
                         size_bytes = size,
-                        endpoint = target.endpoint.unwrap_or("aws-default"),
+                        endpoint = %endpoint_span_label(target.endpoint),
                         path_style = target.path_style,
                         error,
                         "single put upload failed"
@@ -1309,7 +1365,7 @@ impl ObjectStore for S3ObjectStore {
             part_count,
             part_size_bytes = self.multipart_part_size,
             concurrency = self.multipart_concurrency,
-            endpoint = target.endpoint.unwrap_or("aws-default"),
+            endpoint = %endpoint_span_label(target.endpoint),
             path_style = target.path_style,
             "starting multipart upload"
         );
@@ -1329,7 +1385,7 @@ impl ObjectStore for S3ObjectStore {
                     target.key,
                     &err,
                 );
-                ObjectStoreError::Multipart(DisplayErrorContext(&err).to_string())
+                ObjectStoreError::Multipart(StoreFailure::of(&err).to_string())
             })?;
         let upload_id = create
             .upload_id()
@@ -1338,7 +1394,7 @@ impl ObjectStore for S3ObjectStore {
         info!(
             bucket = target.bucket,
             key = target.key,
-            upload_id,
+            upload_id = shown_upload_id(&upload_id),
             "created multipart upload"
         );
 
@@ -1357,7 +1413,7 @@ impl ObjectStore for S3ObjectStore {
         info!(
             bucket = target.bucket,
             key = target.key,
-            upload_id,
+            upload_id = shown_upload_id(&upload_id),
             part_count,
             "completing multipart upload"
         );
@@ -1378,13 +1434,13 @@ impl ObjectStore for S3ObjectStore {
                     target.key,
                     &err,
                 );
-                ObjectStoreError::Multipart(DisplayErrorContext(&err).to_string())
+                ObjectStoreError::Multipart(StoreFailure::of(&err).to_string())
             })?;
         abort.disarm();
         info!(
             bucket = target.bucket,
             key = target.key,
-            upload_id,
+            upload_id = shown_upload_id(&upload_id),
             part_count,
             size_bytes = size,
             "completed multipart upload"
@@ -1392,6 +1448,9 @@ impl ObjectStore for S3ObjectStore {
         Ok(size)
     }
 
+    /// What is at `dst` counts as the object only after `Ok`. After an error,
+    /// or a dropped call, `dst` may be missing, partial, or hold bytes that did
+    /// not pass the checks: do not use it.
     async fn get_file(
         &self,
         creds: &ObjectCredentials,
@@ -1448,6 +1507,9 @@ impl ObjectStore for S3ObjectStore {
             .await
     }
 
+    /// What is at `dst` counts, as the object or as its transform, only after
+    /// `Ok`. After an error, or a dropped call, `dst` may be missing, partial,
+    /// or hold bytes that did not pass the checks: do not use it.
     async fn get_file_streamed(
         &self,
         creds: &ObjectCredentials,
@@ -1506,6 +1568,11 @@ impl ObjectStore for S3ObjectStore {
         Ok(StreamedGetFile::Fallback { bytes })
     }
 
+    /// The sink sees bytes before the call returns, before the whole body has
+    /// been checked: they count only after `Ok`. After an error, or a dropped
+    /// call, throw away what the sink received, and whatever it passed on must
+    /// not be taken for the object. [`FinishingWrite::finish`] says when the
+    /// sink is told that the body is complete.
     async fn get_streamed_to_writer(
         &self,
         creds: &ObjectCredentials,
@@ -1546,7 +1613,7 @@ impl ObjectStore for S3ObjectStore {
         let read_started_at = Instant::now();
         while let Some(chunk) = body.try_next().await.map_err(|err| {
             self.single_get_body_failed(&target, read_started_at, &err);
-            ObjectStoreError::Get(format!("read object body: {err}"))
+            ObjectStoreError::Get(format!("read object body: {}", cause_chain(&err)))
         })? {
             writer = tokio::task::spawn_blocking(move || {
                 writer.write_chunk(&chunk)?;
@@ -1577,7 +1644,7 @@ impl S3ObjectStore {
             bucket = target.bucket,
             key = target.key,
             size_bytes = size,
-            endpoint = target.endpoint.unwrap_or("aws-default"),
+            endpoint = %endpoint_span_label(target.endpoint),
             path_style = target.path_style,
             "downloading object with single get"
         );
@@ -1680,7 +1747,7 @@ impl S3ObjectStore {
             chunk_count,
             chunk_size_bytes = chunk_size,
             reader_concurrency,
-            endpoint = target.endpoint.unwrap_or("aws-default"),
+            endpoint = %endpoint_span_label(target.endpoint),
             path_style = target.path_style,
             "starting ranged download"
         );
@@ -1945,7 +2012,7 @@ impl S3ObjectStore {
                         let error = err.to_string();
                         warn!(
                             key,
-                            upload_id,
+                            upload_id = shown_upload_id(&upload_id),
                             part_number = range.part_number,
                             offset_bytes = range.offset,
                             length_bytes = range.length,
@@ -1965,7 +2032,7 @@ impl S3ObjectStore {
                         let error = DisplayErrorContext(&err).to_string();
                         warn!(
                             key,
-                            upload_id,
+                            upload_id = shown_upload_id(&upload_id),
                             part_number = range.part_number,
                             offset_bytes = range.offset,
                             length_bytes = range.length,
@@ -1989,10 +2056,10 @@ impl S3ObjectStore {
                     .await
                     .map_err(|err| {
                         observe_s3_error(S3Operation::UploadPart, &bucket, &key, &err);
-                        let error = DisplayErrorContext(&err).to_string();
+                        let error = StoreFailure::of(&err).to_string();
                         warn!(
                             key,
-                            upload_id,
+                            upload_id = shown_upload_id(&upload_id),
                             part_number = range.part_number,
                             offset_bytes = range.offset,
                             length_bytes = range.length,
@@ -2089,7 +2156,7 @@ impl ChunkFetch {
             let Some(backoff) = backoff else {
                 return Err(ObjectStoreError::RangeBodyRead {
                     range: self.range_header.clone(),
-                    message: DisplayErrorContext(&error).to_string(),
+                    message: cause_chain(&error),
                 });
             };
             tokio::time::sleep(backoff.mul_f64(rand::random_range(0.5..=1.0))).await;
@@ -2241,7 +2308,7 @@ where
             Ok(Ok((part_index, part_number, etag, elapsed_ms))) => {
                 info!(
                     part_number,
-                    %etag,
+                    etag = shown_etag(&etag),
                     elapsed_ms,
                     completed_parts = completed.iter().filter(|part| part.is_some()).count() + 1,
                     part_count,
@@ -2401,7 +2468,7 @@ async fn write_body_to_file(
         if let Some(report) = on_body_error.take() {
             report(&err);
         }
-        ObjectStoreError::Get(DisplayErrorContext(&err).to_string())
+        ObjectStoreError::Get(cause_chain(&err))
     })? {
         let chunk_len = chunk.len() as u64;
         let next_written = written.checked_add(chunk_len).ok_or_else(|| {
@@ -2449,7 +2516,7 @@ fn classify_get_error(
     if let Some(error) = classify_terminal_s3_error(&err, key) {
         return error;
     }
-    ObjectStoreError::Get(DisplayErrorContext(&err).to_string())
+    ObjectStoreError::Get(StoreFailure::of(&err).to_string())
 }
 
 fn classify_terminal_s3_error<E>(err: &S3SdkError<E>, key: &str) -> Option<ObjectStoreError>
@@ -2465,7 +2532,7 @@ where
         }),
         "AccessDenied" | "InvalidAccessKeyId" | "InvalidClientTokenId" => {
             Some(ObjectStoreError::PermissionDenied {
-                message: DisplayErrorContext(err).to_string(),
+                message: StoreFailure::of(err).to_string(),
             })
         }
         _ => None,
@@ -2560,7 +2627,11 @@ impl AbortGuard {
                 &self.key,
                 &err,
             );
-            warn!(error = %err, key = self.key, "failed to abort multipart upload");
+            warn!(
+                error = %StoreFailure::of(&err),
+                key = self.key,
+                "failed to abort multipart upload"
+            );
         }
         self.disarm();
     }
@@ -2602,7 +2673,11 @@ impl Drop for AbortGuard {
                     .await
                 {
                     observe_s3_error(S3Operation::AbortMultipartUpload, &bucket, &key, &err);
-                    warn!(error = %err, key, "failed to abort multipart upload");
+                    warn!(
+                        error = %StoreFailure::of(&err),
+                        key,
+                        "failed to abort multipart upload"
+                    );
                 }
             });
         }

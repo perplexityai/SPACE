@@ -298,6 +298,7 @@ struct NodeApiAuthenticator {
 /// without re-parsing or trusting caller-controlled metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeApiAuthenticatedCaller {
+    process_dispatch: bool,
     node_identity: AuthenticatedNodeIdentity,
     wait_ready_lifecycle_authority: WaitReadyLifecycleAuthority,
     network_policy_authority: NetworkPolicyMutationAuthority,
@@ -423,6 +424,7 @@ impl NodeApiAuthenticatedCaller {
         };
         Self {
             node_identity: AuthenticatedNodeIdentity::RemoteAddress,
+            process_dispatch: matches!(mode, KubernetesAuthenticationMode::Disabled),
             wait_ready_lifecycle_authority,
             network_policy_authority,
             data_plane_session_refresh_authority,
@@ -449,6 +451,7 @@ impl NodeApiAuthenticatedCaller {
     ) -> Self {
         Self {
             node_identity: AuthenticatedNodeIdentity::MissingKubernetesClaims,
+            process_dispatch: false,
             wait_ready_lifecycle_authority,
             network_policy_authority,
             data_plane_session_refresh_authority,
@@ -464,6 +467,7 @@ impl NodeApiAuthenticatedCaller {
     #[cfg(any(test, feature = "test-support"))]
     pub const fn data_plane_edge_for_test() -> Self {
         Self {
+            process_dispatch: false,
             node_identity: AuthenticatedNodeIdentity::RemoteAddress,
             wait_ready_lifecycle_authority: WaitReadyLifecycleAuthority::Denied,
             network_policy_authority: NetworkPolicyMutationAuthority::Denied,
@@ -479,6 +483,7 @@ impl NodeApiAuthenticatedCaller {
     #[cfg(any(test, feature = "test-support"))]
     pub const fn unprivileged_workload_for_test() -> Self {
         Self {
+            process_dispatch: false,
             node_identity: AuthenticatedNodeIdentity::RemoteAddress,
             wait_ready_lifecycle_authority: WaitReadyLifecycleAuthority::Denied,
             network_policy_authority: NetworkPolicyMutationAuthority::Denied,
@@ -488,6 +493,11 @@ impl NodeApiAuthenticatedCaller {
             firewall_rules_fetch_authority: FirewallRulesFetchAuthority::Denied,
             firewall_rules_report_authority: FirewallRulesReportAuthority::Denied,
         }
+    }
+
+    /// The caller must also match one live worker on its own substrate.
+    pub const fn process_dispatch_allowed(&self) -> bool {
+        self.process_dispatch
     }
 
     pub const fn node_identity(&self) -> &AuthenticatedNodeIdentity {

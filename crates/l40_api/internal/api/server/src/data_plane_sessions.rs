@@ -55,6 +55,7 @@ use crate::sandbox_service_ports::{
 };
 
 mod ecw_authorization;
+pub(crate) mod launch;
 mod process_binding;
 mod revocation;
 mod route_rows;

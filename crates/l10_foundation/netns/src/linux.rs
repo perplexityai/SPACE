@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::pin::Pin;
 use std::process::{ExitStatus, Output};
@@ -230,6 +230,126 @@ pub fn clear_tproxy_policy_routing(ns: &str, mark: u32, table: u32) -> Result<()
             .await
         })
     })
+}
+
+/// Deletes every connection tracking entry in the named namespace `ns`, as
+/// `conntrack -F` does: a ctnetlink delete without a tuple flushes the table
+/// of every address family. The kernel answers before it returns, so no entry
+/// that existed at the call survives a success.
+pub fn flush_conntrack(ns: &str) -> Result<(), String> {
+    run_in_netns(ns, flush_current_conntrack)
+}
+
+/// Linux UAPI `NFNL_SUBSYS_CTNETLINK` (`include/uapi/linux/netfilter/nfnetlink.h`).
+const NFNL_SUBSYS_CTNETLINK: u16 = 1;
+/// Linux UAPI `IPCTNL_MSG_CT_DELETE`
+/// (`include/uapi/linux/netfilter/nfnetlink_conntrack.h`).
+const IPCTNL_MSG_CT_DELETE: u16 = 2;
+/// `struct nlmsghdr` followed by `struct nfgenmsg`.
+const CONNTRACK_FLUSH_LEN: usize = 16 + 4;
+
+fn flush_current_conntrack() -> Result<(), String> {
+    let failed = |step: &str| format!("conntrack flush: {step}: {}", io::Error::last_os_error());
+    // SAFETY: socket(2) takes no pointers; the result is checked below.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_NETFILTER,
+        )
+    };
+    if fd < 0 {
+        return Err(failed("open netfilter netlink socket"));
+    }
+    // SAFETY: `fd` is a new descriptor nothing else owns.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let timeout = libc::timeval {
+        tv_sec: libc::time_t::try_from(NETLINK_TIMEOUT.as_secs()).unwrap_or(libc::time_t::MAX),
+        tv_usec: 0,
+    };
+    // SAFETY: `timeout` is a valid timeval for SO_RCVTIMEO and outlives the call.
+    if unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const timeout).cast(),
+            socklen_of::<libc::timeval>(),
+        )
+    } != 0
+    {
+        return Err(failed("set receive timeout"));
+    }
+
+    let kind = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE;
+    let flags = u16::try_from(libc::NLM_F_REQUEST | libc::NLM_F_ACK).unwrap_or(u16::MAX);
+    let mut request = Vec::with_capacity(CONNTRACK_FLUSH_LEN);
+    request.extend_from_slice(
+        &u32::try_from(CONNTRACK_FLUSH_LEN)
+            .unwrap_or(u32::MAX)
+            .to_ne_bytes(),
+    );
+    request.extend_from_slice(&kind.to_ne_bytes());
+    request.extend_from_slice(&flags.to_ne_bytes());
+    // Sequence 1, port id 0 (the kernel), then an all-zero nfgenmsg:
+    // AF_UNSPEC selects every family, NFNETLINK_V0, resource id 0.
+    request.extend_from_slice(&1_u32.to_ne_bytes());
+    request.resize(CONNTRACK_FLUSH_LEN, 0);
+    // SAFETY: an all-zero sockaddr_nl is valid; it names the kernel.
+    let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    kernel.nl_family = libc::sa_family_t::try_from(libc::AF_NETLINK).unwrap_or_default();
+    // SAFETY: `request` and `kernel` are valid for their stated lengths.
+    let sent = unsafe {
+        libc::sendto(
+            socket.as_raw_fd(),
+            request.as_ptr().cast(),
+            request.len(),
+            0,
+            (&raw const kernel).cast(),
+            socklen_of::<libc::sockaddr_nl>(),
+        )
+    };
+    if usize::try_from(sent).ok() != Some(request.len()) {
+        return Err(failed("send flush request"));
+    }
+
+    let mut reply = [0_u8; 256];
+    // SAFETY: `reply` is writable for its full length.
+    let received = unsafe {
+        libc::recv(
+            socket.as_raw_fd(),
+            reply.as_mut_ptr().cast(),
+            reply.len(),
+            0,
+        )
+    };
+    let Ok(received) = usize::try_from(received) else {
+        return Err(failed("receive flush answer"));
+    };
+    let reply = reply.get(..received).unwrap_or_default();
+    let answer = reply
+        .get(4..6)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u16::from_ne_bytes);
+    let code = reply
+        .get(16..20)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(i32::from_ne_bytes);
+    let acknowledged = answer.is_some_and(|answer| i32::from(answer) == libc::NLMSG_ERROR);
+    match code {
+        Some(0) if acknowledged => Ok(()),
+        Some(code) if acknowledged => Err(format!(
+            "conntrack flush: kernel refused: {}",
+            io::Error::from_raw_os_error(code.saturating_neg())
+        )),
+        _ => Err(format!(
+            "conntrack flush: unexpected netlink answer of {received} bytes"
+        )),
+    }
+}
+
+fn socklen_of<T>() -> libc::socklen_t {
+    libc::socklen_t::try_from(std::mem::size_of::<T>()).unwrap_or(libc::socklen_t::MAX)
 }
 
 pub fn flush_neighbours(ns: &str) -> Result<(), String> {

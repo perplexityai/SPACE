@@ -62,6 +62,7 @@ space_rust_library(
         "//crates/l20_domain/execution/spec:lib",
         "@crates//:aws-lc-rs-1.18.1",
         "@crates//:prost-0.14.4",  # keep
+        "@crates//:prost-types-0.14.4",  # keep
         "@crates//:serde-1.0.229",  # keep
         "@crates//:serde_json-1.0.157",
         "@crates//:thiserror-2.0.20",
@@ -114,6 +115,7 @@ space_rust_test(
         "//crates/l20_domain/execution/spec:lib",
         "@crates//:aws-lc-rs-1.18.1",
         "@crates//:prost-0.14.4",  # keep
+        "@crates//:prost-types-0.14.4",  # keep
         "@crates//:serde-1.0.229",  # keep
         "@crates//:serde_json-1.0.157",
         "@crates//:thiserror-2.0.20",

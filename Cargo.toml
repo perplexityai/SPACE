@@ -550,6 +550,7 @@ pplx-space-env-map = { path = "crates/l10_foundation/env/map" }
 pplx-space-root-command = { path = "crates/l10_foundation/root/command" }
 pplx-space-ublk-transport = { path = "crates/l10_foundation/ublk/transport" }
 pplx-space-disk-headroom = { path = "crates/l10_foundation/disk/headroom" }
+pplx-space-disk-engine = { path = "crates/l10_foundation/disk/engine" }
 pplx-space-disk-pieces = { path = "crates/l10_foundation/disk/pieces" }
 pplx-space-disk-merge = { path = "crates/l10_foundation/disk/merge" }
 pplx-space-disk-record = { path = "crates/l10_foundation/disk/record" }

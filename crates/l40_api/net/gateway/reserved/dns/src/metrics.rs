@@ -10,8 +10,8 @@ use pplx_space_metrics_emit::{counter, distribution, metric_vocabulary, tag, tim
 
 use super::ResolutionFailure::{InvalidRequest, Lookup, Refused, UdpCapacity};
 use super::ResolverFailure::{
-    Busy, Cancelled, Capacity, LookupDeadline, Malformed, Sanitization, Timeout, Transport,
-    Upstream,
+    Busy, Cancelled, Capacity, LookupDeadline, Malformed, RateLimited, Sanitization, Timeout,
+    Transport, Upstream,
 };
 use super::{
     ATTEMPT_TIMEOUT, GuestRequest, RequestFailure, ReservedResolver, ResolutionAnswer,
@@ -84,7 +84,8 @@ pub(super) fn record_request_outcome(
         Ok(ResolutionAnswer::LocalNoData) => return,
         Ok(ResolutionAnswer::Upstream(answer)) if answer.code == ResponseCode::NoError => return,
         Ok(ResolutionAnswer::Upstream(answer)) => answer.code == ResponseCode::NXDomain,
-        Err(InvalidRequest(_) | Refused | Lookup(Cancelled)) => true,
+        // A guest over the plain-DNS query rate would otherwise warn per query.
+        Err(InvalidRequest(_) | Refused | Lookup(Cancelled | RateLimited)) => true,
         Err(_) => false,
     };
     let (query_id, query_name) = match request {
@@ -139,6 +140,7 @@ impl ResolutionFailure {
             UdpCapacity => "udp_capacity",
             Lookup(Capacity) => "lookup_capacity",
             Lookup(Busy) => "resolver_busy",
+            Lookup(RateLimited) => "upstream_rate_limited",
             Lookup(Timeout | LookupDeadline) => "timeout",
             Lookup(Transport(_)) => "transport",
             Lookup(Malformed) => "malformed_answer",

@@ -319,6 +319,9 @@ impl RuntimeSupervisorLazyClient {
     }
 
     runtime_supervisor_lazy_unary_methods! {
+        arm_execution_cutoff, proto::ArmExecutionCutoffRequest, proto::ExecutionCutoffStatus;
+        inspect_execution_cutoff, proto::ExecutionCutoffTarget, proto::ExecutionCutoffStatus;
+        report_execution_withdrawal, proto::ReportExecutionWithdrawalRequest, proto::ExecutionCutoffStatus;
         launch_runtime, proto::LaunchRuntimeRequest, proto::LaunchRuntimeResponse;
         launch_sidecar, proto::LaunchSidecarRequest, proto::LaunchSidecarResponse;
         stop_sandbox_runtime, proto::StopSandboxRuntimeRequest, proto::StopSandboxRuntimeResponse;

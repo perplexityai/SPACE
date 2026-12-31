@@ -43,6 +43,12 @@ impl From<EgressProfiles> for EgressProfilesHandle {
 }
 
 impl EgressProfilesHandle {
+    pub(crate) fn revisions(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, String>, ControllerError> {
+        revisions(&self.0)
+    }
+
     /// [`EgressProfiles::select`], recording an admission for each selected name.
     pub(crate) fn select(
         &self,
@@ -76,6 +82,10 @@ impl EgressProfilesHandle {
         Ok(())
     }
 
+    pub(crate) fn available(&self, selection: &EgressProfileSelection) -> EgressProfiles {
+        self.0.available(selection)
+    }
+
     pub(crate) fn resolve(
         &self,
         selection: &EgressProfileSelection,
@@ -85,6 +95,27 @@ impl EgressProfilesHandle {
             ControllerError::service_unavailable(error.to_string())
         })
     }
+}
+
+fn revisions(
+    profiles: &EgressProfiles,
+) -> Result<std::collections::BTreeMap<String, String>, ControllerError> {
+    profiles
+        .revisions()
+        .map_err(|e| ControllerError::internal(format!("serialize selected profiles: {e}")))
+}
+
+pub(crate) fn sources(
+    tenant: Option<&NetworkPolicyV1>,
+    template_revision: Option<i64>,
+    profiles: &EgressProfiles,
+) -> Result<pplx_space_sandbox_store::intent::NetworkSources, ControllerError> {
+    Ok(pplx_space_sandbox_store::intent::NetworkSources {
+        tenant: tenant.cloned(),
+        template_revision: template_revision.filter(|_| tenant.is_none()),
+        profile_revisions: revisions(profiles)?,
+        generation: 1,
+    })
 }
 
 /// [`EgressProfiles::compose_override`] with the ECW resolvers.

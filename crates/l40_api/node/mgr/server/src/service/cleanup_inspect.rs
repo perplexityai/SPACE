@@ -666,13 +666,22 @@ impl NodeManagerService {
         if let Some(execution) = execution {
             // Reconcile either side of an interrupted Allocate/Bind before
             // acknowledging retention or retiring the receiver's authority.
-            self.runtime_supervisor
+            let bind = self
+                .runtime_supervisor
                 .bind_execution(pplx_space_node_runtime_core::proto::BindExecutionRequest {
                     sandbox_id: sandbox_id.to_owned(),
                     execution_id: execution.current().to_string(),
                     previous_id: execution.previous().map(|id| id.to_string()),
                 })
-                .await?;
+                .await;
+            // A stopped identity cannot bind again after a lost retirement
+            // reply. Only final cleanup may proceed to the idempotent retire:
+            // it independently checks the owner and requires quiescence.
+            if let Err(error) = bind
+                && (req.keep_filesystem || error.code() != tonic::Code::FailedPrecondition)
+            {
+                return Err(error);
+            }
             if !req.keep_filesystem {
                 self.runtime_supervisor
                     .retire_execution(

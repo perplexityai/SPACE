@@ -201,6 +201,9 @@ pub(super) fn bridge_process_start_request(
     mut request: StartRequest,
     guest_agent: pplx_space_execution_spec::guest_image::QualifiedGuestAgent,
 ) -> Result<StartRequest, Status> {
+    if request.dispatch()?.is_some() {
+        return Ok(request);
+    }
     let command = ProcessCommand::new(request.command).map_err(invalid_argument_status)?;
     request.command = Pii::new(&command).expose_pii().argv().to_vec();
     request.env = match guest_agent {

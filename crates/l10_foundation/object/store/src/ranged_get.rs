@@ -39,10 +39,10 @@ use aws_smithy_runtime_api::client::interceptors::Intercept;
 use aws_smithy_runtime_api::client::interceptors::context::FinalizerInterceptorContextRef;
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types::config_bag::ConfigBag;
-use aws_smithy_types::error::display::DisplayErrorContext;
 use tracing::warn;
 
 use crate::attempts::AttemptTarget;
+use crate::failure::cause_chain;
 use crate::{
     CHUNK_RETRY_BACKOFF, ObjectCredentials, ObjectStoreError, ObjectTarget, S3ObjectStore,
     S3Operation, S3SdkError, classify_get_error,
@@ -116,8 +116,17 @@ impl S3ObjectStore {
     /// the shorter length, and [`ObjectStoreError::Get`], for its
     /// `Content-Range`, when it advertises none. A range that starts past the
     /// end is [`ObjectStoreError::Get`]. The caller knows the object's size
-    /// from `head` and asks only for bytes that exist. After any error `dst`
-    /// holds unspecified bytes.
+    /// from `head` and asks only for bytes that exist. What is in `dst`
+    /// counts only after `Ok`: after any error, or a dropped call, it holds
+    /// unspecified bytes.
+    ///
+    /// The text of an error names the key and the range that the caller
+    /// gave. The text of an error repeats no message, no body and no
+    /// `Content-Range` of an answer. For a request that the store refused it
+    /// says the HTTP status, the error code and the request id, as
+    /// [`crate::StoreFailure`] writes them; [`ObjectStoreError::NotFound`] and
+    /// [`ObjectStoreError::ObjectChanged`] leave them out, and the log line of
+    /// the refusal has them.
     ///
     /// A response body that fails mid-read is fetched again, up to three
     /// tries in all with a short pause between them, like one chunk of a
@@ -196,7 +205,7 @@ impl S3ObjectStore {
             let Some(backoff) = backoff else {
                 return Err(ObjectStoreError::RangeBodyRead {
                     range,
-                    message: DisplayErrorContext(&error).to_string(),
+                    message: cause_chain(&error),
                 });
             };
             tokio::time::sleep(backoff.mul_f64(rand::random_range(0.5..=1.0))).await;
@@ -320,7 +329,8 @@ fn check_version(
 
 /// Whether the answer says of itself that its bytes are those of `range`:
 /// `bytes=first-last` was asked for, and `bytes first-last/size` is the
-/// `Content-Range` of the answer for it.
+/// `Content-Range` of the answer for it. The error for another
+/// `Content-Range` does not repeat the header: it is text of the store.
 fn check_span(resp: &GetObjectOutput, key: &str, range: &str) -> Result<(), ObjectStoreError> {
     let asked = range.strip_prefix("bytes=");
     let answered = resp
@@ -329,9 +339,12 @@ fn check_span(resp: &GetObjectOutput, key: &str, range: &str) -> Result<(), Obje
         .and_then(|span| span.split_once('/'))
         .map(|(span, _size)| span);
     if asked.is_none() || answered != asked {
+        let found = match resp.content_range() {
+            Some(_) => "a Content-Range for other bytes",
+            None => "no Content-Range",
+        };
         return Err(ObjectStoreError::Get(format!(
-            "range {range} of {key} was answered with Content-Range {:?}",
-            resp.content_range(),
+            "range {range} of {key} was answered with {found}"
         )));
     }
     Ok(())

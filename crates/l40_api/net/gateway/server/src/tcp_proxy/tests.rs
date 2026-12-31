@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -362,6 +363,47 @@ async fn a_flow_refused_before_its_client_hello_arrives_is_reset_not_ended() {
         read.map_err(|error| error.kind()),
         Err(io::ErrorKind::ConnectionReset),
         "a refusal must reset, not end, the guest connection"
+    );
+}
+
+// A guest whose policy admits a configured plain-DNS upstream must not reach
+// its DNS port directly: that would skip the domain policy and the query rate.
+#[tokio::test]
+async fn guest_tcp_to_a_plain_dns_upstream_dns_port_is_denied() {
+    let upstream: IpAddr = "192.0.2.53".parse().unwrap();
+    let (mut proxy, _) = dns_attributed_pypi_proxy().await;
+    proxy.network_state = ready_policy(v1_allow_all()).await.0;
+    proxy.reserved_dns =
+        crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query)
+            .with_plain_dns_upstreams(&[upstream]);
+    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (guest, accepted) = tokio::join!(
+        TcpStream::connect(guest_listener.local_addr().unwrap()),
+        guest_listener.accept(),
+    );
+    let _guest = guest.unwrap();
+    let (gateway_guest, _) = accepted.unwrap();
+
+    let (_, outcome) = tokio::time::timeout(
+        Duration::from_secs(5),
+        proxy.handle(
+            gateway_guest,
+            SocketAddr::new(upstream, 53),
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the denial must not wait for the guest");
+    assert!(
+        matches!(
+            outcome,
+            FlowOutcome::Rejected(Rejection::Admission(TcpAdmissionDenial::DnsAttribution(
+                DenyReason::PlatformGuardrail {
+                    guardrail_id: crate::reserved_dns::PLAIN_DNS_UPSTREAM_GUARDRAIL
+                }
+            )))
+        ),
+        "direct TCP to the upstream's DNS port must be denied"
     );
 }
 

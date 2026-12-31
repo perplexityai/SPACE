@@ -22,6 +22,8 @@ use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
 use time::OffsetDateTime;
 
+pub mod grants;
+
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +39,7 @@ mod tests;
 /// [`repoint_session_route`] return a decode error.
 #[derive(Debug, Clone, FromRow)]
 pub struct SessionRoute {
+    pub guarded: bool,
     pub session_id: String,
     pub protocol_session_id: Option<String>,
     pub org_id: OrgId,
@@ -79,7 +82,8 @@ pub async fn live_session_route(
     protocol_session_id: Option<&str>,
 ) -> Result<Option<SessionRoute>, DbError> {
     Ok(sqlx::query_as::<_, SessionRoute>(sql!(
-        "SELECT d.session_id,
+        "SELECT EXISTS (SELECT 1 FROM sandbox_policy_grants g WHERE g.session_id = d.session_id) AS guarded,
+                d.session_id,
                 d.protocol_session_id,
                 d.org_id,
                 d.sandbox_id,
@@ -178,7 +182,8 @@ where
          LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
          WHERE d.session_id = $1
            AND s.id = d.sandbox_id
-         RETURNING d.session_id,
+         RETURNING EXISTS (SELECT 1 FROM sandbox_policy_grants g WHERE g.session_id = d.session_id) AS guarded,
+                   d.session_id,
                    d.protocol_session_id,
                    d.org_id,
                    d.sandbox_id,
