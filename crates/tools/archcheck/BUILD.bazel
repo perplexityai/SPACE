@@ -40,10 +40,10 @@ space_rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:globset-0.4.20",
+        "@crates//:proc-macro2-1.0.107",
         "@crates//:regex-1.13.1",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
-        "@crates//:proc-macro2-1.0.107",
         "@crates//:syn-2.0.119",
         "@crates//:thiserror-2.0.20",
         "@crates//:toml-1.1.6+spec-1.1.0",
@@ -98,10 +98,10 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:globset-0.4.20",
+        "@crates//:proc-macro2-1.0.107",
         "@crates//:regex-1.13.1",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
-        "@crates//:proc-macro2-1.0.107",
         "@crates//:syn-2.0.119",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",

@@ -36,6 +36,17 @@ impl Policy for Exit {
     }
 }
 
+/// A safe end until the call has begun, then ends the process with 7.
+struct ExitOnceBegun(Arc<AtomicUsize>);
+
+impl Policy for ExitOnceBegun {
+    fn dropped_unfinished(&mut self) {
+        if self.0.load(Ordering::SeqCst) > 0 {
+            std::process::exit(7);
+        }
+    }
+}
+
 /// Ready at its third poll.
 fn three_polls() -> impl Future<Output = ()> {
     let mut left = 2;
@@ -66,6 +77,21 @@ drop_sweep! {
     test: an_exit_is_seen_at_every_unfinished_drop,
     dropped_exit: 7,
     case: |cancel| cancel_at(Guarded::new(Exit, three_polls()), cancel, |_| {}),
+}
+
+drop_sweep! {
+    policy: ExitOnceBegun,
+    test: a_sweep_takes_an_outcome_for_each_point,
+    dropped_exit: |point| if point == Cancel::Unpolled { 0 } else { 7 },
+    case: |cancel| {
+        let begun = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::clone(&begun);
+        let call = Guarded::new(ExitOnceBegun(begun), async move {
+            inner.fetch_add(1, Ordering::SeqCst);
+            three_polls().await;
+        });
+        cancel_at(call, cancel, |_| {})
+    },
 }
 
 /// The control: a call that holds nothing has no policy to run.

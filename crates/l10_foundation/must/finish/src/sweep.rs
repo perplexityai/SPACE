@@ -85,13 +85,32 @@ pub fn cancel_at<F: Future>(future: F, cancel: Cancel, mut advance: impl FnMut(u
     polls
 }
 
+/// The exit code a sweep expects of the case at each unfinished point: one code
+/// for every point, or a function of the point.
+pub trait Expected {
+    fn exit_at(&self, point: Cancel) -> i32;
+}
+
+impl Expected for i32 {
+    fn exit_at(&self, _: Cancel) -> i32 {
+        *self
+    }
+}
+
+impl<F: Fn(Cancel) -> i32> Expected for F {
+    fn exit_at(&self, point: Cancel) -> i32 {
+        self(point)
+    }
+}
+
 /// Runs the sweep of the test `name`. [`crate::drop_sweep!`] calls this.
 ///
 /// `case` builds the call and gives it to [`cancel_at`]. A drop at an
-/// unfinished point must end the process of the case with `dropped_exit`. With
-/// 0, for a policy that does not end the process, the case asserts what the
-/// policy did after `cancel_at` returns. A completed call must exit with 0.
-pub fn run(name: &str, dropped_exit: i32, case: impl FnOnce(Cancel) -> u32) {
+/// unfinished point must end the process of the case with the code that
+/// `dropped_exit` gives for that point. Where it is 0, for a point at which the
+/// policy does not end the process, the case asserts what was done after
+/// `cancel_at` returns. A completed call must exit with 0.
+pub fn run(name: &str, dropped_exit: impl Expected, case: impl FnOnce(Cancel) -> u32) {
     // libtest names a test without the name of its crate.
     let name = name.split_once("::").map_or(name, |(_, test)| test);
     if let Ok(point) = std::env::var(POINT) {
@@ -104,7 +123,7 @@ pub fn run(name: &str, dropped_exit: i32, case: impl FnOnce(Cancel) -> u32) {
     let mut points = vec![Cancel::Unpolled];
     points.extend((1..polls).map(Cancel::Pending));
     for point in &points {
-        expect(name, *point, dropped_exit);
+        expect(name, *point, dropped_exit.exit_at(*point));
     }
     let points: Vec<String> = points.iter().map(Cancel::to_string).collect();
     say(&format!(
@@ -178,6 +197,7 @@ fn say(line: &str) {
 /// pplx_space_must_finish::drop_sweep! {
 ///     policy: ReleaseLease,
 ///     test: a_dropped_renewal_releases_the_lease,
+///     // or `|point| if point == Cancel::Unpolled { 0 } else { 75 }`
 ///     dropped_exit: 0,
 ///     case: |cancel| { /* build, `cancel_at`, assert */ },
 /// }
