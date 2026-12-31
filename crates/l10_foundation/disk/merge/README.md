@@ -174,8 +174,8 @@ Not here: the code that starts the process.
 
 - A layer is opened from the node's own file that the request names, inside `directory`, and a symbolic link is not followed. There is no store client here, so a run with a layer that has no file on the node is refused.
 - The engine opens each layer of the run with the id and the file size that the request gives for it, and refuses a file that has others. The compare opens the merged file with what was kept when it was written, so it takes no other file.
-- The merged layer is written by the engine, with `merged` as its layer id and `under` as its parent. The trailer of the oldest layer of the run must name `under`, or an id of `under_stands_for`; else nothing is written. The newest layer of the run must answer to the ids that `stands_for` records for it. The user tags of the run are not carried over.
-- The compare refuses a merged layer that does not have a record for exactly the sectors that have one in some layer of the run, and then reads every byte of the virtual disk.
+- The merged layer is written by the engine, with `merged` as its layer id and `under` as its parent. The trailer of the oldest layer of the run must name `under`, or, when there is an `under`, an id of `under_stands_for`; else nothing is written. The first id of `stands_for` must be that of the newest layer of the run, and that layer must answer to the ids that follow it. The user tags of the run are not carried over.
+- The compare refuses a merged layer that does not have a record for exactly the sectors that have one in some layer of the run, nor one whose index, as it lies on the disk, has a record past the virtual size, and then reads every byte of the virtual disk.
 - A build and a compare each have up to 8 reads out at once (`with_reads_in_flight`). `with_rate_cap` caps the bytes a second that are read and written in the layer files. `EngineFiles::new` also reads both from `PPLX_MERGE_HELPER_READS_IN_FLIGHT` (1 to 8) and `PPLX_MERGE_HELPER_MIB_PER_SECOND` (0 or unset is no cap).
 - `with_read_ahead` asks the kernel to read ahead in the files of the run during the copy. It is off unless set.
 

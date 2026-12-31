@@ -608,7 +608,7 @@ fn write_merged<L: LayerFiles>(
     let (size, digest) = size_and_hash(temporary, |bytes| layers.pace_read(bytes))
         .map_err(|error| format!("cannot read the merged file back: {error}"))?;
     let digest = if request.name_by_piece_list {
-        list_root(temporary)
+        list_root(temporary, |bytes| layers.pace_read(bytes))
             .map_err(|error| format!("cannot list the pieces of the merged file: {error}"))?
     } else {
         digest
@@ -620,10 +620,25 @@ fn write_merged<L: LayerFiles>(
 }
 
 /// The SHA-256 of the piece list of the file, in lower-case hex.
-fn list_root(path: &Path) -> io::Result<String> {
-    Ok(hex::encode(
-        PieceList::read_layer(File::open(path)?)?.root(),
-    ))
+fn list_root(path: &Path, pace: impl Fn(usize)) -> io::Result<String> {
+    let file = Paced {
+        file: File::open(path)?,
+        pace,
+    };
+    Ok(hex::encode(PieceList::read_layer(file)?.root()))
+}
+
+/// A file of which each read waits for `pace` first.
+struct Paced<P> {
+    file: File,
+    pace: P,
+}
+
+impl<P: Fn(usize)> Read for Paced<P> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        (self.pace)(buffer.len());
+        self.file.read(buffer)
+    }
 }
 
 /// Syncs the file, then asks the kernel to drop its cached pages, so that a

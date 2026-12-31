@@ -17,9 +17,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 #[cfg(target_os = "linux")]
 use nix::errno::Errno;
+use nix::fcntl::OFlag;
 #[cfg(target_os = "linux")]
 use nix::fcntl::{FallocateFlags, fallocate};
-use nix::fcntl::{OFlag, PosixFadviseAdvice, posix_fadvise};
+#[cfg(target_os = "linux")]
+use nix::fcntl::{PosixFadviseAdvice, posix_fadvise};
 use nix::sys::statvfs::fstatvfs;
 use pplx_space_disk_engine::lsmt_file::error::{FileError, Result as FileResult};
 use pplx_space_disk_engine::lsmt_file::io::virtual_file::VirtualFile;
@@ -30,12 +32,14 @@ use pplx_space_disk_engine::lsmt_file::{
     LSMTReadOnlyFile, SealProof, SealedLayer, StandIns, meta_sha256, open_file_ro,
     open_files_ro_unchecked, read_sealed_parent_uuid, read_stand_ins, stand_in_tag,
 };
+use pplx_space_disk_engine::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use pplx_space_disk_engine::lsmt_index::index::ReadOnlyIndex;
 use pplx_space_disk_pieces::{Builder as ListBuilder, PieceList};
 use sha2::{Digest as _, Sha256};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
+use zerocopy::FromBytes as _;
 
 use crate::helper::{HeldBuild, LayerFiles, MergedIds};
 use crate::pace::{Pace, PaceError, Pacer};
@@ -288,12 +292,15 @@ impl NodeFile {
         };
         #[cfg(test)]
         tests::asked_ahead(offset, len);
+        #[cfg(target_os = "linux")]
         let _ = posix_fadvise(
             &self.file,
             offset,
             len,
             PosixFadviseAdvice::POSIX_FADV_WILLNEED,
         );
+        #[cfg(not(target_os = "linux"))]
+        let _ = (offset, len);
     }
 }
 
@@ -483,16 +490,59 @@ fn covered(index: &ReadOnlyIndex, end: u64) -> Vec<(u64, u64, bool)> {
     ranges
 }
 
+/// Whether each record in the index of the sealed layer in `file`, as it lies
+/// on the disk, ends at or before the sector `end`. An open cuts the index at
+/// the virtual size, so an opened layer cannot tell. Only for a file that has
+/// opened.
+async fn records_end_by(file: &Arc<dyn VirtualFile>, end: u64) -> Result<bool, String> {
+    const RECORD: usize = size_of::<DiskSegmentMapping>();
+    let size = file.size().await.map_err(text)?;
+    let at = size
+        .checked_sub(HeaderTrailer::SPACE)
+        .ok_or("the file has no trailer")?;
+    let block = file
+        .read_at(at, size_of::<HeaderTrailer>())
+        .await
+        .map_err(text)?;
+    let trailer = HeaderTrailer::read_from_bytes(&block).map_err(|_| "the trailer is short")?;
+    let mut offset = trailer.index_offset.get();
+    let mut left = trailer
+        .index_size
+        .get()
+        .checked_mul(RECORD as u64)
+        .ok_or("the index is too long")?;
+    while left > 0 {
+        let len = usize::try_from(left).map_or(CHUNK, |left| left.min(CHUNK));
+        let bytes = file.read_at(offset, len).await.map_err(text)?;
+        if bytes.len() != len {
+            return Err("a read of the index ended early".to_owned());
+        }
+        for record in bytes.as_chunks::<RECORD>().0 {
+            let record = DiskSegmentMapping::read_from_bytes(record)
+                .map_err(|_| "a record of the index is short")?;
+            let mapping = record.to_memory().map_err(text)?;
+            // A record of length 0 only fills the index to a block.
+            if mapping.length() > 0 && mapping.end() > end {
+                return Ok(false);
+            }
+        }
+        offset += len as u64;
+        left -= len as u64;
+    }
+    Ok(true)
+}
+
 /// Holds `bytes` of the disk for `file` and leaves its length.
 fn hold(file: &File, bytes: u64) -> io::Result<HeldBuild> {
     let found = fstatvfs(file)?;
     // Asked first: a file system may take all it has before it says no.
-    #[allow(clippy::useless_conversion)]
-    let free = u64::from(found.blocks_available()).saturating_mul(u64::from(found.fragment_size()));
+    // The width of the two counts differs by platform; each widens to `u128`.
+    let free =
+        u128::from(found.blocks_available()).saturating_mul(u128::from(found.fragment_size()));
     let Ok(length) = i64::try_from(bytes) else {
         return Ok(HeldBuild::NoRoom);
     };
-    if bytes > free {
+    if u128::from(bytes) > free {
         return Ok(HeldBuild::NoRoom);
     }
     #[cfg(target_os = "linux")]
@@ -503,6 +553,8 @@ fn hold(file: &File, bytes: u64) -> io::Result<HeldBuild> {
         Err(Errno::EOPNOTSUPP | Errno::ENOSYS) => {}
         Err(error) => return Err(error.into()),
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = length;
     Ok(HeldBuild::Built)
 }
 
@@ -521,7 +573,9 @@ impl EngineFiles {
         self.block_on(async {
             let parent = read_sealed_parent_uuid(&oldest.file).await.map_err(text)?;
             let lies_on_it = parent == named.under
-                || parent.is_some_and(|parent| named.under_stands_for.contains(&parent));
+                || parent.is_some_and(|parent| {
+                    named.under.is_some() && named.under_stands_for.contains(&parent)
+                });
             if !lies_on_it {
                 return Err(format!(
                     "the oldest layer of the run names the parent {parent:?}, \
@@ -534,6 +588,9 @@ impl EngineFiles {
             // would not open. The record has none of a layer fetched from the
             // store.
             let newest = run.last().ok_or("the run has no layer")?;
+            if named.stands_for.first() != Some(&newest.proof.uuid()) {
+                return Err(OTHER_STAND_INS.to_owned());
+            }
             let written = read_stand_ins(&newest.file).await.map_err(text)?;
             let rest = named.stands_for.get(1..).unwrap_or_default();
             let recorded = (!rest.is_empty()).then(|| StandIns::new(rest));
@@ -763,7 +820,13 @@ impl LayerFiles for EngineFiles {
             let size = size.ok_or("the run has no layer")?;
             // The oldest of a run names the layer under it, which is not here.
             let through_run = open_files_ro_unchecked(&files).await.map_err(text)?;
+            let merged_file = Arc::clone(&merged.file);
             let merged = open_layer(merged).await?;
+            // A source layer may hold records past the virtual size, which the
+            // merge leaves out. The merged layer must hold none.
+            if !records_end_by(&merged_file, size.div_ceil(512)).await? {
+                return Ok(false);
+            }
             // The engine reads the records of one call this many at a time.
             for file in [&through_run, &merged] {
                 file.set_max_concurrent_segment_reads(depth).map_err(text)?;
@@ -782,8 +845,6 @@ impl LayerFiles for EngineFiles {
             if merged_records != recorded {
                 return Ok(false);
             }
-            // A source layer may hold records past the virtual size, which the
-            // merge leaves out. The merged layer must hold none.
             if covered(&expected, size.div_ceil(512)) != covered(&found, u64::MAX) {
                 return Ok(false);
             }

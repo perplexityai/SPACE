@@ -93,13 +93,14 @@ pub(super) fn before_write() -> FileResult<()> {
     }
 }
 
-/// A merged layer with no layer under its run.
-fn bottom(merged: Uuid) -> MergedIds<'static> {
+/// A merged layer with no layer under its run. `stands_for` starts with the id
+/// of the newest layer of the run.
+fn bottom(merged: Uuid, stands_for: &[Uuid]) -> MergedIds<'_> {
     MergedIds {
         merged,
         under: None,
         under_stands_for: &[],
-        stands_for: const { &[Uuid::from_u128(1)] },
+        stands_for,
     }
 }
 
@@ -768,7 +769,11 @@ fn gated_run(want: usize) -> (Volume, Vec<SealedLayer>, Arc<Gate>, PathBuf) {
         .collect();
     let target = volume.path("built");
     engine
-        .build(&sources, &target, &bottom(Uuid::from_u128(9)))
+        .build(
+            &sources,
+            &target,
+            &bottom(Uuid::from_u128(9), &[layer_id(1)]),
+        )
         .unwrap();
     let run = sources
         .into_iter()
@@ -833,7 +838,7 @@ fn a_build_writes_the_same_file_with_any_count_of_reads_and_none_after_a_failed_
             .engine()
             .with_reads_in_flight(NonZeroUsize::new(reads).unwrap());
         engine
-            .build(&run, &target, &bottom(Uuid::from_u128(9)))
+            .build(&run, &target, &bottom(Uuid::from_u128(9), &[layer_id(1)]))
             .map(|()| fs::read(target).unwrap())
     };
 
@@ -862,7 +867,11 @@ fn without_a_cap_no_sync_is_left_more_than_a_part_to_write() {
     MOST_UNSYNCED.set(0);
 
     engine
-        .build(&run, &volume.path("built"), &bottom(request.merged))
+        .build(
+            &run,
+            &volume.path("built"),
+            &bottom(request.merged, &request.stands_for),
+        )
         .unwrap();
 
     let most = MOST_UNSYNCED.get();
@@ -888,7 +897,9 @@ fn a_rate_cap_is_charged_for_every_read_and_write() {
     let charged = || engine.pacer.as_ref().unwrap().take_charged();
     charged();
 
-    engine.build(&run, &built, &bottom(request.merged)).unwrap();
+    engine
+        .build(&run, &built, &bottom(request.merged, &request.stands_for))
+        .unwrap();
     let build = charged();
     assert!(engine.equals_run(&run, &built).unwrap());
     let compare = charged();
@@ -922,7 +933,11 @@ fn a_pace_sets_the_cap_and_the_reads_in_flight() {
 
     let start = Instant::now();
     engine
-        .build(&run, &volume.path("built"), &bottom(request.merged))
+        .build(
+            &run,
+            &volume.path("built"),
+            &bottom(request.merged, &request.stands_for),
+        )
         .unwrap();
 
     // 3 MiB read and 3 MiB written at 32 MiB a second, less the last call,
@@ -1073,7 +1088,11 @@ fn a_zeroed_range_is_not_equal_to_a_hole() {
     };
     let target = volume.path("built");
     engine
-        .build(&[open(0), open(1)], &target, &bottom(Uuid::from_u128(9)))
+        .build(
+            &[open(0), open(1)],
+            &target,
+            &bottom(Uuid::from_u128(9), &[layer_id(1)]),
+        )
         .unwrap();
     assert!(engine.equals_run(&[open(0), open(1)], &target).unwrap());
     let third = SourceLayer {
@@ -1142,7 +1161,7 @@ fn stored_zeros_a_zero_record_and_a_hole_are_not_equal_to_each_other() {
             .build(
                 &run_of(&engine, merged),
                 &target,
-                &bottom(Uuid::from_u128(9)),
+                &bottom(Uuid::from_u128(9), &[layer_id(3)]),
             )
             .unwrap();
         for run in 0..3 {
@@ -1518,12 +1537,132 @@ fn records_past_the_virtual_size_are_left_out_of_the_merged_layer() {
     volume.merge(0..2, 9);
 
     assert_eq!(volume.read(), disk);
-    volume.runtime.block_on(async {
-        let merged = proven(local(&volume.path(&volume.list[0]))).await.unwrap();
-        let merged = open_layer(merged).await.unwrap();
-        let index = merged.index_view().unwrap();
-        assert!(index.mappings().iter().all(|m| m.end() <= end));
-    });
+    // An open would cut the records at the virtual size, so the file is read.
+    let records = raw_records(&volume.path(&volume.list[0]));
+    assert!(records.iter().any(|m| m.length() > 0));
+    assert!(
+        records.iter().all(|m| m.length() == 0 || m.end() <= end),
+        "{records:?}"
+    );
+}
+
+/// The trailer of a layer file and the records of its index, as they lie in it.
+fn raw_records(path: &Path) -> Vec<SegmentMapping> {
+    let bytes = fs::read(path).unwrap();
+    let (trailer, _) = HeaderTrailer::read_from_prefix(&bytes[bytes.len() - 4096..]).unwrap();
+    let at = usize::try_from(trailer.index_offset.get()).unwrap();
+    let len = usize::try_from(trailer.index_size.get()).unwrap() * 16;
+    bytes[at..at + len]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|record| {
+            let record = DiskSegmentMapping::read_from_bytes(record).unwrap();
+            record.to_memory().unwrap()
+        })
+        .collect()
+}
+
+/// An open cuts such a record off, so the compare reads the index of the file.
+#[test]
+fn a_merged_layer_with_a_record_past_the_virtual_size_is_not_equal_to_its_run() {
+    let volume = Volume::new(SIZE, &layers());
+    let engine = volume.engine();
+    let request = volume.request(0..3, 9);
+    let run: Vec<_> = request
+        .run
+        .iter()
+        .map(|layer| engine.open(&volume.directory, layer).unwrap())
+        .collect();
+    let built = volume.path("built");
+    engine
+        .build(&run, &built, &bottom(request.merged, &request.stands_for))
+        .unwrap();
+    assert!(engine.equals_run(&run, &built).unwrap());
+
+    // A zero record at the first sector past the disk goes after the last one,
+    // in the padding of the index, so the id and the file size stay.
+    let count = raw_records(&built).len();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&built)
+        .unwrap();
+    let mut bytes = [0; size_of::<HeaderTrailer>()];
+    let trailer_at = file.metadata().unwrap().len() - 4096;
+    file.read_exact_at(&mut bytes, trailer_at).unwrap();
+    let mut trailer = HeaderTrailer::read_from_bytes(&bytes).unwrap();
+    let past = SegmentMapping::new(SIZE / 512, 1, NO_PHYSICAL_OFFSET, true, 0);
+    let record = DiskSegmentMapping::from_memory(&past).unwrap();
+    let at = trailer.index_offset.get() + count as u64 * 16;
+    assert!(at + 16 <= trailer_at, "no room for a record");
+    file.write_all_at(record.as_bytes(), at).unwrap();
+    trailer.index_size = U64::new(count as u64 + 1);
+    file.write_all_at(trailer.as_bytes(), trailer_at).unwrap();
+    assert_eq!(raw_records(&built).len(), count + 1);
+
+    assert!(!engine.equals_run(&run, &built).unwrap());
+}
+
+/// A record with no layer under the run has no other ids of one either. A
+/// merged layer with no parent would not show what the run lies on.
+#[test]
+fn an_alias_of_a_layer_under_the_run_is_refused_when_there_is_none() {
+    let volume = Volume::new(SIZE, &layers());
+    let mut request = volume.request(2..5, 9);
+    request.under = None;
+    request.under_stands_for = vec![layer_id(1)];
+
+    let outcome = volume.helper(&request, &volume.engine());
+
+    assert!(
+        matches!(&outcome, BuildOutcome::Failed { reason } if reason.contains("names the parent")),
+        "{outcome:?}"
+    );
+    assert!(!volume.path(&request.file).exists());
+}
+
+/// A layer above the run names its newest layer, so the merged layer must
+/// answer to that id.
+#[test]
+fn a_record_whose_first_id_is_not_the_newest_layer_of_the_run_is_refused() {
+    let volume = Volume::new(SIZE, &layers());
+    for other in [layer_id(3), Uuid::from_u128(77)] {
+        let mut request = volume.request(2..5, 9);
+        request.stands_for = vec![other];
+
+        let outcome = volume.helper(&request, &volume.engine());
+
+        assert!(
+            matches!(&outcome, BuildOutcome::Failed { reason } if reason.contains("other ids")),
+            "{other}: {outcome:?}"
+        );
+        assert!(!volume.path(&request.file).exists());
+    }
+}
+
+/// The piece list that names a merged layer is read from the whole file, under
+/// the cap as the other reads are.
+#[test]
+fn a_rate_cap_is_charged_for_the_piece_list_of_the_merged_file() {
+    let layers: Vec<Layer> = (0..3).map(|n| layer(&[(n * 2048, 2048, 1)], &[])).collect();
+    let volume = Volume::new(8 << 20, &layers);
+    let engine = volume.engine().with_rate_cap(NonZeroU64::MAX);
+    let charged = || engine.pacer.as_ref().unwrap().take_charged();
+    let mut request = volume.request(0..3, 9);
+    let helper = |request: &BuildRequest| {
+        charged();
+        let outcome = volume.helper(request, &engine);
+        assert!(matches!(outcome, BuildOutcome::Built { .. }), "{outcome:?}");
+        charged()
+    };
+
+    let plain = helper(&request);
+    request.name_by_piece_list = true;
+    let listed = helper(&request);
+
+    let merged = fs::metadata(volume.path(&request.file)).unwrap().len();
+    assert!(listed >= plain + merged, "{plain} {listed} {merged}");
 }
 
 /// Gives the engine the proof of a merged file that it did not write.
@@ -1712,6 +1851,8 @@ fn a_layer_that_is_not_the_one_of_its_record_is_not_merged() {
             let mut request = volume.request(1..4, 9);
             request.run[place].id = id.unwrap_or(request.run[place].id);
             request.run[place].size += more;
+            // `stands_for` names the newest layer as the run does, also when wrong.
+            request.stands_for = vec![request.run[2].id];
 
             let outcome = volume.helper(&request, &volume.engine());
 
@@ -1739,7 +1880,9 @@ fn a_compare_needs_a_merged_file_that_these_files_wrote() {
         .map(|layer| engine.open(&volume.directory, layer).unwrap())
         .collect();
     let built = volume.path("built");
-    engine.build(&run, &built, &bottom(request.merged)).unwrap();
+    engine
+        .build(&run, &built, &bottom(request.merged, &request.stands_for))
+        .unwrap();
     let copy = volume.path("copy");
     fs::copy(&built, &copy).unwrap();
 
