@@ -168,6 +168,65 @@ async fn node_ctl_error_statuses_reach_the_caller() {
     refusing.abort();
 }
 
+/// The volume report alone tells the transport that UNIMPLEMENTED is expected,
+/// as a node-ctl built before that RPC answers it.
+#[tokio::test]
+async fn only_the_volume_report_expects_unimplemented() {
+    let (_temp_dir, socket_path) = test_socket_path();
+    let blocked_call = Arc::new(BlockedCall::default());
+    blocked_call.release.notify_one();
+    let server = spawn_node_ctl_server(
+        &socket_path,
+        TestNodeCtl::block_mark_facet_dirty(blocked_call),
+    )
+    .await;
+    let mut client = node_ctl_test_client(socket_path, Arc::default());
+
+    client
+        .report_volume_capability(proto::ReportVolumeCapabilityRequest::default())
+        .await
+        .unwrap();
+    client
+        .get_reconciliation_status(proto::GetReconciliationStatusRequest::default())
+        .await
+        .unwrap();
+    client
+        .get_controller_state(proto::GetControllerStateRequest::default())
+        .await
+        .unwrap();
+    client
+        .refresh_facet_state(proto::RefreshFacetStateRequest::default())
+        .await
+        .unwrap();
+    client
+        .trigger_state_reconciliation(proto::TriggerStateReconciliationRequest::default())
+        .await
+        .unwrap();
+    client
+        .mark_facet_dirty(proto::MarkFacetDirtyRequest::default())
+        .await
+        .unwrap();
+    client
+        .set_facet_sync_disabled(proto::SetFacetSyncDisabledRequest::default())
+        .await
+        .unwrap();
+
+    let unimplemented = ExpectedGrpcStatus::new(tonic::Code::Unimplemented);
+    assert_eq!(
+        *client.sent_expected.lock().unwrap(),
+        [
+            ("report_volume_capability", Some(unimplemented)),
+            ("get_reconciliation_status", None),
+            ("get_controller_state", None),
+            ("refresh_facet_state", None),
+            ("trigger_state_reconciliation", None),
+            ("mark_facet_dirty", None),
+            ("set_facet_sync_disabled", None),
+        ]
+    );
+    stop_node_ctl_server(server).await;
+}
+
 async fn spawn_node_ctl_server<T>(socket_path: &Path, service: T) -> tokio::task::JoinHandle<()>
 where
     T: proto::node_ctl_server::NodeCtl,

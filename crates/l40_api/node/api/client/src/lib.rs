@@ -70,6 +70,9 @@ fn health_capability_unsupported(code: tonic::Code) -> bool {
 pub type NodeCtlGrpcClient =
     proto::node_ctl_client::NodeCtlClient<GrpcClientTrace<tonic::transport::Channel>>;
 
+#[cfg(test)]
+type SentExpected = Arc<std::sync::Mutex<Vec<(&'static str, Option<ExpectedGrpcStatus>)>>>;
+
 /// Lazily connected node-ctl client over its node-local Unix socket.
 ///
 /// Clones share one evictable cached generated client while running independent
@@ -78,6 +81,10 @@ pub type NodeCtlGrpcClient =
 #[derive(Clone)]
 pub struct NodeCtlLazyClient {
     cache: Arc<tokio::sync::Mutex<NodeCtlClientCache>>,
+    /// The expected status on each request handed to the transport. The mark is
+    /// a request extension, which never reaches a server.
+    #[cfg(test)]
+    sent_expected: SentExpected,
 }
 
 #[derive(Clone)]
@@ -685,6 +692,8 @@ impl NodeCtlLazyClient {
     fn new(connect: NodeCtlConnectFn) -> Self {
         Self {
             cache: Arc::new(tokio::sync::Mutex::new(NodeCtlClientCache::new(connect))),
+            #[cfg(test)]
+            sent_expected: Arc::default(),
         }
     }
 
@@ -724,6 +733,11 @@ impl NodeCtlLazyClient {
                     if let Some(expected) = expected {
                         expected.mark(&mut request);
                     }
+                    #[cfg(test)]
+                    self.sent_expected
+                        .lock()
+                        .unwrap()
+                        .push((command, request.extensions().get().copied()));
                     let response = operation(client.client.clone(), request);
                     async move {
                         *last_client.lock().await = Some(client.clone());
