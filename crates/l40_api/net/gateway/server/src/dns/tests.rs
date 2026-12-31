@@ -407,3 +407,77 @@ fn exemption_dns_evidence_never_grants_egress() {
         assert!(!cache.contains_host_binding(ip, host));
     }
 }
+
+fn write_raw_labels(out: &mut Vec<u8>, labels: &[&[u8]]) {
+    for label in labels {
+        out.push(u8::try_from(label.len()).expect("label fits in wire length octet"));
+        out.extend_from_slice(label);
+    }
+    out.push(0);
+}
+
+fn dns_raw_cname_a_response(owner: &[&[u8]], cname: &[&[u8]], ip: [u8; 4], ttl: u32) -> Vec<u8> {
+    let mut out = vec![
+        0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+    ];
+    write_raw_labels(&mut out, owner);
+    out.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    write_raw_labels(&mut out, owner);
+    out.extend_from_slice(&[0x00, 0x05, 0x00, 0x01]);
+    out.extend_from_slice(&ttl.to_be_bytes());
+    let len_pos = out.len();
+    out.extend_from_slice(&[0x00, 0x00]);
+    let before = out.len();
+    write_raw_labels(&mut out, cname);
+    let rdlen = u16::try_from(out.len() - before).unwrap();
+    out[len_pos..len_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
+    write_raw_labels(&mut out, cname);
+    out.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    out.extend_from_slice(&ttl.to_be_bytes());
+    out.extend_from_slice(&[0x00, 0x04]);
+    out.extend_from_slice(&ip);
+    out
+}
+
+#[test]
+fn wire_label_containing_dot_cannot_satisfy_two_label_wildcard() {
+    let policy = policy(
+        vec![EgressDestinationV1::WildcardDomain(
+            "*.*.svc.example.test".parse().unwrap(),
+        )],
+        vec![],
+    );
+    let cache = DnsAllowCache::default();
+
+    // A single raw wire label containing '.' must not be joined into two labels.
+    let dotted_owner = dns_raw_cname_a_response(
+        &[b"service.one", b"svc", b"example", b"test"],
+        &[b"edge", b"example", b"net"],
+        [93, 184, 216, 34],
+        60,
+    );
+    assert!(!cache.observe_response(&dotted_owner, &policy));
+    assert!(!cache.allows_ip(example_ip(), &policy));
+    assert!(!cache.contains_host_binding(example_ip(), "service.one.svc.example.test"));
+
+    // A literal '.' in a CNAME target label is equally malformed.
+    let dotted_cname = dns_raw_cname_a_response(
+        &[b"service", b"one", b"svc", b"example", b"test"],
+        &[b"edge.one", b"example", b"net"],
+        [93, 184, 216, 34],
+        60,
+    );
+    assert!(!cache.observe_response(&dotted_cname, &policy));
+    assert!(!cache.allows_ip(example_ip(), &policy));
+
+    // Distinct wire labels two levels below the suffix are still admitted.
+    let valid = dns_raw_cname_a_response(
+        &[b"service", b"one", b"svc", b"example", b"test"],
+        &[b"edge", b"example", b"net"],
+        [93, 184, 216, 34],
+        60,
+    );
+    assert!(cache.observe_response(&valid, &policy));
+    assert!(cache.allows_ip(example_ip(), &policy));
+    assert!(cache.contains_host_binding(example_ip(), "service.one.svc.example.test"));
+}

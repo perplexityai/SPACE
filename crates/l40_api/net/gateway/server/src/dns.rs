@@ -524,6 +524,11 @@ fn read_name(packet: &[u8], offset: &mut usize, depth: u8) -> Option<String> {
             return None;
         }
         let label = packet.get(*offset..(*offset).checked_add(len)?)?;
+        // A wire label cannot smuggle a label separator into the joined dotted
+        // name, or a single label like `service.one` would look like two labels.
+        if label.contains(&b'.') {
+            return None;
+        }
         labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
         *offset += len;
     }
