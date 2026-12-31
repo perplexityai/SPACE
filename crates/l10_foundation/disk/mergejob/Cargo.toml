@@ -11,13 +11,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+nix = { workspace = true, features = ["fs", "process", "resource", "signal"] }
 pplx-space-disk-merge = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+pplx-space-disk-engine = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }

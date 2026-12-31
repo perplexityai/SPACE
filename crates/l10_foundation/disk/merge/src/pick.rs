@@ -149,6 +149,16 @@ struct Candidate {
 ///
 /// `None` means that there is nothing to merge.
 pub fn pick_run(layers: &[Layer], settings: &Settings) -> Result<Option<Run>, PickError> {
+    pick_run_where(layers, settings, |_| true)
+}
+
+/// [`pick_run`] among the runs whose newest layer, by its position, passes
+/// `may_be_newest`.
+pub(crate) fn pick_run_where(
+    layers: &[Layer],
+    settings: &Settings,
+    may_be_newest: impl Fn(usize) -> bool,
+) -> Result<Option<Run>, PickError> {
     settings.check()?;
     if layers.len() > MAX_LAYERS {
         return Err(PickError::TooManyLayers {
@@ -177,6 +187,7 @@ pub fn pick_run(layers: &[Layer], settings: &Settings) -> Result<Option<Run>, Pi
         .then_some(settings.size_factor);
     // The newest layer is never part of a run, so no run starts there.
     let candidates = (0..layers.len().saturating_sub(1))
+        .filter(|&newest| may_be_newest(newest))
         .map(|start| grow(layers, start, size_factor))
         .filter(|candidate| candidate.count >= 2);
     let best = match by {

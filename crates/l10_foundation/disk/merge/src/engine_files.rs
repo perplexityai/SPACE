@@ -244,6 +244,16 @@ impl EngineFiles {
         Ok(())
     }
 
+    /// The compare then opens the kept file as one that stands in for `ids`,
+    /// and refuses it when the tag of its trailer names others.
+    fn keep_stand_ins(&self, ids: StandIns) -> Result<(), String> {
+        let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, proof)) = built.as_mut() {
+            *proof = proof.with_stand_ins(ids).map_err(text)?;
+        }
+        Ok(())
+    }
+
     fn proof_of(&self, target: &Path) -> Result<SealProof, String> {
         let built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
         built
@@ -308,6 +318,15 @@ impl NodeFile {
     }
 }
 
+/// Passes on the result of a sync of the data, which the tests count.
+fn data_synced(result: io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    if result.is_ok() {
+        tests::synced();
+    }
+    result
+}
+
 #[async_trait]
 impl VirtualFile for NodeFile {
     async fn read_at(&self, offset: u64, len: usize) -> FileResult<Bytes> {
@@ -329,9 +348,11 @@ impl VirtualFile for NodeFile {
         self.pace(data.len());
         self.file.write_all_at(data, offset)?;
         let unsynced = self.unsynced.fetch_add(data.len(), Ordering::Relaxed) + data.len();
+        #[cfg(test)]
+        tests::wrote(data.len());
         if unsynced >= SYNC_EVERY {
             self.unsynced.store(0, Ordering::Relaxed);
-            self.file.sync_data()?;
+            data_synced(self.file.sync_data())?;
         }
         #[cfg(test)]
         tests::left_unsynced(self.unsynced.load(Ordering::Relaxed));
@@ -649,9 +670,8 @@ impl EngineFiles {
             }
             // Refused before the file is made: a set over the engine's most ids
             // cannot be written short, a layer above would not open.
-            let tag = StandIns::new(named.stands_for)
-                .and_then(|ids| stand_in_tag(named.merged, &ids))
-                .map_err(text)?;
+            let ids = StandIns::new(named.stands_for).map_err(text)?;
+            let tag = stand_in_tag(named.merged, &ids).map_err(text)?;
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -697,6 +717,7 @@ impl EngineFiles {
                 kept.set_len(length).map_err(text)?;
             }
             self.keep_proof(target, named.merged, written)?;
+            self.keep_stand_ins(ids)?;
             Ok(HeldBuild::Built)
         })
     }

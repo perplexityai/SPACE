@@ -25,7 +25,7 @@ use pplx_space_disk_engine::lsmt_file::io::virtual_file::VirtualFile;
 use pplx_space_disk_engine::lsmt_file::merge::plan_merge;
 use pplx_space_disk_engine::lsmt_file::{
     LSMTReadOnlyFile, LayerInfo, SealedLayer, StandIns, create_file_rw, open_file_rw,
-    open_files_ro_unchecked, read_seal_proof, stack_files, stand_in_tag,
+    open_files_ro_unchecked, read_seal_proof, read_sealed_parent_uuid, stack_files, stand_in_tag,
 };
 use pplx_space_disk_engine::lsmt_index::format::{
     DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET,
@@ -39,11 +39,14 @@ use zerocopy::{FromBytes as _, IntoBytes as _};
 
 use super::{EngineFiles, open_layer};
 use crate::HeldBuild;
+use crate::act::Outcome;
 use crate::helper::sync_and_drop_cache;
 use crate::pace::{MIB_PER_SECOND_VAR, Pace, READS_IN_FLIGHT_VAR};
 use crate::{
-    BuildOutcome, BuildRequest, LayerFiles, LeastGain, MergedIds, SourceLayer, build_outcome,
-    merged_file_name, merged_temporary_name, run_helper,
+    Act as JobAct, ActKind, BuildOutcome, BuildRequest, Config, Decision, Done, HelperGate,
+    LayerFiles, LayerIds, LeastGain, ListLayer, MergedIds, RegisterOutcome, Settings, SourceLayer,
+    TakeUp, UploadOutcome, VolumeMerge, build_outcome, merged_file_name, merged_temporary_name,
+    run_helper,
 };
 
 #[derive(Clone, Copy)]
@@ -74,6 +77,21 @@ thread_local! {
 /// slow disk grows with them.
 pub(super) fn left_unsynced(bytes: usize) {
     MOST_UNSYNCED.set(MOST_UNSYNCED.get().max(bytes));
+}
+
+thread_local! {
+    /// The bytes written since the last sync that was made, and their most.
+    /// Counted apart from the file's own count, which a sync need not follow.
+    static BETWEEN_SYNCS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+pub(super) fn wrote(bytes: usize) {
+    let (since, most) = BETWEEN_SYNCS.get();
+    BETWEEN_SYNCS.set((since + bytes, most.max(since + bytes)));
+}
+
+pub(super) fn synced() {
+    BETWEEN_SYNCS.set((0, BETWEEN_SYNCS.get().1));
 }
 
 pub(super) fn before_write() -> FileResult<()> {
@@ -880,6 +898,71 @@ fn without_a_cap_no_sync_is_left_more_than_a_part_to_write() {
 
     let most = MOST_UNSYNCED.get();
     assert!(most > 0 && most < super::SYNC_EVERY, "{most}");
+}
+
+#[test]
+fn without_a_cap_the_data_is_synced_after_each_part() {
+    let layers: Vec<Layer> = (0..3)
+        .map(|n| layer(&[(n * 16384, 16384, 1)], &[]))
+        .collect();
+    let volume = Volume::new(64 << 20, &layers);
+    let engine = volume.engine();
+    let request = volume.request(0..3, 9);
+    let run: Vec<_> = request
+        .run
+        .iter()
+        .map(|layer| engine.open(&volume.directory, layer).unwrap())
+        .collect();
+    BETWEEN_SYNCS.set((0, 0));
+
+    engine
+        .build(
+            &run,
+            &volume.path("built"),
+            &bottom(request.merged, &request.stands_for),
+        )
+        .unwrap();
+
+    // The write that reaches the part is synced with it.
+    let (_, most) = BETWEEN_SYNCS.get();
+    assert!(
+        most > 0 && most <= super::SYNC_EVERY + super::CHUNK,
+        "{most}"
+    );
+}
+
+/// The open takes the ids that a merged layer answers to from the tag of its
+/// trailer, so a tag that changed on the disk must not pass the compare.
+#[test]
+fn a_changed_stand_in_tag_after_the_sync_does_not_pass_the_compare() {
+    let volume = Volume::new(SIZE, &layers());
+    let engine = volume.engine();
+    let request = volume.request(0..3, 9);
+    let run: Vec<_> = request
+        .run
+        .iter()
+        .map(|layer| engine.open(&volume.directory, layer).unwrap())
+        .collect();
+    let target = volume.path("built");
+    engine
+        .build(&run, &target, &bottom(request.merged, &request.stands_for))
+        .unwrap();
+    engine.settle(&target).unwrap();
+    assert!(engine.equals_run(&run, &target).unwrap());
+
+    let mut bytes = fs::read(&target).unwrap();
+    let id = request.stands_for[0];
+    let at = bytes
+        .windows(16)
+        .rposition(|window| window == id.as_bytes())
+        .unwrap();
+    let trailer = bytes.len() - usize::try_from(HeaderTrailer::SPACE).unwrap();
+    assert!(at >= trailer, "the id is not in the trailer");
+    bytes[at] ^= 1;
+    fs::write(&target, bytes).unwrap();
+
+    let reason = engine.equals_run(&run, &target).unwrap_err();
+    assert!(reason.contains("is listed to stand in for"), "{reason}");
 }
 
 /// The file of a refused run is not made.
@@ -2028,4 +2111,393 @@ fn a_compare_needs_a_merged_file_that_these_files_wrote() {
         assert!(error.contains("did not write"), "{error}");
     }
     assert!(engine.equals_run(&run, &built).unwrap());
+}
+
+/// What a job of these tests is planned from: no list is left as it is for its
+/// length, and no layer for its size.
+fn small_stack() -> Config {
+    Config {
+        pick: Settings {
+            start_above: 2,
+            size_rule_off_from: 3,
+            ..Settings::default()
+        },
+        ..Config::default()
+    }
+}
+
+/// The list as a caller's record has it for the layer files `names`, the oldest
+/// first, with the ids of [`Volume::new`].
+fn listed(volume: &Volume) -> Vec<ListLayer> {
+    volume
+        .list
+        .iter()
+        .enumerate()
+        .map(|(place, name)| listed_as(volume, name, layer_id(place)))
+        .collect()
+}
+
+fn listed_as(volume: &Volume, name: &str, id: Uuid) -> ListLayer {
+    ListLayer {
+        id,
+        size: fs::metadata(volume.path(name)).unwrap().len(),
+        holds_point: false,
+        mappings: 1,
+        digest: Some(volume.digest_of(name)),
+        file: Some(name.to_owned()),
+        key: Some(format!("key-{name}")),
+        stands_for: Vec::new(),
+    }
+}
+
+/// Gives the one id that it holds, for a job that makes one merged layer.
+struct OneId(u128);
+
+impl LayerIds for OneId {
+    fn new_layer_id(&self) -> Uuid {
+        Uuid::from_u128(self.0)
+    }
+}
+
+fn take_up(volume: &Volume, list: &[ListLayer]) -> (VolumeMerge, TakeUp) {
+    take_up_as(volume, list, 9)
+}
+
+/// [`take_up`] for a job whose merged layer gets the id `merged`.
+fn take_up_as(volume: &Volume, list: &[ListLayer], merged: u128) -> (VolumeMerge, TakeUp) {
+    let (merge, found, _) = VolumeMerge::take_up(
+        Uuid::from_u128(1),
+        volume.directory.clone(),
+        small_stack(),
+        HelperGate::new(NonZeroUsize::MIN),
+        Arc::new(OneId(merged)),
+        list,
+        false,
+    )
+    .unwrap();
+    (merge, found)
+}
+
+fn next_act(merge: &mut VolumeMerge, list: &[ListLayer]) -> JobAct {
+    let decision = merge.decide(list, 1).unwrap();
+    let Decision::Act(act) = decision else {
+        panic!("{decision:?}");
+    };
+    act
+}
+
+/// The disk of `list` through the checked open, which follows the parent that
+/// each layer names. The layer `merged` answers to `stands_for` too.
+fn served(volume: &Volume, list: &[ListLayer], merged: Uuid, stands_for: &[Uuid]) -> Vec<u8> {
+    volume.runtime.block_on(async {
+        let mut layers = Vec::new();
+        for listed in list {
+            let file = local(&volume.path(listed.file.as_ref().unwrap()));
+            let mut layer = proven(file).await.unwrap();
+            if listed.id == merged {
+                let ids = StandIns::new(stands_for).unwrap();
+                layer.proof = layer.proof.with_stand_ins(ids).unwrap();
+            }
+            layers.push(layer);
+        }
+        let lower = pplx_space_disk_engine::lsmt_file::open_files_ro(&layers)
+            .await
+            .unwrap();
+        let mut disk = vec![1; usize::try_from(volume.virtual_size).unwrap()];
+        let top = tempfile::tempdir().unwrap();
+        let mut info = LayerInfo::new(
+            local(&top.path().join("data")),
+            Some(local(&top.path().join("index"))),
+            volume.virtual_size,
+        );
+        info.parent_uuid = Some(lower.get_uuid(0).unwrap());
+        let upper = create_file_rw(info).await.unwrap();
+        let stack = stack_files(upper, &lower).await.unwrap();
+        assert_eq!(stack.read_at_into(0, &mut disk).await.unwrap(), disk.len());
+        disk
+    })
+}
+
+/// Takes the job of the build `act` to its offer, with the real helper, and
+/// adopts it as a caller's record would. The answers of the store and of the
+/// control plane are handed in.
+fn adopt(volume: &Volume, merge: &mut VolumeMerge, list: &mut Vec<ListLayer>, act: JobAct) -> Uuid {
+    let ActKind::Build(request) = act.kind().clone() else {
+        panic!("{:?}", act.kind());
+    };
+    let outcome = volume.helper(&request, &volume.engine());
+    assert!(matches!(outcome, BuildOutcome::Built { .. }), "{outcome:?}");
+    let ticket = act.ticket;
+    drop(act.claim);
+    let outcome = Outcome::Build(outcome);
+    merge.commit(Done { outcome, ticket }).unwrap();
+    let key = format!("stored/{}", request.merged);
+    for _ in 0..2 {
+        let act = next_act(merge, list);
+        let outcome = match act.kind() {
+            ActKind::Register(_) => Outcome::Register(RegisterOutcome::Done {
+                list_version: Some(7),
+            }),
+            ActKind::Upload(_) => Outcome::Upload(UploadOutcome::Stored { key: key.clone() }),
+            other => panic!("{other:?}"),
+        };
+        let ticket = act.ticket;
+        merge.commit(Done { outcome, ticket }).unwrap();
+    }
+    let offer = merge.ready_merge().unwrap().expect("an offer");
+    let run: Vec<Uuid> = request.run.iter().map(|layer| layer.id).collect();
+    assert_eq!(offer.run, run);
+    let merged = ListLayer {
+        id: offer.merged,
+        size: offer.size,
+        holds_point: false,
+        mappings: 1,
+        digest: Some(offer.digest),
+        file: Some(offer.file),
+        key: Some(offer.key),
+        stands_for: request.stands_for,
+    };
+    let first = list.iter().position(|layer| layer.id == run[0]).unwrap();
+    list.splice(first..first + run.len(), [merged]);
+    merge.adopted(offer.merged).unwrap();
+    offer.merged
+}
+
+/// Runs the build of a job with the real helper, after the trailer of the
+/// oldest layer of its run was made to put the index where `damage` says. The
+/// build is refused with `words`, no merged file has its name, and the job
+/// still holds its run.
+fn a_job_refuses_a_damaged_index(
+    damage: impl FnOnce(&mut Vec<u8>, &HeaderTrailer) -> u64,
+    words: &str,
+) {
+    let volume = Volume::new(SIZE, &layers());
+    let list = listed(&volume);
+    let (mut merge, _) = take_up(&volume, &list);
+    let act = next_act(&mut merge, &list);
+    let ActKind::Build(mut request) = act.kind().clone() else {
+        panic!("{:?}", act.kind());
+    };
+    // The newest layer of a run is also opened the normal way before the
+    // merge reads it, so the oldest is damaged.
+    let path = volume.path(request.run[0].file.as_ref().unwrap());
+    let mut bytes = fs::read(&path).unwrap();
+    let at = bytes.len() - 4096;
+    let (mut trailer, _) = HeaderTrailer::read_from_prefix(&bytes[at..]).unwrap();
+    let index_offset = damage(&mut bytes, &trailer);
+    trailer.index_offset = index_offset.into();
+    let at = bytes.len() - 4096;
+    bytes[at..at + trailer.as_bytes().len()].copy_from_slice(trailer.as_bytes());
+    // The record is of the file as it is now: the index is what is refused.
+    request.run[0].digest = Some(sha(&bytes));
+    request.run[0].size = bytes.len() as u64;
+    fs::write(&path, bytes).unwrap();
+
+    let outcome = volume.helper(&request, &volume.engine());
+    let BuildOutcome::Failed { reason } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(
+        reason.contains("cannot build the merged file: layer 0 of the run: ")
+            && reason.contains(words),
+        "{reason}"
+    );
+    merge
+        .commit(Done {
+            outcome: Outcome::Build(outcome),
+            ticket: act.ticket,
+        })
+        .unwrap();
+
+    assert!(!volume.path(&request.file).exists());
+    assert!(!volume.path(&merged_temporary_name(&request.file)).exists());
+    let mut held: Vec<Uuid> = request.run.iter().map(|layer| layer.id).collect();
+    held.push(request.merged);
+    assert_eq!(merge.pinned_layers(), held);
+}
+
+#[test]
+fn a_job_refuses_an_index_place_outside_the_data() {
+    a_job_refuses_a_damaged_index(|_, _| 0, "index starts at 0, inside the header block");
+}
+
+#[test]
+fn a_job_refuses_a_cut_index() {
+    a_job_refuses_a_damaged_index(
+        |bytes, trailer| {
+            // Half a record of the index stays, before the trailer block.
+            let index_offset = trailer.index_offset.get();
+            let kept = usize::try_from(index_offset).unwrap() + 8;
+            bytes.drain(kept..bytes.len() - 4096);
+            index_offset
+        },
+        "past the start of the trailer block",
+    );
+}
+
+#[test]
+fn a_job_refuses_an_index_place_that_would_give_no_records() {
+    a_job_refuses_a_damaged_index(|_, _| 2048, "index starts at 2048, inside the header block");
+}
+
+#[test]
+fn a_job_refuses_an_index_record_of_length_0() {
+    a_job_refuses_a_damaged_index(
+        |bytes, trailer| {
+            let index_offset = trailer.index_offset.get();
+            let at = usize::try_from(index_offset).unwrap();
+            bytes[at..at + 16].fill(0);
+            index_offset
+        },
+        "index record 0 has length 0",
+    );
+}
+
+/// The two oldest layers are not for a run: their digests are not known, or a
+/// checkpoint names the newer of them. The merged layer names it as its parent.
+#[test]
+fn a_merge_above_layers_that_no_run_takes_reads_the_same() {
+    for point in [false, true] {
+        let volume = Volume::new(SIZE, &layers());
+        let mut list = listed(&volume);
+        if point {
+            list[1].holds_point = true;
+        } else {
+            list[0].digest = None;
+            list[1].digest = None;
+        }
+        let disk = served(&volume, &list, Uuid::nil(), &[]);
+        let (mut merge, _) = take_up(&volume, &list);
+        let act = next_act(&mut merge, &list);
+        let ActKind::Build(request) = act.kind().clone() else {
+            panic!("{:?}", act.kind());
+        };
+        assert_eq!(request.under, Some(layer_id(1)), "point: {point}");
+        let run: Vec<Uuid> = request.run.iter().map(|layer| layer.id).collect();
+        assert_eq!(run, [layer_id(2), layer_id(3)], "point: {point}");
+
+        let outcome = volume.helper(&request, &volume.engine());
+
+        assert!(matches!(outcome, BuildOutcome::Built { .. }), "{outcome:?}");
+        let merged = local(&volume.path(&request.file));
+        let parent = volume.runtime.block_on(read_sealed_parent_uuid(&merged));
+        assert_eq!(parent.unwrap(), Some(layer_id(1)), "point: {point}");
+        list.splice(2..4, [listed_as(&volume, &request.file, request.merged)]);
+        let after = served(&volume, &list, request.merged, &request.stands_for);
+        assert!(after == disk, "point: {point}");
+    }
+}
+
+/// The pick takes a pair under newer layers, the helper builds it from the real
+/// files, and it is adopted. A new serving of the adopted list, without the
+/// replaced files, reads the same disk, also with a write to the merged range
+/// saved after the pick.
+#[test]
+fn a_pair_picked_under_newer_layers_is_adopted_and_served_the_same() {
+    for written_after in [false, true] {
+        // Each layer writes sector 0 and two sectors of its own. Layer 3 makes
+        // a sector that layer 2 wrote zero.
+        let made: Vec<Layer> = (0..6_u64)
+            .map(|place| {
+                let byte = u8::try_from(place).unwrap() + 1;
+                let mut made = layer(&[(0, 1, byte), (8 + place, 2, byte)], &[]);
+                if place == 2 {
+                    made.writes.push((20, 1, byte));
+                }
+                if place == 3 {
+                    made.zeros.push((20, 1));
+                }
+                made
+            })
+            .collect();
+        let volume = Volume::new(SIZE, &made);
+        let mut list = listed(&volume);
+        list[1].holds_point = true;
+        list[4].holds_point = true;
+        let (mut merge, _) = take_up(&volume, &list);
+        let act = next_act(&mut merge, &list);
+        let ActKind::Build(request) = act.kind().clone() else {
+            panic!("{:?}", act.kind());
+        };
+        let run: Vec<Uuid> = request.run.iter().map(|layer| layer.id).collect();
+        assert_eq!(run, [layer_id(2), layer_id(3)]);
+
+        // A save after the pick, over every sector of the run.
+        if written_after {
+            let newer = layer(&[(10, 4, 200)], &[]);
+            let parent = Some(layer_id(5));
+            volume.seal("newer.layer", layer_id(6), parent, SIZE, &newer);
+            list.push(listed_as(&volume, "newer.layer", layer_id(6)));
+        }
+        let disk = served(&volume, &list, Uuid::nil(), &[]);
+
+        let offered = adopt(&volume, &mut merge, &mut list, act);
+        drop(merge);
+
+        // Stopped. The next serving has the adopted list and not the old files.
+        for replaced in ["2.layer", "3.layer"] {
+            fs::remove_file(volume.path(replaced)).unwrap();
+        }
+        let (merge, found) = take_up(&volume, &list);
+        assert_eq!(found, TakeUp::NoJob);
+        assert_eq!(merge.pinned_layers(), Vec::<Uuid>::new());
+        let after = served(&volume, &list, offered, &request.stands_for);
+        assert!(after == disk, "written after: {written_after}");
+        assert_eq!(after[20 * 512 + 8], 0);
+        let newest = if written_after { 200 } else { 4 };
+        assert_eq!(after[11 * 512 + 8], newest);
+    }
+}
+
+/// A merged layer is merged again, and so is a run that lies on one. Both need
+/// the ids that the first merged layer answers to, from the list.
+#[test]
+fn a_merged_layer_in_a_run_and_under_a_run_is_merged_and_served_the_same() {
+    for under_the_run in [false, true] {
+        let made: Vec<Layer> = (0..7_u64)
+            .map(|place| {
+                let byte = u8::try_from(place).unwrap() + 1;
+                layer(&[(0, 1, byte), (8 + place, 2, byte)], &[])
+            })
+            .collect();
+        let volume = Volume::new(SIZE, &made);
+        let mut list = listed(&volume);
+        list[1].holds_point = true;
+        list[4].holds_point = true;
+        let (mut merge, _) = take_up(&volume, &list);
+        let act = next_act(&mut merge, &list);
+        let first = adopt(&volume, &mut merge, &mut list, act);
+        assert_eq!(list[2].id, first);
+        assert_eq!(list[2].stands_for, [layer_id(3)]);
+        drop(merge);
+
+        // A checkpoint moves, so that the next run takes the merged layer or
+        // starts just above it.
+        if under_the_run {
+            list[2].holds_point = true;
+            list[3].holds_point = false;
+        } else {
+            list[1].holds_point = false;
+        }
+        let disk = served(&volume, &list, first, &[layer_id(3)]);
+        let (mut merge, _) = take_up_as(&volume, &list, 10);
+        let act = next_act(&mut merge, &list);
+        let ActKind::Build(request) = act.kind().clone() else {
+            panic!("{:?}", act.kind());
+        };
+        let run: Vec<Uuid> = request.run.iter().map(|layer| layer.id).collect();
+        if under_the_run {
+            assert_eq!(run, [layer_id(4), layer_id(5)]);
+            assert_eq!(request.under, Some(first));
+            assert_eq!(request.under_stands_for, [layer_id(3)]);
+        } else {
+            assert_eq!(run, [layer_id(0), layer_id(1), first]);
+            assert_eq!(request.stands_for, [first, layer_id(3)]);
+        }
+
+        let second = adopt(&volume, &mut merge, &mut list, act);
+
+        let after = served(&volume, &list, second, &request.stands_for);
+        assert!(after == disk, "under the run: {under_the_run}");
+    }
 }

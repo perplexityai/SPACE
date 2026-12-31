@@ -403,6 +403,7 @@ impl<H: Helper, R: Send + Sync, U: Send + Sync> Helper for Watched<H, R, U> {
             BuildOutcome::Mismatch => self.saw(Reason::Mismatch),
             BuildOutcome::Failed { .. }
             | BuildOutcome::NoRoom { .. }
+            | BuildOutcome::OutOfMemory { .. }
             | BuildOutcome::Unmergeable { .. } => self.saw(Reason::Helper),
             BuildOutcome::Built { .. } | BuildOutcome::LowGain { .. } => {}
         }

@@ -1,7 +1,7 @@
 load("//bazel:rust.bzl", "space_privileged_rbe_test_wrapper", "space_rust_library", "space_rust_test")
 
-# The visibility of lib names this package and that of the disk merge crate; that of unit_test names this package. Bazel also lets //bazel see them, because the macros _space_rust_library and _space_rust_test of bazel/rust.bzl make them. A target in the package of any other crate that names the library does not build.
-# gazelle:rust_visibility //crates/l10_foundation/disk/engine:__pkg__ //crates/l10_foundation/disk/merge:__pkg__
+# The visibility of lib names this package and those of the disk merge and disk merge job crates; that of unit_test names this package. Bazel also lets //bazel see them, because the macros _space_rust_library and _space_rust_test of bazel/rust.bzl make them. A target in the package of any other crate that names the library does not build.
+# gazelle:rust_visibility //crates/l10_foundation/disk/engine:__pkg__ //crates/l10_foundation/disk/merge:__pkg__ //crates/l10_foundation/disk/mergejob:__pkg__
 
 exports_files(
     ["Cargo.toml"],
@@ -62,6 +62,7 @@ space_rust_library(
     visibility = [
         "//crates/l10_foundation/disk/engine:__pkg__",
         "//crates/l10_foundation/disk/merge:__pkg__",
+        "//crates/l10_foundation/disk/mergejob:__pkg__",
     ],
     deps = [
         "@crates//:bytes-1.12.1",

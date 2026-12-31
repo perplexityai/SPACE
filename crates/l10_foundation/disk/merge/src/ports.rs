@@ -64,6 +64,9 @@ pub enum BuildOutcome {
     /// The disk could not hold space for the merged file, so nothing was
     /// written. The try failed, as with [`Self::Failed`].
     NoRoom { reason: String },
+    /// The helper ran out of the memory that it may take. The try failed, as
+    /// with [`Self::Failed`].
+    OutOfMemory { reason: String },
     /// The file is in place under its name and equals the run.
     Built {
         size: u64,
