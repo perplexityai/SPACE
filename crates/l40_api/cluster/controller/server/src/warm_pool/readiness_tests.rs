@@ -3341,6 +3341,72 @@ async fn fallback_excess_trim_skips_mismatched_slot_id_and_sends_uid_preconditio
     Ok(())
 }
 
+/// On the forward-rules move sweep with no labeled worker and `target = 1`,
+/// 1 verified warming Pod on an unlabeled worker plus 1 warming row whose cached
+/// Pod carries a different `PoolSlotId` annotation performs 0 deletes and keeps
+/// the valid warming Pod.
+#[tokio::test]
+async fn move_sweep_with_no_labeled_worker_skips_mismatched_warming_row() -> TestResult {
+    let db = pg_test_db().await?;
+    let p = SeededPool::new(&db.pool, 0x9f).await?;
+    set_seeded_template_policy(&p, true, 3).await?;
+    p.set_target_ready(1).await?;
+    set_pool_max_warming(&db.pool, p.config_id, 4).await?;
+    let valid = p.warming("pod-old-valid").await?;
+    let mismatched = p.warming("pod-old-mismatch").await?;
+
+    let mut pod_valid = wpod_state(&valid.pod_name, p.config_id, Some("w-old"), "Pending");
+    pod_valid.metadata.uid = Some("uid-old-valid".into());
+    pod_valid
+        .metadata
+        .annotations
+        .get_or_insert_default()
+        .insert(SANDBOX_POOL_SLOT_ID_KEY.into(), valid.id.to_string());
+
+    let mut pod_mismatch = wpod_state(&mismatched.pod_name, p.config_id, Some("w-old"), "Pending");
+    pod_mismatch.metadata.uid = Some("uid-old-other".into());
+    pod_mismatch
+        .metadata
+        .annotations
+        .get_or_insert_default()
+        .insert(SANDBOX_POOL_SLOT_ID_KEY.into(), Uuid::now_v7().to_string());
+
+    let (kube, deleted, _) = mock_kube();
+    let mut reconciler = reconcile_test_reconciler(kube, p.store.clone(), db.pool.clone());
+    reconciler.pod_cache = pod_cache_from([pod_valid, pod_mismatch]);
+    let cfg = &reconciler.pod_config;
+    let nodes = node_store_from([wnode_slots("w-old", false, true, OK, Some("4"))]);
+    let mut snapshot = NodeHealthSnapshot::capture(&nodes, &reconciler.pod_cache.store, cfg);
+    snapshot.record_forward_rules_labels(
+        &mut reconciler.forward_rules_label_ages.lock().unwrap(),
+        cfg,
+        Instant::now(),
+    );
+    let config = seeded_pool_config(&p.store, p.config_id).await;
+    let mut moving = false;
+
+    let summary = reconciler
+        .delete_excess_open_slots(&config, Some(None), &snapshot, &mut moving)
+        .await?;
+
+    assert!(!moving);
+    assert_eq!(summary.deleted_excess_slots, 0);
+    assert!(
+        deleted.lock().unwrap().is_empty(),
+        "mismatched warming row must not trigger deletion of the sole valid warming Pod"
+    );
+    let open_ids: Vec<Uuid> = p
+        .store
+        .open_slots(p.config_id)
+        .await?
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(open_ids.contains(&valid.id));
+    assert!(open_ids.contains(&mismatched.id));
+    Ok(())
+}
+
 /// `fence_open_slot_with_pod_uid` refuses to fence a slot whose stored `pod_uid`
 /// conflicts with the caller's expected UID, while still fencing on an exact match.
 #[tokio::test]
