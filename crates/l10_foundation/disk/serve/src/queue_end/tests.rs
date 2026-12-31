@@ -16,6 +16,13 @@ mod linux;
 
 const CHILD: &str = "DISK_SERVE_CHILD";
 
+/// Written by a child that runs its test. A name that matches no test exits
+/// with 0 and writes nothing.
+const STARTED: &str = "the child started";
+
+/// The start of the line that every end of the process writes.
+const ENDED: &str = "ending the process";
+
 type Told = watch::Sender<Option<&'static str>>;
 
 /// Two queues, each ended by a send and given once, and their first failure.
@@ -95,11 +102,20 @@ fn in_child_with(name: &str, value: &str) -> (Option<i32>, String) {
         .expect("piped")
         .read_to_string(&mut stderr)
         .expect("read stderr");
+    assert!(stderr.contains(STARTED), "the child ran no test: {stderr}");
     (status.code(), stderr)
 }
 
 fn is_child() -> bool {
-    std::env::var_os(CHILD).is_some()
+    let child = std::env::var_os(CHILD).is_some();
+    if child {
+        say_started();
+    }
+    child
+}
+
+fn say_started() {
+    writeln!(std::io::stderr(), "{STARTED}").expect("say that the child started");
 }
 
 fn run<F: Future>(future: F) -> F::Output {
@@ -124,6 +140,14 @@ async fn serve<Q: QueueEnds>(device: &mut ServingDevice<Q>) {
     )
     .await;
     assert!(waited.is_err(), "the wait does not return");
+}
+
+/// For an end whose line cannot be written. An end for any other reason comes
+/// before stderr is held, and writes its line.
+fn assert_ended_without_a_line(name: &str) {
+    let (code, stderr) = in_child(name);
+    assert_eq!(code, Some(75), "{stderr}");
+    assert!(!stderr.contains(ENDED), "{stderr}");
 }
 
 fn assert_ended_for(name: &str, queue: &str) {
@@ -207,14 +231,18 @@ fn hold_stderr() {
 #[test]
 fn a_held_stderr_does_not_hold_the_exit() {
     if !is_child() {
-        let (code, stderr) = in_child("a_held_stderr_does_not_hold_the_exit");
-        assert_eq!(code, Some(75), "{stderr}");
-        return;
+        return assert_ended_without_a_line("a_held_stderr_does_not_hold_the_exit");
     }
     hold_stderr();
     let (device, [ended, _running]) = two_queues();
     ended.send("slot failed").expect("end queue 0");
-    run(async { serve(&mut serving(device).await).await });
+    run(async {
+        let mut device = serving(device).await;
+        serve(&mut device).await;
+        // The wait went on: that is not the end that the parent looks for.
+        // SAFETY: `_exit` takes any status and does not return.
+        unsafe { libc::_exit(3) }
+    });
 }
 
 #[test]
@@ -418,10 +446,9 @@ fn panic_and_hold_its_report() {
 #[test]
 fn a_start_that_ends_while_a_panic_is_reported_does_not_return() {
     if !is_child() {
-        let (code, stderr) =
-            in_child("a_start_that_ends_while_a_panic_is_reported_does_not_return");
-        assert_eq!(code, Some(75), "{stderr}");
-        return;
+        return assert_ended_without_a_line(
+            "a_start_that_ends_while_a_panic_is_reported_does_not_return",
+        );
     }
     let (device, _ends) = two_queues();
     let start = async |_: &mut TwoQueues| panic_and_hold_its_report();
@@ -434,10 +461,9 @@ fn a_start_that_ends_while_a_panic_is_reported_does_not_return() {
 #[test]
 fn a_hand_over_for_the_stop_while_a_panic_is_reported_does_not_return() {
     if !is_child() {
-        let (code, stderr) =
-            in_child("a_hand_over_for_the_stop_while_a_panic_is_reported_does_not_return");
-        assert_eq!(code, Some(75), "{stderr}");
-        return;
+        return assert_ended_without_a_line(
+            "a_hand_over_for_the_stop_while_a_panic_is_reported_does_not_return",
+        );
     }
     let (device, _ends) = two_queues();
     let _device = run(async {
@@ -456,6 +482,8 @@ fn a_panic_in_the_report_does_not_hold_the_exit() {
         let (code, stderr) = in_child("a_panic_in_the_report_does_not_hold_the_exit");
         assert_eq!(code, Some(75), "{stderr}");
         assert!(!stderr.contains(DESTRUCTOR), "{stderr}");
+        // The report itself fails, so there is no line.
+        assert!(!stderr.contains(ENDED), "{stderr}");
         return;
     }
     let (device, _ends) = two_queues();

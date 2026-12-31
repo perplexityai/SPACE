@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pplx_space_ublk_transport::{
     CtrlError, CtrlOp, DevError, Geometry, QueueEnd, QueueError, QueueWorkError, ServeFailure,
@@ -115,10 +115,9 @@ fn a_stop_that_comes_in_time_is_not_ended_later() {
 #[test]
 fn a_stop_that_ends_past_the_limit_is_not_clean_while_that_is_reported() {
     if !is_child() {
-        let (code, stderr) =
-            in_child("linux::a_stop_that_ends_past_the_limit_is_not_clean_while_that_is_reported");
-        assert_eq!(code, Some(75), "{stderr}");
-        return;
+        return assert_ended_without_a_line(
+            "linux::a_stop_that_ends_past_the_limit_is_not_clean_while_that_is_reported",
+        );
     }
     // Keeps the report waiting for the whole of its own limit.
     hold_stderr();
@@ -136,10 +135,9 @@ fn a_stop_that_ends_past_the_limit_is_not_clean_while_that_is_reported() {
 #[test]
 fn a_stop_that_ends_while_a_panic_is_reported_does_not_return() {
     if !is_child() {
-        let (code, stderr) =
-            in_child("linux::a_stop_that_ends_while_a_panic_is_reported_does_not_return");
-        assert_eq!(code, Some(75), "{stderr}");
-        return;
+        return assert_ended_without_a_line(
+            "linux::a_stop_that_ends_while_a_panic_is_reported_does_not_return",
+        );
     }
     let (device, _ends) = two_queues();
     let device = Stops(device, async {
@@ -193,15 +191,18 @@ impl AwaitStop for BlockedPoll {
 #[test]
 fn a_stop_whose_first_queue_poll_blocks_ends_the_process_at_the_limit() {
     let name = "linux::a_stop_whose_first_queue_poll_blocks_ends_the_process_at_the_limit";
+    let limit = Duration::from_millis(200);
     if !is_child() {
+        let since = Instant::now();
         let (code, stderr) = in_child(name);
+        // Not before the limit.
+        assert!(since.elapsed() >= limit, "{stderr}");
         assert_eq!(code, Some(75), "{stderr}");
         assert!(stderr.contains(POLL_BLOCKS), "{stderr}");
         assert!(stderr.contains("had no end"), "{stderr}");
         return;
     }
     let (device, _ends) = two_queues();
-    let limit = Duration::from_millis(200);
     run(async { serving(BlockedPoll(device)).await.stop_within(limit).await });
 }
 
@@ -316,10 +317,10 @@ fn a_recovered_device_that_still_stands_ends_the_process() {
 }
 
 #[test]
-fn an_end_of_a_start_that_is_not_known_ends_the_process() {
+fn an_unknown_end_of_a_command_of_the_start_ends_the_process_at_the_stop() {
     if !is_child() {
         return assert_ended_for(
-            "linux::an_end_of_a_start_that_is_not_known_ends_the_process",
+            "linux::an_unknown_end_of_a_command_of_the_start_ends_the_process_at_the_stop",
             "still stands",
         );
     }
@@ -541,6 +542,7 @@ fn mapped_cases() -> Vec<(DeviceCall, DevError, bool)> {
 fn every_error_but_a_few_says_that_the_device_still_stands() {
     let name = "linux::every_error_but_a_few_says_that_the_device_still_stands";
     if let Ok(case) = std::env::var(CHILD) {
+        say_started();
         let case: usize = case.parse().expect("a case number");
         let (call, error, _) = mapped_cases().swap_remove(case);
         end_process_if_device_stands(call, &error);
@@ -555,9 +557,11 @@ fn every_error_but_a_few_says_that_the_device_still_stands() {
         .iter()
         .enumerate()
         .filter_map(|(case, (call, error, stands))| {
-            let (code, _) = in_child_with(name, &case.to_string());
+            let (code, stderr) = in_child_with(name, &case.to_string());
             let expected = Some(if *stands { 75 } else { 0 });
-            (code != expected).then(|| format!("{call:?}: {error:?}: {code:?}"))
+            let why = format!("the device still stands after {call:?}: ");
+            let said = stderr.contains(&why) == *stands;
+            (code != expected || !said).then(|| format!("{call:?}: {error:?}: {code:?}: {stderr}"))
         })
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
