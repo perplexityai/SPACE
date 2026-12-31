@@ -516,8 +516,13 @@ const (
 	WakeTransition_WAKE_TRANSITION_RESUME      WakeTransition = 2
 	WakeTransition_WAKE_TRANSITION_RESTORE     WakeTransition = 3
 	WakeTransition_WAKE_TRANSITION_START       WakeTransition = 4
-	// Wake observed an in-flight transient lifecycle transition, waited for it to
-	// settle, and then returned without issuing resume/restore/start itself.
+	// The first row Wake read was in an in-flight transient lifecycle
+	// transition. A blocking call's transition is mapped from that first row and
+	// doesn't list what the call did: one that waited for the transition to
+	// settle and then resumed, restored or started the sandbox answers it too. A
+	// non-blocking GuardedWake also answers it when the sandbox changed after the
+	// Wake read it, without waiting. Its own resume can have completed before
+	// that, for example when a Stop follows the resume.
 	WakeTransition_WAKE_TRANSITION_WAIT WakeTransition = 5
 )
 

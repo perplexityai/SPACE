@@ -843,30 +843,40 @@ impl SandboxManagerService {
     /// `expected_local_artifact_id` or `runtime_upgrade` is refused with
     /// `InvalidArgument` before any row or node call, and a sandbox with no
     /// row with `NotFound`.
-    /// Otherwise the request runs as `Wake`. Under the wake lock it waits
-    /// while a transition moves the row, a cleanup owns it or an activation
-    /// is armed on it (a non-blocking one answers `WAKE_TRANSITION_WAIT` and
-    /// starts nothing), then refuses a STARTED or PAUSED sandbox whose route
-    /// names another pod, or none, with `FailedPrecondition` before it adopts,
-    /// resumes or starts anything, and goes on from the row it compared.
-    /// Start's first read, each read after a lock wait, and the read after
-    /// route adoption compare the row and its state again, and Start's claim
-    /// compares the node execution of the row Start read. When one of them,
-    /// or the resume write, finds the row moving, settled in another state or
-    /// on another node execution, the Wake reads the row again and decides
-    /// from it, or answers `WAKE_TRANSITION_WAIT` when non-blocking. The
-    /// resume write compares again in its own transaction. Route adoption
-    /// compares the pod UID again on the row it reads, also when it has
-    /// nothing to write, and inside the adoption write's own transaction. The
-    /// row the answer is built from is compared too: a STARTED or PAUSED row
-    /// that names another pod or none, and for an answer other than a
+    /// Otherwise the request runs as `Wake`. A blocking call with
+    /// `implicit_wake_source` that the sandbox's wake policy refuses is
+    /// answered without the wait below, as `Wake` answers it. Under the wake
+    /// lock it waits while a transition moves the row, a cleanup owns it or an
+    /// activation is armed on it (a non-blocking one answers
+    /// `WAKE_TRANSITION_WAIT` and starts nothing), then refuses a STARTED or
+    /// PAUSED sandbox whose route names another pod, or none, with
+    /// `FailedPrecondition` before it adopts, resumes or starts anything, and
+    /// goes on from the row it compared. Start's first read, each read after a
+    /// lock wait, the reads before and after a restore adopts a local
+    /// checkpoint, and the read after route adoption compare the row and its
+    /// state again. While the row has no running guest they also compare the
+    /// node execution of the row the Wake decided from, as Start's claim and
+    /// the resume write do. When one of them or the activity timer write finds
+    /// the row moving, settled in another state or on another node execution,
+    /// or a transition or a cleanup that owns the row refuses the route
+    /// adoption, the Wake reads the row again and decides from it, or answers
+    /// `WAKE_TRANSITION_WAIT` when non-blocking. A route adoption refused for
+    /// any other reason is answered as it is. Under the activation lock,
+    /// before a start or restore claims the row, the route's generation and
+    /// open claim, and the wake policy of a blocking call with
+    /// `implicit_wake_source`, are checked again with the same answers. The
+    /// resume write compares the pod UID again in its own transaction. Route
+    /// adoption compares the pod UID again on the row it reads, also when it
+    /// has nothing to write, and inside the adoption write's own transaction.
+    /// The row the answer is built from is compared too: a STARTED or PAUSED
+    /// row that names another pod or none, and for an answer other than a
     /// non-blocking `WAKE_TRANSITION_WAIT` a row in any state that names
-    /// another pod, is answered with `FailedPrecondition` after the Wake's
-    /// own writes, which stay. A non-blocking `WAKE_TRANSITION_WAIT` carries
-    /// the route only when it names the requested pod. The row
-    /// can still change once the answer is sent, so the caller checks the
-    /// route it gets back. A handler's `Unimplemented` is answered as
-    /// `FailedPrecondition` (see [`guarded_handler_status`]).
+    /// another pod, is answered with `FailedPrecondition` after the Wake's own
+    /// writes, which stay. A non-blocking `WAKE_TRANSITION_WAIT` carries the
+    /// route only when it names the requested pod. The row can still change
+    /// once the answer is sent, so the caller checks the route it gets back. A
+    /// handler's `Unimplemented` is answered as `FailedPrecondition` (see
+    /// [`guarded_handler_status`]).
     pub(super) async fn guarded_wake(
         &self,
         request: Request<WakeRequest>,
