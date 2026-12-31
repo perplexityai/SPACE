@@ -45,6 +45,9 @@ space_rust_test(
     crate_features = ["default"],
     crate_name = "pplx_space_disk_serve",
     crate_root = "src/lib.rs",
+    # :lib_test_support in deps has the crate name of the transport that the
+    # library already brings; the documentation examples need only the library.
+    doc_test_deps = [],
     edition = "2024",
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     visibility = ["//visibility:public"],
