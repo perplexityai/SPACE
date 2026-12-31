@@ -1740,14 +1740,18 @@ fn the_steps_run_on_no_thread_of_the_runtime_that_was_given() {
 
 #[test]
 fn space_is_held_beyond_the_length_and_more_than_the_disk_has_is_refused() {
-    use std::os::unix::fs::MetadataExt as _;
-
     let directory = tempfile::tempdir().unwrap();
     let file = fs::File::create(directory.path().join("held")).unwrap();
-    let held = |file: &fs::File| file.metadata().unwrap().blocks() * 512;
 
     assert_eq!(super::hold(&file, 8 << 20).unwrap(), HeldBuild::Built);
-    assert!(held(&file) >= 8 << 20, "{}", held(&file));
+    // Only Linux reserves blocks; elsewhere the hold checks free space alone.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let held = file.metadata().unwrap().blocks() * 512;
+        assert!(held >= 8 << 20, "{held}");
+    }
     assert_eq!(file.metadata().unwrap().len(), 0);
 
     assert_eq!(super::hold(&file, 1 << 60).unwrap(), HeldBuild::NoRoom);
