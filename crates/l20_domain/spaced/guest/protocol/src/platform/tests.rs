@@ -12,6 +12,7 @@ fn acknowledgement_binds_both_profiles_in_order() {
         service_generation: "guest".into(),
         level: ConfinementLevel::Landlock as i32,
         profile_digest: Vec::new(),
+        qualified_launches: Default::default(),
     };
     normal.verify_ack(None, Some(&ack), 1, "guest").unwrap();
     normal

@@ -419,6 +419,8 @@ message ConfinementAck {
   // SHA-256 of the normal profile encoding followed by the maximum if set.
   // Prefix each encoding with its uint64 big-endian length.
   bytes profile_digest = 4;
+  // Exact guest paths to independently pinned launch digests. At most 16.
+  map<string, bytes> qualified_launches = 5;
 }
 
 message LaunchConfinement {
@@ -426,10 +428,25 @@ message LaunchConfinement {
   // Intersection with the sandbox profile, never a replacement.
   ConfinementProfile limits = 2;
   // Exclusive with limits and all ordinary Start fields.
-  ProcessDispatch dispatch = 3;
+  DispatchStart dispatch = 3;
 }
 
-// Internal reference to a spent operation. No command, environment or stdin.
+message DispatchReference {
+  string process_id = 1;
+  bytes dispatch_id = 2;
+  bytes operation_id = 3;
+}
+
+message DispatchStart {
+  // Only a manager accepts a reference; only a guest accepts a permit.
+  oneof target {
+    DispatchReference reference = 1;
+    ProcessDispatch binding = 2;
+  }
+  google.protobuf.Timestamp start_by = 3;
+}
+
+// Durable binding. Neither recovery nor Close supplies send authority.
 message ProcessDispatch {
   string process_id = 1;
   bytes dispatch_id = 2;
@@ -439,8 +456,7 @@ message ProcessDispatch {
   int64 policy_revision = 6;
   string daemon_id = 7;
   bytes launch_digest = 8;
-  google.protobuf.Timestamp start_by = 9;
-  google.protobuf.Timestamp withdraw_by = 10;
+  google.protobuf.Timestamp withdraw_by = 9;
 }
 
 message DispatchClosure {

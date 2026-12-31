@@ -4,7 +4,8 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 pub(crate) struct DispatchTree {
     leaf: std::path::PathBuf,
-    pub(crate) removed: Arc<std::sync::Mutex<bool>>,
+    pub(crate) removed: std::sync::Mutex<bool>,
+    pub(crate) progress: crate::process::SpawnProgress,
 }
 
 #[cfg(target_os = "linux")]
@@ -12,6 +13,7 @@ impl DispatchTree {
     pub(crate) fn create(
         parent: &ExecutionCgroups,
         id: uuid::Uuid,
+        progress: crate::process::SpawnProgress,
     ) -> std::io::Result<(Self, ExecutionCgroups)> {
         use std::os::fd::AsRawFd;
         let procs = std::fs::read_link(format!(
@@ -22,6 +24,7 @@ impl DispatchTree {
         std::fs::create_dir(&leaf)?;
         let tree = Self {
             leaf,
+            progress,
             removed: Default::default(),
         };
         File::options()
@@ -38,9 +41,19 @@ impl DispatchTree {
         Ok((tree, placement))
     }
 
-    /// Used only after the initial spawn has published. Removing a populated
-    /// cgroup fails even if the leader has exited or descendants changed PGID.
+    #[cfg(test)]
+    pub(crate) fn fixture(leaf: std::path::PathBuf) -> Self {
+        Self {
+            leaf,
+            removed: Default::default(),
+            progress: crate::process::SpawnProgress::new().unwrap(),
+        }
+    }
+
+    /// Cancel the pre-exec handoff before checking for an empty tree.
+    /// A child that already passed the final hook is inside this cgroup.
     pub(crate) fn drain(&self) -> std::io::Result<bool> {
+        self.progress.cancel();
         let mut removed = self
             .removed
             .lock()
@@ -90,17 +103,21 @@ pub struct ExecutionCgroups {
 
 impl ExecutionCgroups {
     #[cfg(target_os = "linux")]
-    pub(crate) fn workloads_empty(&self) -> std::io::Result<bool> {
+    pub(crate) fn drain_workloads(&self, narrowing: bool) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
         let procs = std::fs::read_link(format!(
             "/proc/self/fd/{}",
             self.workloads_procs.as_raw_fd()
         ))?;
-        Ok(
-            std::fs::read_to_string(procs.with_file_name("cgroup.events"))?
-                .lines()
-                .any(|line| line == "populated 0"),
-        )
+        let empty = std::fs::read_to_string(procs.with_file_name("cgroup.events"))?
+            .lines()
+            .any(|line| line == "populated 0");
+        if narrowing && !empty {
+            // The normal profile covers the entire workload subtree, including
+            // descendants that changed process groups. Never target the daemon.
+            std::fs::write(procs.with_file_name("cgroup.kill"), b"1")?;
+        }
+        Ok(empty)
     }
 
     /// Retain caller-owned placement handles without changing host placement.

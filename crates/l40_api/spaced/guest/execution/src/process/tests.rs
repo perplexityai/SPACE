@@ -17,27 +17,68 @@ fn replay_reclamation_keeps_handoffs_and_survives_clock_regression() {
     let closed = binding(1, 5);
     let busy = binding(2, 5);
     let live = binding(3, 20);
-    let removed = Arc::new(std::sync::Mutex::new(false));
+    let dir = tempfile::tempdir().unwrap();
+    let tree = Arc::new(crate::placement::DispatchTree::fixture(
+        dir.path().join("leaf"),
+    ));
     gate.settle(&closed, None).unwrap();
-    gate.settle(&busy, Some(removed.clone())).unwrap();
+    gate.settle(&busy, Some(tree.clone())).unwrap();
     gate.settle(&live, None).unwrap();
     gate.reclaim(now + Duration::from_secs(10));
     gate.reclaim(now);
     assert_eq!(gate.spent.len(), 2);
     assert_eq!(
-        gate.settle(&closed, Some(Default::default()))
-            .unwrap_err()
-            .code(),
+        gate.settle(&closed, Some(tree.clone())).unwrap_err().code(),
         tonic::Code::DeadlineExceeded
     );
     assert!(gate.settle(&closed, None).unwrap().tree_drained);
     assert!(!gate.settle(&busy, None).unwrap().tree_drained);
-    *removed.lock().unwrap() = true;
-    drop(removed);
+    *tree.removed.lock().unwrap() = true;
     assert!(gate.settle(&busy, None).unwrap().tree_drained);
-    gate.settle(&live, Some(Default::default())).unwrap_err();
-    gate.settle(&binding(4, 30), Some(Default::default()))
-        .unwrap();
+    gate.settle(&live, Some(tree.clone())).unwrap_err();
+    gate.settle(&binding(4, 30), Some(tree)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn close_before_publication_cancels_the_final_exec_hook() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let mut gate = StartGate::default();
+    let binding = ProcessDispatch {
+        operation_id: vec![1; 16],
+        withdraw_by: Some((SystemTime::now() + Duration::from_secs(60)).into()),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let tree = Arc::new(crate::placement::DispatchTree::fixture(
+        dir.path().join("leaf"),
+    ));
+    gate.settle(&binding, Some(tree.clone())).unwrap();
+    let (mut parent, mut child) = UnixStream::pair().unwrap();
+    for socket in [&parent, &child] {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+    }
+    let mut command = Command::new("/bin/true");
+    // SAFETY: only exchange a byte on a pre-opened socket after fork.
+    unsafe {
+        command.pre_exec(move || {
+            child.write_all(&[1])?;
+            child.read_exact(&mut [0])
+        });
+    }
+    tree.progress.record_exec(&mut command, None);
+    let launcher = std::thread::spawn(move || command.spawn().unwrap_err());
+    parent.read_exact(&mut [0]).unwrap();
+    let closed = gate.settle(&binding, None).unwrap();
+    assert!(closed.admission_closed && !closed.tree_drained);
+    parent.write_all(&[1]).unwrap();
+    assert_eq!(
+        launcher.join().unwrap().raw_os_error(),
+        Some(libc::ECANCELED)
+    );
 }
 
 #[tokio::test]

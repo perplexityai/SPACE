@@ -423,6 +423,8 @@ impl SnapshotFixture {
 
         let mut service = service_for_unit_tests().await;
         refuse_host_work(&mut service).await;
+        service.runtime_supervisor =
+            crate::runtime_supervisor_client::tests::scripted_in_process_client(Default::default());
         let id = super::SandboxId::new().to_string();
         let fence = bind_test_execution(&service, &id);
         let lease = allocate_test_lease(&service, &id);

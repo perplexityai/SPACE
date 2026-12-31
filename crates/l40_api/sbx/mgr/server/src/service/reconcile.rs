@@ -955,10 +955,24 @@ impl SandboxManagerService {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tasks = tokio_util::task::JoinMap::new();
         let mut cursor = crate::db::AutoLifecycleScan::default();
+        let mut pages = tokio::task::JoinSet::new();
+        let mut after = (Default::default(), true);
+        let recover_dispatches = match self.node_managed_by {
+            Some(NodeManagedBy::Space) => true,
+            Some(NodeManagedBy::Kubernetes) => matches!(
+                std::env::var("SPACE_POLICY_DISPATCH").as_deref(),
+                Ok("1" | "drain")
+            ),
+            None => false,
+        };
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown_token.cancelled() => break,
+                Some(result) = pages.join_next(), if !pages.is_empty() => {
+                    after = result.unwrap_or_default();
+                    continue;
+                }
                 Some((sandbox_id, result)) = tasks.join_next(), if !tasks.is_empty() => {
                     if let Err(error) = result {
                         tracing::error!(%sandbox_id, %error, "auto lifecycle transition task failed; durable policy will be reconsidered");
@@ -966,6 +980,21 @@ impl SandboxManagerService {
                     continue;
                 }
                 _ = interval.tick() => {}
+            }
+            // Issuance can be disabled while a previously claimed operation
+            // still needs settlement. Never overlap pages or block lifecycle work.
+            if pages.is_empty() && recover_dispatches {
+                let service = self.clone();
+                let (mut next, mut restoring) = std::mem::take(&mut after);
+                pages.spawn(async move {
+                    if let Err(error) = service
+                        .reconcile_dispatches(&mut next, &mut restoring)
+                        .await
+                    {
+                        tracing::warn!(code = ?error.code(), "dispatch page deferred");
+                    }
+                    (next, restoring)
+                });
             }
             if let Ok(epochs) = self.route_stream_epochs.lock() {
                 let mut count = 0;

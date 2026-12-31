@@ -17,6 +17,7 @@ mod tests;
 #[derive(Clone, Debug)]
 pub(crate) struct ExecutionStore {
     root: PathBuf,
+    pub(crate) dispatch: bool,
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fail_cutoff_sync: bool,
 }
@@ -37,6 +38,10 @@ impl Default for ExecutionStore {
     fn default() -> Self {
         Self {
             root: "/space/run/runtime-supervisor/executions".into(),
+            dispatch: matches!(
+                std::env::var("SPACE_POLICY_DISPATCH").as_deref(),
+                Ok("1" | "drain")
+            ),
             #[cfg(all(test, target_os = "linux"))]
             fail_cutoff_sync: false,
         }
@@ -48,6 +53,7 @@ impl ExecutionStore {
     pub(crate) fn at(root: PathBuf) -> Self {
         Self {
             root,
+            dispatch: true,
             #[cfg(target_os = "linux")]
             fail_cutoff_sync: false,
         }
@@ -223,9 +229,44 @@ impl ExecutionStore {
         sandbox: SandboxId,
         execution: SandboxActivationAttemptId,
     ) -> io::Result<bool> {
-        self.root
-            .join(format!("{sandbox}.{execution}.stopped"))
-            .try_exists()
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(self.root.join(format!("{sandbox}.stopped")))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let mut raw = String::new();
+        file.take(37).read_to_string(&mut raw)?;
+        let floor: SandboxActivationAttemptId = raw
+            .parse()
+            .map_err(|_| io::Error::other("invalid retired execution floor"))?;
+        self.directory(false)?
+            .ok_or_else(|| io::Error::other("execution store absent"))?
+            .sync_all()?;
+        Ok(execution <= floor)
+    }
+
+    pub(crate) fn mark_stopped(
+        &self,
+        sandbox: SandboxId,
+        execution: SandboxActivationAttemptId,
+    ) -> io::Result<()> {
+        // One durable fence per sandbox, not one file per activation.
+        // A clock regression must refuse a stale bind, never lower the floor.
+        if self.stopped(sandbox, execution)? {
+            return Ok(());
+        }
+        let dir = self
+            .directory(true)?
+            .ok_or_else(|| io::Error::other("execution store absent"))?;
+        let stop = format!("{sandbox}.stopped");
+        write_record(&dir, &stop, &format!(".{stop}.new"), |mut file| {
+            file.write_all(execution.to_string().as_bytes())
+        })
+        .map_err(record_error)
     }
 
     /// Ok means published. Only a successful directory sync permits dispatch.
@@ -237,8 +278,7 @@ impl ExecutionStore {
         // Bind has no operation ID. Index irreversible stops before publishing
         // the receipt so a delayed bind cannot resurrect a retired execution.
         if cutoff.stopped_at.is_some() {
-            let stop = format!("{sandbox}.{}.stopped", cutoff.execution);
-            write_record(&dir, &stop, &format!(".{stop}.new"), |_| Ok(())).map_err(record_error)?;
+            self.mark_stopped(sandbox, cutoff.execution)?;
         }
         let published = write_record(&dir, &name, &format!(".{name}.new"), |file| {
             serde_json::to_writer(file, &cutoff).map_err(io::Error::other)
@@ -277,6 +317,23 @@ impl ExecutionStore {
         // A prior publication may have lost its directory sync acknowledgement.
         directory.sync_all()?;
         Ok(Some(record))
+    }
+
+    pub(crate) fn reclaim_cutoff(&self, sandbox: SandboxId, binding: Cutoff) -> io::Result<()> {
+        if !self.stopped(sandbox, binding.execution)?
+            || self.read(sandbox)? == Some(binding.execution)
+        {
+            return Err(io::Error::other("execution not retired"));
+        }
+        let name = cutoff_name(sandbox, binding.execution, binding.operation);
+        match fs::remove_file(self.root.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.directory(false)?
+            .ok_or_else(|| io::Error::other("execution store absent"))?
+            .sync_all()
     }
 
     fn read_cutoff(&self, name: &str) -> io::Result<Cutoff> {

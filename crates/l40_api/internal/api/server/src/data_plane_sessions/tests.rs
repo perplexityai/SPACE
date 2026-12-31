@@ -573,6 +573,7 @@ async fn a_restoring_route_stops_waiting_once_nothing_will_restore_it()
             Some(&authority),
             Some(DataPlaneSessionRefreshAuthority::Granted),
             ResolveDataPlaneSessionRouteRequest {
+                guarded_subject: None,
                 session_id,
                 protocol_session_id: None,
                 token_sha256: None,
@@ -734,6 +735,7 @@ async fn a_restoring_refusal_that_comes_to_rest_mid_judgement_is_answered_at_res
             Some(&authority),
             Some(DataPlaneSessionRefreshAuthority::Granted),
             ResolveDataPlaneSessionRouteRequest {
+                guarded_subject: None,
                 session_id,
                 protocol_session_id: None,
                 token_sha256: None,
@@ -1242,6 +1244,7 @@ async fn a_reattach_wakes_an_unplaced_sandbox_whatever_its_direct_route_names()
             Some(&authority),
             Some(DataPlaneSessionRefreshAuthority::Granted),
             ResolveDataPlaneSessionRouteRequest {
+                guarded_subject: None,
                 session_id,
                 protocol_session_id: None,
                 token_sha256: None,
@@ -1434,6 +1437,7 @@ async fn refused_route(
         None,
         Some(DataPlaneSessionRefreshAuthority::Granted),
         ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id: session_id.to_owned(),
             protocol_session_id: None,
             token_sha256: None,

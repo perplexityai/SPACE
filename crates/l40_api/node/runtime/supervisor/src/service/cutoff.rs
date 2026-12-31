@@ -146,6 +146,24 @@ impl RuntimeSupervisorService {
         &self,
         target: ExecutionCutoffTarget,
     ) -> Result<ExecutionCutoffStatus, Status> {
+        // Capture admission asks only whether this execution is clear. It
+        // cannot discover a dispatch identity or acknowledge withdrawal.
+        if target.operation_id.is_empty()
+            && target.dispatch_id.is_empty()
+            && target.launch_digest.is_empty()
+            && target.daemon_id.is_empty()
+        {
+            let sandbox = parse_sandbox_id(&target.sandbox_id)?;
+            let execution = execution::parse_execution(&target.execution_id)?;
+            let _guard = await_runtime_lock(self.runtime_lock(sandbox).read_owned()).await?;
+            self.check_parsed_execution(sandbox, execution, None, false)
+                .await?;
+            self.require_unfenced(sandbox, execution)?;
+            return Ok(ExecutionCutoffStatus {
+                target: Some(target),
+                ..Default::default()
+            });
+        }
         let (sandbox, execution, operation) = target_ids(&target)?;
         let _guard = await_runtime_lock(self.runtime_lock(sandbox).read_owned()).await?;
         if let Some(guard) = self.cutoffs.get(&sandbox)
@@ -153,11 +171,22 @@ impl RuntimeSupervisorService {
         {
             return Ok(guard.status(target, &self.shutdown));
         }
-        let cutoff = self
-            .saved_cutoff(&target)
-            .await?
-            .filter(|c| c.withdrawn_at.is_some() || c.stopped_at.is_some())
-            .ok_or_else(|| Status::not_found("no matching cutoff"))?;
+        let cutoff = match self.saved_cutoff(&target).await? {
+            Some(c) if c.withdrawn_at.is_some() || c.stopped_at.is_some() => c,
+            None if self
+                .execution_io(move |store| {
+                    store
+                        .stopped(sandbox, execution)
+                        .map_err(|_| Status::unavailable("cannot read retirement"))
+                })
+                .await? =>
+            {
+                let mut retired = Cutoff::binding(&target)?;
+                retired.stopped_at = Some(SystemTime::now());
+                retired
+            }
+            _ => return Err(Status::not_found("no matching cutoff")),
+        };
         Ok(Guard {
             cutoff,
             deadline: Instant::now(),
@@ -171,7 +200,9 @@ impl RuntimeSupervisorService {
         req: ReportExecutionWithdrawalRequest,
         caller: launch::ProcessHandle,
     ) -> Result<ExecutionCutoffStatus, Status> {
-        if !req.admission_closed || !req.tree_drained {
+        if req.settlement_committed == req.admission_closed
+            || req.admission_closed != req.tree_drained
+        {
             return Err(Status::failed_precondition(
                 "unqualified withdrawal evidence",
             ));
@@ -182,6 +213,22 @@ impl RuntimeSupervisorService {
         let (sandbox, execution, operation) = target_ids(&target)?;
         let _lock = await_runtime_lock(self.runtime_lock(sandbox).write_owned()).await?;
         execution::check_caller(Some(&caller))?;
+        if req.settlement_committed {
+            let binding = Cutoff::binding(&target)?;
+            self.saved_cutoff(&target).await?;
+            self.execution_io(move |store| {
+                execution::check_caller(Some(&caller))?;
+                store
+                    .reclaim_cutoff(sandbox, binding)
+                    .map_err(|_| Status::unavailable("receipt retirement pending"))
+            })
+            .await?;
+            return Ok(ExecutionCutoffStatus {
+                target: Some(target),
+                stopped_at: Some(SystemTime::now().into()),
+                ..Default::default()
+            });
+        }
         self.check_parsed_execution(sandbox, execution, None, false)
             .await?;
         let mut cutoff = if let Some(guard) = self.cutoffs.get(&sandbox)

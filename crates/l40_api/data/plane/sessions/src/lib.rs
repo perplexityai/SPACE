@@ -4,7 +4,7 @@
 //! re-exports this crate at its old path, `public_sessions`.
 
 use pplx_space_accounts::{OrgId, UserId};
-use pplx_space_data_plane_session_store::direct::grants;
+pub use pplx_space_data_plane_session_store::direct::grants;
 use pplx_space_data_plane_session_store::{
     self as data_plane_session_store, Session as PublicSessionRow,
 };
@@ -107,6 +107,13 @@ pub struct PublicSessionStore {
 }
 
 impl PublicSessionStore {
+    pub async fn guarded_subject(
+        &self,
+        session: DataPlaneSessionId,
+    ) -> Result<Option<grants::Subject>, DbError> {
+        grants::subject(&self.db, &session.to_string()).await
+    }
+
     pub fn new(db: impl Into<Db>) -> Self {
         Self::with_data_plane_base_url(db, data_plane_base_url_from_env())
     }
@@ -203,7 +210,9 @@ impl PublicSessionStore {
             // record together under the key's lock, so a missing row was swept
             // by retention after it ended. An expired row means the API host's
             // clock ran behind the database's, which set the key's expiry.
-            let Some(token) = refresh_attach_token_tx(&mut tx, session_id).await? else {
+            let Some(token) =
+                refresh_attach_token_tx(&mut tx, session_id, input.actor_user_id).await?
+            else {
                 return Err(PublicSessionStoreError::SessionEnded);
             };
             let row = fetch_session_tx(&mut tx, input.org_id, input.sandbox_id, session_id)
@@ -607,6 +616,7 @@ async fn fetch_operation_target_session(
 async fn refresh_attach_token_tx(
     tx: &mut Tx<'_>,
     session_id: DataPlaneSessionId,
+    actor: Option<UserId>,
 ) -> Result<Option<DataPlaneToken>, DbError> {
     let token = DataPlaneToken::new();
     let now = OffsetDateTime::now_utc();
@@ -617,6 +627,7 @@ async fn refresh_attach_token_tx(
         token.hash.as_str(),
         now + DEFAULT_ATTACH_TOKEN_TTL,
         now + DEFAULT_ATTACH_DEADLINE,
+        actor,
     )
     .await?;
     Ok(refreshed.then_some(token))

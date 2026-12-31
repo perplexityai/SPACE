@@ -21,6 +21,8 @@ message ReportExecutionWithdrawalRequest {
   ExecutionCutoffTarget target = 1;
   bool admission_closed = 2;
   bool tree_drained = 3;
+  // Mutually exclusive with new evidence. Reclaim only after retirement.
+  bool settlement_committed = 4;
 }
 message ArmExecutionCutoffRequest {
   ExecutionCutoffTarget target = 1;

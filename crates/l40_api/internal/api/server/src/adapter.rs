@@ -1070,6 +1070,11 @@ impl ClusterApi for ClusterApiService {
         &self,
         request: Request<GetNodeSandboxDesiredStateRequest>,
     ) -> Result<Response<GetNodeSandboxDesiredStateResponse>, Status> {
+        if request.get_ref().dispatch_cursor.is_some() {
+            return data_plane_sessions::launch::pending(&self.db, request)
+                .await
+                .map(Response::new);
+        }
         let role_hint =
             db_role_from_proto_or_default(request.get_ref().role, SpaceNodeRole::Worker)?;
         if role_hint != SpaceNodeRole::Worker && role_hint != SpaceNodeRole::Builder {
@@ -1084,6 +1089,7 @@ impl ClusterApi for ClusterApiService {
         let sandbox_ids = parse_sandbox_ids(request.sandbox_ids)?;
         if sandbox_ids.is_empty() {
             return Ok(Response::new(GetNodeSandboxDesiredStateResponse {
+                pending_dispatches: Vec::new(),
                 sandboxes: Vec::new(),
                 deleted_sandbox_ids: Vec::new(),
             }));
@@ -1249,6 +1255,7 @@ impl ClusterApi for ClusterApiService {
         }
 
         Ok(Response::new(GetNodeSandboxDesiredStateResponse {
+            pending_dispatches: Vec::new(),
             sandboxes,
             deleted_sandbox_ids: deleted_sandbox_ids
                 .iter()
@@ -1289,6 +1296,24 @@ impl ClusterApi for ClusterApiService {
         .await
         .map_err(|_| tonic::Status::deadline_exceeded("ingress preparation deadline exceeded"))??;
         Ok(Response::new(response))
+    }
+
+    async fn claim_process_dispatch(
+        &self,
+        r: Request<proto::ClaimProcessDispatchRequest>,
+    ) -> Result<Response<proto::ClaimProcessDispatchResponse>, Status> {
+        data_plane_sessions::launch::claim(&self.db, r)
+            .await
+            .map(Response::new)
+    }
+
+    async fn report_process_dispatch(
+        &self,
+        r: Request<proto::ReportProcessDispatchRequest>,
+    ) -> Result<Response<proto::ProcessDispatchStatus>, Status> {
+        data_plane_sessions::launch::report(&self.db, r)
+            .await
+            .map(Response::new)
     }
 
     async fn bind_data_plane_session_process(

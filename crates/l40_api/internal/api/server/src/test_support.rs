@@ -78,6 +78,10 @@ pub(crate) async fn serve_reviewed(
             "true".into(),
         ),
         ("SPACE_K8S_TOKEN_AUTH_NAMESPACE", "space".into()),
+        (
+            "SPACE_CLUSTER_API_AUTH_DISPATCH_SERVICE_ACCOUNTS",
+            "dispatch-worker".into(),
+        ),
         ("KUBERNETES_SERVICE_HOST", "127.0.0.1".into()),
         (
             "SPACE_CLUSTER_API_AUTH_ALLOWED_SERVICE_ACCOUNTS",

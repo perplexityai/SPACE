@@ -27,6 +27,8 @@ pub(crate) enum SpawnStage {
 // `SpawnStage::Setup` is 0, which a new mapping holds.
 const WORKING_DIR: u8 = 1;
 const EXEC: u8 = 2;
+#[cfg(target_os = "linux")]
+const CANCELLED: u8 = 3;
 
 /// One start's record of its child's setup: a byte the forked child shares
 /// with spaced. It starts at [`SpawnStage::Setup`]; the child's hooks write it
@@ -35,6 +37,16 @@ const EXEC: u8 = 2;
 pub(crate) struct SpawnProgress(Arc<SharedStage>);
 
 impl SpawnProgress {
+    // Linearize close against the last child hook, including after fork
+    // but before publication. If exec already won, the cgroup owns cleanup.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cancel(&self) {
+        let _ = self
+            .0
+            .stage()
+            .compare_exchange(0, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     pub(crate) fn new() -> io::Result<Self> {
         SharedStage::new().map(|shared| Self(Arc::new(shared)))
     }
@@ -67,8 +79,12 @@ impl SpawnProgress {
                 {
                     return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
                 }
-                progress.0.stage().store(EXEC, Ordering::Release);
-                Ok(())
+                progress
+                    .0
+                    .stage()
+                    .compare_exchange(0, EXEC, Ordering::AcqRel, Ordering::Acquire)
+                    .map(|_| ())
+                    .map_err(|_| io::Error::from_raw_os_error(libc::ECANCELED))
             });
         }
     }

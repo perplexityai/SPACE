@@ -501,7 +501,7 @@ pub struct SandboxController {
     /// lifecycle methods own ([`lifecycle_controller::LifecycleController`]).
     lifecycle: lifecycle_controller::LifecycleController,
     twin_worker_reader: super::substrate::TwinWorkerReader,
-    route_ed25519_authority:
+    pub(crate) route_ed25519_authority:
         Option<std::sync::Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority>>,
     /// Estimated bytes after which a sandbox list page stops:
     /// [`list_page::MAX_SANDBOX_LIST_PAGE_BYTES`]. Tests shrink it to page
@@ -859,6 +859,7 @@ impl SandboxWakeSignal {
 mod guest_access;
 mod guest_access_delegates;
 mod ingress;
+mod launch;
 pub mod lifecycle;
 mod lifecycle_controller;
 mod lifecycle_delegates;

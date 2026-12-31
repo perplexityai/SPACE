@@ -592,6 +592,32 @@ impl GuestConfigV1 {
         self.confinement.is_some() || self.maximum_confinement.is_some()
     }
 
+    /// The approval names one exact executable. The ceiling bounds that
+    /// choice; it does not select an executable on the caller's behalf.
+    pub fn eligible_launch(&self, executable: &str) -> bool {
+        use pplx_space_policy_decision::{Decision, Evidence};
+        let (Some(normal), Some(maximum)) = (&self.confinement, &self.maximum_confinement) else {
+            return false;
+        };
+        let gap = if !self.valid_confinement()
+            || !normal.execute_roots.is_empty()
+            || !maximum.execute_roots.is_empty()
+            || normal.execute.iter().any(|p| p == executable)
+            || !maximum.execute.iter().any(|p| p == executable)
+            || maximum
+                .execute
+                .iter()
+                .filter(|p| !normal.execute.contains(p))
+                .count()
+                > 16
+        {
+            Evidence::Prohibited(())
+        } else {
+            Evidence::Missing
+        };
+        gap.supplement(Evidence::Permitted).decision() == Decision::Allow
+    }
+
     pub fn valid_confinement(&self) -> bool {
         use crate::registry::ConfinementLevel::ProcessTree;
         #[cfg(feature = "serde")]

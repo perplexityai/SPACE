@@ -127,7 +127,7 @@ pub(crate) struct WorkerClient {
     pub(crate) instance_id: uuid::Uuid,
     pub(crate) ledger_update_slot: Arc<tokio::sync::Semaphore>,
     activity: Arc<()>,
-    stop_token: CancellationToken,
+    pub(crate) stop_token: CancellationToken,
     supervisor: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// The worker process, for duplicating descriptors it opened as its user.
     pidfd: Option<Arc<std::os::fd::OwnedFd>>,
@@ -241,27 +241,34 @@ fn next_worker_expiry(
 }
 
 impl WorkerPool {
-    /// Caller holds shared admission. Cancel under the map lock, then wait
-    /// for the supervisor-owned permits, including previously evicted workers.
-    pub(crate) async fn retire_for_profile(&self) -> Result<(), Status> {
-        let mut workers = self.workers.lock().await;
-        if workers
-            .values()
-            .any(|entry| !matches!(entry, WorkerEntry::Resident(worker) if worker.is_idle()))
+    pub(crate) fn retire_for_profile(
+        &self,
+        narrowing: bool,
+        mut lost: impl FnMut(&GuestUserName),
+    ) -> Result<(), Status> {
+        let busy = || Status::unavailable("filesystem worker retirement pending");
+        let mut workers = self.workers.try_lock().map_err(|_| busy())?;
+        if !narrowing
+            && workers
+                .values()
+                .any(|entry| !matches!(entry, WorkerEntry::Resident(worker) if worker.is_idle()))
         {
             return Err(Status::unavailable("filesystem workers still active"));
         }
-        for (_, entry) in workers.drain() {
+        for (user, entry) in workers.drain() {
             if let WorkerEntry::Resident(worker) = entry {
+                if worker.ledger_enabled {
+                    lost(&user);
+                }
                 worker.client.stop_token.cancel();
             }
         }
-        drop(workers);
+        // The supervisor releases its slot only after wait(2). A retry also
+        // covers workers starting outside the map and previously evicted ones.
         let _slots = self
             .process_slots
-            .acquire_many(MAX_IDENTITY_WORKERS as u32)
-            .await
-            .map_err(|_| Status::unavailable("filesystem worker accounting closed"))?;
+            .try_acquire_many(MAX_IDENTITY_WORKERS as u32)
+            .map_err(|_| busy())?;
         Ok(())
     }
 
@@ -358,6 +365,9 @@ impl WorkerPool {
     pub(crate) async fn client_for(&self, user: GuestUserName) -> Result<WorkerClient, Status> {
         let (acquisition, mut workers_to_stop) = {
             let mut workers = self.workers.lock().await;
+            if let Some(policy) = &self.ruleset {
+                policy.rules()?;
+            }
             let mut workers_to_stop = take_expired_workers(&mut workers, Instant::now());
 
             let acquisition = match workers.get_mut(&user) {
@@ -639,6 +649,7 @@ impl WorkerPool {
         }
         if let Some(worker) = discard {
             worker.stop().await;
+            return Err(Status::unavailable("filesystem worker generation retired"));
         }
         result
     }

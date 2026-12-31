@@ -434,6 +434,9 @@ impl RuntimeSupervisor for RuntimeSupervisorService {
         request: Request<pplx_space_node_runtime_core::proto::ArmExecutionCutoffRequest>,
     ) -> Result<Response<pplx_space_node_runtime_core::proto::ExecutionCutoffStatus>, Status> {
         self.authorize_peer(&request, "ArmExecutionCutoff")?;
+        if !self.execution_store.dispatch {
+            return Err(Status::failed_precondition("dispatch recovery disabled"));
+        }
         let caller = execution::pin_caller(&request)?;
         let service = self.clone();
         self.run_owned_operation(async move {

@@ -472,6 +472,7 @@ pub async fn refresh_live_attach_token(
     token_hash: &str,
     token_expires_at: OffsetDateTime,
     attach_deadline_at: OffsetDateTime,
+    actor: Option<pplx_space_accounts::UserId>,
 ) -> Result<bool, DbError> {
     let refreshed = sqlx::query(sql!(
         "UPDATE data_plane_sessions
@@ -481,12 +482,22 @@ pub async fn refresh_live_attach_token(
              updated_at = NOW()
          WHERE session_id = $1
            AND revocation_status = 'active'
-           AND (expires_at IS NULL OR expires_at > NOW())"
+           AND (expires_at IS NULL OR expires_at > NOW())
+           AND NOT EXISTS (
+               SELECT 1 FROM sandbox_policy_grants g
+               WHERE g.session_id = $1 AND (
+                   g.actor_id IS DISTINCT FROM $5 OR g.actor_id IS DISTINCT FROM data_plane_sessions.actor_user_id
+                   OR g.org_id <> data_plane_sessions.org_id OR g.sandbox_id <> data_plane_sessions.sandbox_id
+                   OR data_plane_sessions.state NOT IN ('pending','open')
+                   OR g.revoked_at IS NOT NULL OR g.admission_closed_at IS NOT NULL
+                   OR g.expires_at <= clock_timestamp()
+                   OR (g.specification->>'session_epoch')::bigint IS DISTINCT FROM data_plane_sessions.revocation_epoch))"
     ))
     .bind(session_id)
     .bind(token_hash)
     .bind(token_expires_at)
     .bind(attach_deadline_at)
+    .bind(actor)
     .execute(executor.into_sqlx())
     .await?;
     Ok(refreshed.rows_affected() > 0)

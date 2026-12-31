@@ -45,7 +45,7 @@ pub(crate) enum SandboxPolicy {
 
 pub(crate) struct Applied {
     pending: Option<(u64, Vec<u8>, crate::MaintenanceHold)>,
-    selected: Option<SelectedTool>,
+    tools: Vec<SelectedTool>,
     profile: ConfinementProfile,
     ack: ConfinementAck,
     rules: Arc<Ruleset>,
@@ -61,6 +61,7 @@ impl SandboxPolicy {
                 .try_read()
                 .map_err(|_| Status::unavailable("profile publication in progress"))?
                 .as_ref()
+                .filter(|active| active.pending.is_none())
                 .map(|active| active.rules.clone())
                 .ok_or_else(|| Status::failed_precondition("sandbox confinement pending")),
         }
@@ -161,7 +162,7 @@ impl ExecutionService {
                     "stale or conflicting pending profile",
                 ));
             }
-            if old.profile == profile {
+            if old.profile == profile && old.pending.is_none() {
                 old.pending = None;
                 old.ack.generation = generation;
                 return Ok(());
@@ -186,20 +187,28 @@ impl ExecutionService {
                 None => self.hold_for_update(uuid::Uuid::now_v7())?,
             };
             old.pending = Some((generation, profile_digest.clone(), admission));
+            let removes =
+                |prior: &[String], next: &[String]| prior.iter().any(|p| !next.contains(p));
+            let narrowing = removes(&old.profile.read_write, &profile.read_write)
+                || old
+                    .profile
+                    .read_only
+                    .iter()
+                    .any(|p| !profile.read_only.contains(p) && !profile.read_write.contains(p))
+                || removes(&old.profile.execute, &profile.execute)
+                || removes(&old.profile.execute_roots, &profile.execute_roots);
+            // Start both drains before checking admission: a stalled reader or
+            // child can itself be holding the last permit we are waiting for.
+            let empty = groups.drain_workloads(narrowing).unwrap_or(false);
+            self.inner.filesystem.retire_for_profile(narrowing)?;
             if self.inner.lifecycle.admitted_count() != 0
                 || !self.inner.process_tasks.is_empty()
-                || !groups.workloads_empty().unwrap_or(false)
+                || !empty
             {
                 return Err(Status::unavailable(
                     "workloads still hold the previous profile",
                 ));
             }
-            let pool = self.inner.filesystem.worker_pool()?;
-            tokio::runtime::Handle::current().block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(3), pool.retire_for_profile())
-                    .await
-                    .map_err(|_| Status::unavailable("filesystem worker retirement pending"))?
-            })?;
             (rules, old.anchors.clone())
         } else {
             let mut anchors = Vec::new();
@@ -221,20 +230,30 @@ impl ExecutionService {
                 })?;
             (rules, Arc::from(anchors))
         };
-        let selected = if maximum.is_some() {
-            SelectedTool::compile(
-                &profile,
-                &profile_digest,
-                &self.inner.default_operation_user,
-                &anchors,
-            )
-            .unwrap_or_else(|_| {
-                tracing::debug!("profile installed without a qualified launch artifact");
-                None
-            })
-        } else {
-            None
-        };
+        let mut tools = Vec::new();
+        if let Some(ceiling) = &maximum
+            && profile.execute_roots.is_empty()
+            && ceiling.execute_roots.is_empty()
+        {
+            let candidates = anchors.iter().filter(|a| {
+                a.rights == EXECUTE
+                    && a.target == Target::Exact
+                    && !profile.execute.iter().any(|p| Path::new(p) == a.path)
+            });
+            if candidates.clone().take(17).count() <= 16 {
+                for tool in candidates {
+                    if let Ok(Some(qualified)) = SelectedTool::compile(
+                        tool,
+                        &profile,
+                        &profile_digest,
+                        &self.inner.default_operation_user,
+                        &anchors,
+                    ) {
+                        tools.push(qualified);
+                    }
+                }
+            }
+        }
         let level = match rules.level() {
             ConfinementLevel::Landlock => WireLevel::Landlock,
             ConfinementLevel::RpcOnly => WireLevel::RpcOnly,
@@ -242,15 +261,23 @@ impl ExecutionService {
         *active = Some(Applied {
             pending: None,
             maximum,
-            selected,
             profile: profile.clone(),
             anchors,
             ack: ConfinementAck {
+                qualified_launches: tools
+                    .iter()
+                    .map(|tool| (tool.program.clone(), tool.digest.to_vec()))
+                    .collect(),
                 profile_digest: profile_digest.clone(),
                 generation,
-                service_generation: service_generation.clone(),
+                service_generation: self
+                    .inner
+                    .dispatch_daemon
+                    .get_or_init(|| service_generation)
+                    .clone(),
                 level: level as i32,
             },
+            tools,
             rules,
         });
         Ok(())
@@ -264,6 +291,7 @@ impl ExecutionService {
             .try_read()
             .map_err(|_| Status::unavailable("profile publication in progress"))?
             .as_ref()
+            .filter(|active| active.pending.is_none())
             .map(|active| active.ack.clone()))
     }
 
@@ -287,6 +315,9 @@ impl ExecutionService {
             return Err(Status::failed_precondition("sandbox confinement changed"));
         }
         if let Some(dispatch) = policy.dispatch {
+            let Some(pplx_space_spaced_guest_protocol::proto::operations::dispatch_start::Target::Binding(dispatch)) = dispatch.target else {
+                return Err(Status::permission_denied("missing dispatch binding"));
+            };
             if dispatch.daemon_id != ack.service_generation || ack.level() != WireLevel::Landlock {
                 return Err(Status::failed_precondition(
                     "dispatch requires the bound Linux guest",
@@ -306,11 +337,12 @@ impl ExecutionService {
                 .map_err(|_| Status::unavailable("profile publication in progress"))?;
             let tool = active
                 .as_ref()
-                .and_then(|a| a.selected.as_ref())
+                .and_then(|a| {
+                    a.tools
+                        .iter()
+                        .find(|tool| tool.digest.as_slice() == dispatch.launch_digest)
+                })
                 .ok_or_else(refused)?;
-            if tool.digest.as_slice() != dispatch.launch_digest {
-                return Err(refused());
-            }
             let rules = tool.rules.clone();
             let id = Sha256::digest(dispatch.encode_to_vec()).into();
             *request.get_mut() = StartRequest {
@@ -376,8 +408,29 @@ struct SelectedTool {
     rules: Arc<Ruleset>,
 }
 
+// OverlayFS may report verity from a lower file before copy-up. Qualify
+// the mounted image format itself, never attributes of the current layer.
+fn immutable_image(magic: u32) -> bool {
+    const SQUASHFS: u32 = 0x7371_7368;
+    const EROFS: u32 = 0xe0f5_e1e2;
+    matches!(magic, SQUASHFS | EROFS)
+}
+
+#[test]
+fn only_read_only_images_qualify() {
+    for magic in [
+        libc::OVERLAYFS_SUPER_MAGIC,
+        libc::EXT4_SUPER_MAGIC,
+        libc::BTRFS_SUPER_MAGIC,
+        0,
+    ] {
+        assert!(!immutable_image(magic.try_into().unwrap()));
+    }
+}
+
 impl SelectedTool {
     fn compile(
+        tool: &Anchor,
         normal: &ConfinementProfile,
         profiles: &[u8],
         user: &GuestUserName,
@@ -385,17 +438,6 @@ impl SelectedTool {
     ) -> Result<Option<Self>, Status> {
         use object::read::elf::ProgramHeader as _;
         use std::io::Read;
-        let mut candidates = anchors.iter().filter(|a| {
-            a.rights == EXECUTE
-                && a.target == Target::Exact
-                && !normal.execute.iter().any(|p| Path::new(p) == a.path)
-        });
-        let Some(tool) = candidates.next() else {
-            return Ok(None);
-        };
-        if candidates.next().is_some() || !normal.execute_roots.is_empty() {
-            return Ok(None);
-        }
         let invalid = || Status::failed_precondition("unqualified launch artifact");
         let path = tool.path.to_str().ok_or_else(invalid)?;
         if !rustix::fs::fstatvfs(&tool.file)
@@ -407,6 +449,10 @@ impl SelectedTool {
         }
         let file = std::fs::File::open(format!("/proc/self/fd/{}", tool.file.as_raw_fd()))
             .map_err(|_| invalid())?;
+        let fs = rustix::fs::fstatfs(&file).map_err(|_| invalid())?;
+        if !immutable_image(u32::try_from(fs.f_type).map_err(|_| invalid())?) {
+            return Ok(None);
+        }
         const LIMIT: u64 = 64 * 1024 * 1024;
         let mut bytes = Vec::new();
         if (&file)

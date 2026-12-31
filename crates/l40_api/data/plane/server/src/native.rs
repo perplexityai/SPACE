@@ -80,9 +80,10 @@ pub(super) async fn resolve_attach_route(
     session_id: DataPlaneSessionId,
     token: &str,
     wait: Duration,
+    proof: Option<&[u8]>,
 ) -> Result<AttachedSession, RouteResolutionError> {
     retry_not_ready_until(tokio::time::Instant::now() + wait, || {
-        resolve_session_route(state, session_id, token)
+        resolve_with_subject(state, session_id, token, proof.is_none(), proof)
     })
     .await
 }
@@ -168,6 +169,16 @@ async fn resolve_session_route_with_cache(
     token: &str,
     use_cache: bool,
 ) -> Result<AttachedSession, RouteResolutionError> {
+    resolve_with_subject(state, session_id, token, use_cache, None).await
+}
+
+async fn resolve_with_subject(
+    state: &DataPlaneState,
+    session_id: DataPlaneSessionId,
+    token: &str,
+    use_cache: bool,
+    proof: Option<&[u8]>,
+) -> Result<AttachedSession, RouteResolutionError> {
     sweep_expired_native_routes(state);
     let token_sha256 = token_sha256(token);
     let required_scope = session_id.kind().connect_scope().as_str().to_string();
@@ -177,6 +188,7 @@ async fn resolve_session_route_with_cache(
     crate::metrics::route_cache_lookup("native", kind, cache_lookup.result_label());
     if let RouteCacheLookup::Hit(attached) = cache_lookup
         && use_cache
+        && proof.is_none()
         && !space_api_route_token_needs_refresh(&attached.space_api_route_token)
     {
         state.revocation_cache.remember_cached_active(
@@ -192,6 +204,7 @@ async fn resolve_session_route_with_cache(
         state,
         session_id,
         ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: proof.map(<[u8]>::to_vec),
             session_id: session_id.to_string(),
             protocol_session_id: protocol_session_id(session_id),
             token_sha256: Some(token_sha256),
@@ -215,6 +228,9 @@ async fn resolve_session_route_with_cache(
         attached.org_revocation_epoch,
         read,
     );
+    if proof.is_some() || attached.dispatch_reference().is_some() {
+        return Ok(attached);
+    }
     attached.cache_key = Some(cache_key.clone());
     state
         .route_cache
@@ -264,6 +280,23 @@ async fn refresh_session_route_until(
     deadline: tokio::time::Instant,
 ) -> Result<AttachedSession, StreamBridgeError> {
     let session_id = stale.session_id;
+    if let Some(dispatch) = stale.dispatch_reference() {
+        let fresh =
+            tokio::time::timeout_at(deadline, resolve_session_route_internal(state, session_id))
+                .await
+                .map_err(|_| native_route_refresh_timeout())??;
+        if fresh.backend_process_id.is_none()
+            || fresh.sandbox_id != stale.sandbox_id
+            || fresh.org_id != stale.org_id
+            || fresh.revocation_epoch != stale.revocation_epoch
+            || fresh.dispatch_reference() != Some(dispatch)
+        {
+            return Err(StreamBridgeError::ClusterStatus(
+                tonic::Status::permission_denied("guarded binding changed"),
+            ));
+        }
+        return Ok(fresh);
+    }
     let cache_key = stale.cache_key.clone();
     let slot_key = native_route_cache_prefix(session_id);
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -548,6 +581,7 @@ pub(super) async fn resolve_session_route_internal(
         state,
         session_id,
         ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id: session_id.to_string(),
             protocol_session_id: protocol_session_id(session_id),
             token_sha256: None,

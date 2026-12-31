@@ -227,6 +227,10 @@ pub enum RunNodeMgrError {
     RuntimeSupervisorActivator(#[source] std::io::Error),
     #[error("runtime-supervisor activator exited with {status}")]
     RuntimeSupervisorActivatorFailed { status: std::process::ExitStatus },
+    #[error(
+        "staged runtime supervisor must be activated before node-manager startup; set SPACE_NODEMGR_ACTIVATE_RUNTIME_SUPERVISOR_ON_START=true or activate it first"
+    )]
+    RuntimeSupervisorStaged,
     #[error("failed to initialize AWS IMDS client: {0}")]
     AwsImdsClient(String),
     #[error("failed to resolve sandbox disk I/O capacity profile: {0}")]
@@ -735,8 +739,21 @@ fn activate_runtime_supervisor_on_start() -> Result<(), RunNodeMgrError> {
     Ok(())
 }
 
-fn runtime_supervisor_activation_enabled(raw: Option<&str>) -> bool {
-    pplx_space_env_vars::env_flag(raw, false)
+fn runtime_supervisor_activation_enabled(
+    raw: Option<&str>,
+    marker: &Path,
+    guarded: bool,
+) -> Result<bool, RunNodeMgrError> {
+    let enabled = pplx_space_env_vars::env_flag(raw, false);
+    if guarded
+        && !enabled
+        && marker
+            .try_exists()
+            .map_err(RunNodeMgrError::RuntimeSupervisorActivator)?
+    {
+        return Err(RunNodeMgrError::RuntimeSupervisorStaged);
+    }
+    Ok(enabled)
 }
 
 /// Run node-manager until `shutdown_token` fires or a startup step fails.
@@ -817,7 +834,14 @@ pub async fn run(
 
     let firewall_rules_sync = std::env::var(crate::service::FIREWALL_RULES_SYNC_ENABLED_ENV).ok();
     let activate_runtime_supervisor = std::env::var(ENV_ACTIVATE_RUNTIME_SUPERVISOR_ON_START).ok();
-    if runtime_supervisor_activation_enabled(activate_runtime_supervisor.as_deref()) {
+    if runtime_supervisor_activation_enabled(
+        activate_runtime_supervisor.as_deref(),
+        Path::new(RUNTIME_SUPERVISOR_RESTART_REQUIRED),
+        matches!(
+            std::env::var("SPACE_POLICY_DISPATCH").as_deref(),
+            Ok("1" | "drain")
+        ),
+    )? {
         activate_runtime_supervisor_on_start()?;
     }
 

@@ -71,13 +71,11 @@ impl NodeManagerService {
             .ok_or_else(|| Status::failed_precondition("missing cutoff execution"))?;
         Ok(())
     }
-}
 
-#[tonic::async_trait]
-impl NodeManager for NodeManagerService {
-    async fn arm_execution_cutoff(
+    pub(super) async fn arm_with_probe(
         &self,
         request: Request<ArmExecutionCutoffRequest>,
+        probe: impl AsyncFnOnce(SandboxId) -> Result<crate::proto::VmState, Status>,
     ) -> Result<Response<ExecutionCutoffStatus>, Status> {
         self.authorize_peer(
             &request,
@@ -86,7 +84,37 @@ impl NodeManager for NodeManagerService {
         )?;
         let req = request.into_inner();
         let _gate = self.lock_cutoff(req.target.as_ref()).await?;
+        let sandbox = req
+            .target
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing cutoff target"))?;
+        let id = sandbox
+            .sandbox_id
+            .parse()
+            .map_err(|_| Status::invalid_argument("invalid sandbox"))?;
+        if probe(id).await? != crate::proto::VmState::Running {
+            return Err(Status::failed_precondition("cutoff requires a running VM"));
+        }
         self.runtime_supervisor.arm_execution_cutoff(req).await
+    }
+}
+
+#[tonic::async_trait]
+impl NodeManager for NodeManagerService {
+    async fn arm_execution_cutoff(
+        &self,
+        request: Request<ArmExecutionCutoffRequest>,
+    ) -> Result<Response<ExecutionCutoffStatus>, Status> {
+        if std::env::var("SPACE_POLICY_DISPATCH").as_deref() != Ok("1") {
+            self.authorize_peer(
+                &request,
+                "ArmExecutionCutoff",
+                &[UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR)],
+            )?;
+            return Err(Status::failed_precondition("dispatch admission disabled"));
+        }
+        self.arm_with_probe(request, async |id| self.current_vm_state(id).await)
+            .await
     }
 
     async fn report_execution_withdrawal(
@@ -99,7 +127,13 @@ impl NodeManager for NodeManagerService {
             &[UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR)],
         )?;
         let req = request.into_inner();
-        let _gate = self.lock_cutoff(req.target.as_ref()).await?;
+        // Settled receipts belong to a retired execution. The supervisor
+        // verifies the saved binding and retirement under its runtime lock.
+        let _gate = if req.settlement_committed {
+            None
+        } else {
+            Some(self.lock_cutoff(req.target.as_ref()).await?)
+        };
         self.runtime_supervisor
             .report_execution_withdrawal(req)
             .await

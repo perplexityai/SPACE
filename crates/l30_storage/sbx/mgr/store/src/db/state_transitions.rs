@@ -273,11 +273,19 @@ pub fn begin_activation_with_route_evidence(
         return Ok(None);
     }
     admit_past_runtime_upgrade_fence(&tx, id, route_admission.runtime_upgrade)??;
+    let Some(current) = get_sandbox(&tx, id)? else {
+        return Ok(None);
+    };
     if let Some(expected) = route_admission.expected_node_execution
-        && get_sandbox(&tx, id)?.is_some_and(|row| row.node_execution_id != expected)
+        && current.node_execution_id != expected
     {
         return Err(BeginActivationError::ExecutionChanged);
     }
+    let execution = match current.node_execution_id {
+        Some(previous) => SandboxActivationAttemptId::new_after(previous)
+            .ok_or(BeginActivationError::ExecutionChanged)?,
+        None => SandboxActivationAttemptId::new(),
+    };
     let keep_filesystem = true;
     // Only activation authorizes node allocation. Filesystem-only staging keeps
     // an unbound request identity and must not become an allocation predecessor.
@@ -323,7 +331,7 @@ pub fn begin_activation_with_route_evidence(
             expected_state.as_str(),
             now()?,
             execution_generation.map(ExecutionGeneration::get),
-            SandboxActivationAttemptId::new().to_string(),
+            execution.to_string(),
         ],
     )?;
     if changed != 1 {

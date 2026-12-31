@@ -656,6 +656,7 @@ impl Meta for MockBridgeGuest {
                             .and_then(|config| config.maximum_confinement.as_ref());
                         ConfinementAck {
                             profile_digest: profile.profile_digest(maximum).unwrap(),
+                            qualified_launches: Default::default(),
                             generation: request.get_ref().generation,
                             service_generation: "mock-gen".into(),
                             level: if maximum.is_some() {

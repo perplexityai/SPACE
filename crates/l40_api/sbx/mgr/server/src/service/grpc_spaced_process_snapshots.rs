@@ -27,6 +27,8 @@ use rollback_state::restage_rolled_back_full_snapshot;
 use std::str::FromStr;
 use tracing::Instrument;
 
+mod dispatch;
+
 /// This module's log target, kept by the handlers that moved into children.
 const LOG_TARGET: &str = module_path!();
 
@@ -159,6 +161,11 @@ impl SandboxManagerService {
             .operation
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("spaced operation payload is required"))?;
+        if let Some(reference) = operation.dispatch()? {
+            let sandbox = self.lookup_sandbox(&req.sandbox_id)?;
+            route_auth.authorize_sandbox(&sandbox)?;
+            return self.dispatch_once(sandbox, reference).await;
+        }
         if operation.command.is_empty() {
             return Err(Status::invalid_argument("command is required"));
         }

@@ -4060,8 +4060,13 @@ async fn check_pooled_override(shared: bool) -> TestResult {
             true,
         ),
     ] {
-        let mut controller = direct_sandbox_controller(&db.pool)
-            .with_egress_profiles(crate::egress_profiles::EgressProfiles::from_config(config)?);
+        let profiles = crate::egress_profiles::EgressProfiles::from_config(config)?;
+        let revisions = profiles.revisions()?;
+        let activation = || {
+            pplx_space_sandbox_store::intent::activation_policy(&pool_db, sandbox_id, &revisions)
+        };
+        assert!(!activation().await?.unwrap().current);
+        let mut controller = direct_sandbox_controller(&db.pool).with_egress_profiles(profiles);
         controller.live_network_policy = true;
         for _ in 0..2 {
             controller
@@ -4072,6 +4077,9 @@ async fn check_pooled_override(shared: bool) -> TestResult {
                     .await?
                     .unwrap();
             assert_eq!(saved.network_policy_generation, generation);
+            let gate = activation().await?.unwrap();
+            assert!(gate.current);
+            assert_eq!(gate.required_generation, Some(generation));
             let policy = saved.network_policy.unwrap();
             assert!(policy.allows_domain("tenant.example.test"));
             assert_eq!(policy.allows_domain("new.example.test"), relay);

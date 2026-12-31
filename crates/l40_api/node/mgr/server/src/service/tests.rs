@@ -1069,7 +1069,7 @@ pub(super) mod service_tests {
     }
 
     #[tokio::test]
-    async fn cutoff_checks_peer_and_owner_before_forwarding_to_an_unsupported_supervisor() {
+    async fn cutoff_checks_peer_owner_and_vm_state_before_forwarding() {
         use pplx_space_execution_common::proto::{
             ArmExecutionCutoffRequest, ExecutionCutoffTarget,
         };
@@ -1101,6 +1101,19 @@ pub(super) mod service_tests {
                 ..Default::default()
             });
             arm.extensions_mut().insert(peer.clone());
+            let mut running = Request::new(arm.get_ref().clone());
+            running.extensions_mut().insert(peer.clone());
+            let error = service
+                .arm_with_probe(running, async |id| {
+                    assert_eq!(id.to_string(), sandbox_id);
+                    Ok(crate::proto::VmState::Running)
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), expected);
+            if expected == tonic::Code::Unimplemented {
+                assert!(error.message().contains("ArmExecutionCutoff"));
+            }
             let mut report = Request::new(
                 pplx_space_execution_common::proto::ReportExecutionWithdrawalRequest {
                     target: Some(target.clone()),
@@ -1120,7 +1133,15 @@ pub(super) mod service_tests {
             inspect.extensions_mut().insert(peer);
             assert_eq!(
                 service.arm_execution_cutoff(arm).await.unwrap_err().code(),
-                expected
+                if expected == tonic::Code::Unimplemented
+                    && std::env::var("SPACE_POLICY_DISPATCH").as_deref() == Ok("1")
+                {
+                    tonic::Code::Unavailable
+                } else if expected == tonic::Code::Unimplemented {
+                    tonic::Code::FailedPrecondition
+                } else {
+                    expected
+                }
             );
             assert_eq!(
                 service
@@ -1662,7 +1683,9 @@ pub(super) mod service_tests {
 
     #[tokio::test]
     async fn startup_rpc_admission_shares_work_and_waits_for_cleanup() {
-        let service = service_for_unit_tests().await;
+        let mut service = service_for_unit_tests().await;
+        service.runtime_supervisor =
+            crate::runtime_supervisor_client::tests::scripted_in_process_client(Default::default());
         service.pool.set_all_slots_ready_for_test();
         let sandbox_id = SandboxId::new().to_string();
         let execution_fence = bind_test_execution(&service, &sandbox_id);

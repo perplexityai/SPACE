@@ -491,7 +491,19 @@ fn direct_restore_request_carries_control_plane_route_provenance() {
         Some(route_identity.clone()),
     );
 
-    assert_eq!(request.route_identity, Some(route_identity));
+    let paused = paused_restore_request(request.clone());
+    assert!(paused.blocking);
+    assert_eq!(
+        paused.target_state(),
+        pplx_space_sbx_mgr_client::proto::WakeTargetState::Paused
+    );
+    let context = paused.start_context.unwrap();
+    assert_eq!(context.suspend_restore_storage_uri, candidate.storage_uri);
+    assert_eq!(
+        context.suspend_restore_source_node,
+        request.suspend_restore_source_node
+    );
+    assert_eq!(context.route_identity, Some(route_identity));
 }
 
 #[test]
@@ -621,8 +633,19 @@ fn wake_uses_restore_only_when_the_local_sandbox_row_is_missing() {
     )));
 }
 
-#[test]
-fn wake_missing_row_restore_fallback_requires_a_restore_eligible_lifecycle() {
+#[tokio::test(flavor = "current_thread")]
+async fn wake_missing_row_restore_fallback_requires_a_restore_eligible_lifecycle() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let (server, state) = start_sim_worker(NodeId::new()).await?;
+    let client = connect_worker(DirectSubstrate::endpoint(server.endpoint())?).await?;
+    let id = SandboxId::new();
+    assert!(
+        pplx_space_substrate::activation_resident(id, &client)
+            .await?
+            .is_none()
+    );
     assert!(wake_lifecycle_allows_restore_fallback("suspended"));
     assert!(wake_lifecycle_allows_restore_fallback("restoring"));
     for lifecycle in ["created", "starting", "started", "paused", "failed"] {
@@ -631,6 +654,24 @@ fn wake_missing_row_restore_fallback_requires_a_restore_eligible_lifecycle() {
             "{lifecycle} must preserve the original wake error"
         );
     }
+    // Missing execution identity is not absence. A stale resident must
+    // reconcile rather than falling through to another restore target.
+    state.insert_new(creating_record(id)).await?;
+    let row = pplx_space_substrate::activation_resident(id, &client)
+        .await?
+        .unwrap();
+    assert!(row.execution_generation.is_none());
+    assert!(matches!(
+        pplx_space_substrate::verify_projection(
+            id,
+            &client,
+            row.network_policy_generation + 1,
+            None
+        )
+        .await,
+        Err(SubstrateError::Unavailable { .. })
+    ));
+    Ok(())
 }
 
 #[test]
@@ -4790,6 +4831,8 @@ async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestRe
                 .substrate
                 .wake_request_with_policy(
                     &sandbox,
+                    &runtime,
+                    None,
                     Some(pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity {
                         execution_generation: Some(1),
                         ..Default::default()

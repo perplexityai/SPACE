@@ -100,20 +100,9 @@ impl EgressProfilesHandle {
 fn revisions(
     profiles: &EgressProfiles,
 ) -> Result<std::collections::BTreeMap<String, String>, ControllerError> {
-    use sha2::{Digest, Sha256};
-    let entries = serde_json::to_value(profiles)
-        .map_err(|e| ControllerError::internal(format!("serialize selected profiles: {e}")))?;
-    Ok(entries
-        .as_object()
-        .ok_or_else(|| ControllerError::internal("invalid profile map"))?
-        .iter()
-        .map(|(name, profile)| {
-            (
-                name.clone(),
-                hex::encode(Sha256::digest(profile.to_string())),
-            )
-        })
-        .collect())
+    profiles
+        .revisions()
+        .map_err(|e| ControllerError::internal(format!("serialize selected profiles: {e}")))
 }
 
 pub(crate) fn sources(

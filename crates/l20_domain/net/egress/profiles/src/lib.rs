@@ -157,6 +157,18 @@ pub struct UnconfiguredSavedProfile(pub String);
 pub struct NoTemplatePolicy;
 
 impl EgressProfiles {
+    /// Stable per-source fingerprints shared by refresh and activation.
+    pub fn revisions(&self) -> Result<BTreeMap<String, String>, serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        self.0
+            .iter()
+            .map(|(name, profile)| {
+                let bytes = serde_json::to_value(profile)?.to_string();
+                Ok((name.0.clone(), hex::encode(Sha256::digest(bytes))))
+            })
+            .collect()
+    }
+
     /// Profiles from the [`ENV_VAR`] lookup result; none when it is unset.
     pub fn from_environment(
         value: Result<String, std::env::VarError>,

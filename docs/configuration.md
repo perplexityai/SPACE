@@ -149,7 +149,7 @@ because disabling it by mistake would leave every create queued forever.
 | `SPACE_NODEMGR_SANDBOX_CGROUP_PARENT_MEMORY_RESERVE_MIB` | 10% of host RAM | Host memory in MiB reserved outside the parent sandbox cgroup (`/sys/fs/cgroup/space/memory.max = floor_mib(MemTotal - reserve)`). Precedence: `--sandbox-cgroup-parent-memory-reserve-mib`, environment, `[sandbox_cgroup].parent_memory_reserve_mib` in TOML, then default. Explicit values must be at least 1024 MiB and leave at least 1 MiB for sandboxes. This is a kernel-enforced aggregate ceiling for all sandboxes; it does not stack on `[memory_admission].reserve_mib` (which checks launch-time `/proc/meminfo` availability plus existing Firecracker growth headroom, where host processes outside the parent cgroup are already counted in used memory) or on `SPACE_NODEMGR_SANDBOX_CGROUP_MEMORY_MIB` (the per-sandbox ceiling), and sits independently of any OS or kubelet reservations configured outside node-manager. Before rolling back to a release that predates this setting, remove `parent_memory_reserve_mib` from `[sandbox_cgroup]` in TOML because older releases reject unknown keys and fail to load the file; after removal, the older release uses its default reserve. |
 | `SPACE_NODEMGR_MEMORY_ADMISSION_MAX_CONFIGURED_MEMORY_MIB` | unset (unbounded) | Most cgroup memory in MiB (`AllocateRequest.sandbox_cgroup_memory_mib`) the node's active sandbox leases may reserve in sum. Live memory admission still checks `/proc/meminfo` on every allocation; this bound counts reservations, not usage, so it caps how far idle VMs let the node overcommit memory. A new lease that would exceed it is refused with `RESOURCE_EXHAUSTED` (`node memory admission refused:`), the same refusal as live memory admission. A `LaunchSandbox` or `UpdateCgroup` that sets cgroup memory above the lease's reservation raises it under the same bound and is refused with the same error if the raise does not fit; lowering memory never shrinks a reservation. Such a raise is persisted even while this bound is unset, so enabling it later counts the raised limit; a lease raised by a node-manager release that predates this setting keeps its stale reservation, so drain or recreate those sandboxes before setting the bound. A released lease frees its reservation, and a lease adopted after a node-manager restart keeps its persisted reservation. Precedence: `--memory-admission-max-configured-memory-mib`, environment, `[memory_admission].max_configured_memory_mib` in TOML. Must be positive when set. Before rolling back to a release that predates this setting, remove `max_configured_memory_mib` from `[memory_admission]` in TOML because older releases reject unknown keys. |
 | `SPACE_NODEMGR_VCPU_ADMISSION_MAX_CONFIGURED_VCPUS` | unset (unbounded) | Most configured vCPUs the node's active sandbox leases may sum to. A new lease that would exceed it is refused with `RESOURCE_EXHAUSTED` (`node vcpu admission refused:`), which the Kubernetes substrate treats like a memory admission refusal. It counts configured vCPUs, not usage; a lease adopted after a node-manager restart is charged its VM cgroup `cpu.max`. A launch or live `UpdateCgroup` that names more vCPUs than its lease is charged is admitted against the bound first and refused the same way when it does not fit, so a quota throttled before a restart is re-admitted when raised. A request that raises both vCPUs and memory is checked against both bounds before either charge is recorded, so a refusal leaves both unchanged. Precedence: `--vcpu-admission-max-configured-vcpus`, environment, `[vcpu_admission].max_configured_vcpus` in TOML. Must be positive when set. Before rolling back to a release that predates this setting, remove `[vcpu_admission]` from TOML because older releases reject unknown keys. |
-| `SPACE_NODEMGR_ACTIVATE_RUNTIME_SUPERVISOR_ON_START` | off | |
+| `SPACE_NODEMGR_ACTIVATE_RUNTIME_SUPERVISOR_ON_START` | off | Activate a staged supervisor after acquiring the node-manager mutex and wait for health before serving. With activation off, a pending restart blocks startup only when `SPACE_POLICY_DISPATCH` is `1` or `drain`. Activate the matching supervisor before enabling either mode or enable this setting for the transition. Drain guarded operations before downgrading either component. |
 | `SPACE_RUNTIME_SUPERVISOR_JAILER_START_TIMEOUT_MS` | 5000 | How long the runtime supervisor lets one Firecracker jailer run before it kills it and fails the launch; a positive integer. The supervisor reads it once at startup from the node's environment file, so a change takes effect at its next restart. A set value that is not a positive integer (such as `0` or `5s`) makes the supervisor exit at startup, and launches on that node fail until it is fixed. On a timeout, the error and the supervisor's warning report the elapsed time, the limit and up to the last 1 KiB of what the jailer wrote to stdout and stderr. When the launch names a console log (for example with node-manager's `SPACE_ENABLE_GUEST_CONSOLE_LOGS`), the jailer writes there, and they name that file instead. `runtime_supervisor.jailer.duration_ms` records every jailer run. |
 | `SPACE_RUNTIME_SUPERVISOR_USAGE_INTERVAL_SECS` | 300 | Seconds between two usage observations of one metered sandbox (see `SPACE_SANDBOX_USAGE_ACCOUNTING`), from 30 to 3600. Running time is confirmed about once a minute, so a shorter interval adds little. The supervisor reads it once at startup from the node's environment file, and a value outside the range makes it exit. |
 | `SPACE_NODEMGR_BTRFS_BALANCE_ENABLED` | on | |
@@ -253,7 +253,12 @@ applied migrations it doesn't bundle.
 | `SPACE_CLUSTER_API_ENDPOINT_DISCOVERY` | `off` | `off` or `kubernetes` (EndpointSlice per-RPC balancing for cluster-api clients; rollout gate). |
 | `SPACE_PUBLIC_CURSOR_SECRET` | **required** | |
 | `SPACE_DATA_PLANE_PUBLIC_URL` | empty | Empty yields relative URLs. |
-| `SPACE_DATA_PLANE_INTERNAL_URL` | unset | `http://` origin of the data plane as the API reaches it. Enables streaming command creation (`Accept: text/event-stream`); unset answers those requests with the JSON handle. Streams relayed this way end when the API shuts down. |
+| `SPACE_DATA_PLANE_INTERNAL_URL` | unset | HTTP or HTTPS origin for streaming command creation (`Accept: text/event-stream`). Guarded commands require HTTPS with a trusted server certificate. The proxy does not follow redirects. Ordinary requests can fall back to a JSON handle; guarded requests cannot. Streams end on API shutdown. |
+| `SPACE_POLICY_DISPATCH` | off | Upgrade the guest, host, runtime supervisor, node manager, sandbox manager and APIs before enabling. Stage the supervisor and both managers in `drain`, then enable the node and sandbox managers with `1` before enabling the API. Drain keeps recovery and bounded profile revisions active without new sends. Direct workers always poll; Kubernetes workers need `drain` or `1` and the account below. Verify that the supervisor is running the staged binary. Never disable cutoff checks on a node with active grants. |
+| `SPACE_LIVE_NETWORK_POLICY` | off | Coordinate source writers, fork readers, the refresh controller and activation checks per substrate. Follow the [network source rollout](../db/README.md#network-policy-source-rollout) before enabling or rolling back. |
+| `SPACE_CLUSTER_API_AUTH_DISPATCH_SERVICE_ACCOUNTS` | empty | Internal API: Kubernetes sandbox-manager accounts permitted to claim, recover and report dispatches. Also require Cluster API admission, a reviewed pod-bound token and one live worker matching its node name and UID. Static fallback tokens and missing claims cannot authorize dispatch. Retained bytes require the original active pod, generation, route and worker. After replacement, only independently authorized outcome metadata remains available. |
+| `SPACE_POLICY_RESOLVER_PUBLIC_KEY` | unset | Public verification key of the approved launch resolver. The signed launch must include the exact workload `pod_uid` on Kubernetes and omit it on Direct. Missing or invalid evidence denies guarded issuance. |
+| `SPACE_POLICY_GRANT_DIRECTORY` | unset | Absolute control-plane directory containing one signed launch or read record per request. Use the canonical request UUID as the filename, without an extension. Each record must be a regular UTF-8 file of at most 8,192 bytes. Missing or relative paths deny guarded requests. |
 | `SPACE_FEDERATED_GRANT_AUDIENCE`, `SPACE_FEDERATED_IDENTITY_ISSUER`, `SPACE_FEDERATED_REJECTED_SUBJECTS` | `credential-provider`, `space`, `[]` | |
 | `SPACE_E2B_HOME_WORKDIR_TEMPLATES`, `SPACE_ECW_HOSTS` | `code-runtime`, none | E2B routes return 404 without hosts. |
 | `SPACE_CLUSTER_ID` | unset | Required for route signing. |
@@ -274,6 +279,46 @@ applied migrations it doesn't bundle.
 | `SPACE_DATA_PLANE_MAX_CONCURRENT_NATIVE_UPLOADS_PER_ORG`, `SPACE_DATA_PLANE_MAX_IN_FLIGHT_NATIVE_UPLOAD_BYTES_PER_ORG` | 64, 256 MiB | Each org's share of a replica's Native write slots and byte budget, a quarter of the defaults above, keyed by the sandbox's org. Both must be non-zero. |
 | `SPACE_DATA_PLANE_MAX_CONCURRENT_NATIVE_UPLOADS_PER_SANDBOX`, `SPACE_DATA_PLANE_MAX_IN_FLIGHT_NATIVE_UPLOAD_BYTES_PER_SANDBOX` | 8, 256 MiB | Each sandbox's share: the 8 file operations its guest runs at once, and room for 8 full-size writes or batches. Both must be non-zero. |
 | `SPACE_DATA_PLANE_SHUTDOWN_GRACE_SECS` | unset | Data plane: how long live streams keep running after SIGTERM before they're cancelled. Unset, they run until they end or the termination grace period kills the process; a second stop signal ends the drain either way, without waiting for a `Process.Start` that's still opening. Keep it plus 5 seconds within the pod's termination grace period minus its preStop delay. Values under 8 seconds, the stream-open budget, are rejected, so an ECW `Process.Start` already opening at SIGTERM can report itself. See [architecture](architecture.md) for what each stream kind sees. |
+
+### Guarded launch rollout
+
+Apply the grant migration before upgrading even ordinary session callers:
+bind and revoke read the grant table. An image rollback leaves it in place;
+the down migration refuses retained rows. Guarded dispatch is new to this
+series. Do not mix draft wire layouts, including during drain. Stop issuance
+and settle all draft traffic with its original binaries before changing
+the dispatch envelope or deadline tags. Upgrade every hop before enabling.
+
+Use a fresh execution store when replacing an experimental build that wrote
+per-execution stop markers. Drain and retire its VMs first; never reuse their
+identities. The release retains one floor per sandbox until node retirement.
+
+Mount approved static executables read-only from a trusted SquashFS or EROFS
+image. Keep the backing image outside workload write access. OverlayFS,
+read-only binds of mutable files and fs-verity on other filesystems do not
+qualify. On custom kernels, verify the native mount independently before
+enabling issuance. A 9P server can supply the reported filesystem type.
+Check the named executable in the guest acknowledgement before issuing a grant.
+
+Set `SPACE_POLICY_GRANT_DIRECTORY` and `SPACE_POLICY_RESOLVER_PUBLIC_KEY`
+on each control-plane replica before testing a signed attach. Allow only
+the trusted resolver to publish records and keep them out of workload reach.
+The control plane and internal API must agree on the route signing key,
+key ID, issuer and cluster ID. A verification bundle alone cannot sign an
+attach. Verify a signed attach and independent output read before opening
+issuance. The signed withdrawal margin must be at least 40 seconds; the
+supervisor can stop the entire VM halfway through that margin. The worker
+also schedules a stream-independent withdrawal at the guest deadline.
+
+Stop API issuance first for rollback or key rotation. Set the sandbox
+manager to `drain`, retain node and supervisor enforcement and check that
+all grants have withdrawn and retired receipts have been collected. Drain
+or recreate guests with advanced bounded revisions before returning to
+revision 1. Never downgrade the retirement store in place: on enabled
+nodes the supervisor retains one execution floor per sandbox. An older
+or equal execution ID cannot bind again, including after a clock regression.
+Remove worker authorization last. Verify a guarded attach after rotating
+both signers and before reopening issuance.
 
 ### Sizing dispatcher execution concurrency
 
