@@ -322,6 +322,38 @@ pub(crate) async fn require_forward_rules_capability(
     }
 }
 
+/// Sandbox Manager capabilities node-api advertises as its own, each not
+/// serving until Sandbox Manager serves it: a caller that finds one missing
+/// or not serving treats the node as without it.
+const WITHHELD_SANDBOX_MANAGER_CAPABILITIES: [&str; 3] = [
+    pplx_space_sbx_mgr_client::OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
+    pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
+    pplx_space_sbx_mgr_client::GUARDED_POLICY_DELIVERY_HEALTH_SERVICE,
+];
+
+/// Marks each of [`WITHHELD_SANDBOX_MANAGER_CAPABILITIES`] not serving, then
+/// bridges it from the Sandbox Manager at `sandbox_manager_socket` until
+/// `shutdown_token` fires.
+async fn spawn_withheld_sandbox_manager_capability_bridges(
+    health_reporter: &HealthReporter,
+    sandbox_manager_socket: &Path,
+    shutdown_token: &CancellationToken,
+) -> Vec<JoinHandle<()>> {
+    let mut tasks = Vec::with_capacity(WITHHELD_SANDBOX_MANAGER_CAPABILITIES.len());
+    for capability in WITHHELD_SANDBOX_MANAGER_CAPABILITIES {
+        health_reporter
+            .set_service_status(capability, ReporterServingStatus::NotServing)
+            .await;
+        tasks.push(spawn_sandbox_manager_capability_bridge(
+            capability,
+            health_reporter.clone(),
+            sandbox_manager_socket.to_path_buf(),
+            shutdown_token.clone(),
+        ));
+    }
+    tasks
+}
+
 fn spawn_sandbox_manager_capability_bridge(
     capability: &'static str,
     health_reporter: HealthReporter,
@@ -722,29 +754,15 @@ pub async fn run(
                     .build_v1()?;
                 let (health_reporter, health_service) =
                     pplx_space_grpc_server::grpc_health_service();
-                for capability in [
-                    pplx_space_sbx_mgr_client::OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
-                    pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
-                ] {
-                    health_reporter
-                        .set_service_status(capability, ReporterServingStatus::NotServing)
-                        .await;
-                }
+                let withheld_capability_tasks = spawn_withheld_sandbox_manager_capability_bridges(
+                    &health_reporter,
+                    Path::new(pplx_space_sbx_mgr_client::SOCKET_PATH),
+                    &shutdown_token,
+                )
+                .await;
                 let activation_policy_capability_task = spawn_sandbox_manager_capability_bridge(
                     pplx_space_sbx_mgr_client::ACTIVATION_POLICY_HEALTH_SERVICE,
                     health_reporter.clone(),
-                    PathBuf::from(pplx_space_sbx_mgr_client::SOCKET_PATH),
-                    shutdown_token.clone(),
-                );
-                let operation_receipt_capability_task = spawn_sandbox_manager_capability_bridge(
-                    pplx_space_sbx_mgr_client::OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
-                    health_reporter.clone(),
-                    PathBuf::from(pplx_space_sbx_mgr_client::SOCKET_PATH),
-                    shutdown_token.clone(),
-                );
-                let forward_rules_capability_task = spawn_sandbox_manager_capability_bridge(
-                    pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
-                    health_reporter,
                     PathBuf::from(pplx_space_sbx_mgr_client::SOCKET_PATH),
                     shutdown_token.clone(),
                 );
@@ -794,8 +812,9 @@ pub async fn run(
                 set_local_readiness(health_server.as_ref(), ReporterServingStatus::NotServing)
                     .await;
                 shutdown_token.cancel();
-                let _ = operation_receipt_capability_task.await;
-                let _ = forward_rules_capability_task.await;
+                for task in withheld_capability_tasks {
+                    let _ = task.await;
+                }
                 if let Err(error) = activation_policy_capability_task.await {
                     tracing::warn!(%error, "activation policy capability bridge failed");
                 }

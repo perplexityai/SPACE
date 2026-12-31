@@ -1643,6 +1643,7 @@ impl SandboxManagerService {
             )?;
         }
         Ok(Response::new(StartResponse {
+            accepted_policy_ref: String::new(),
             sandbox_id: id.clone(),
             pid,
             guest_ip: alloc.guest_ip,

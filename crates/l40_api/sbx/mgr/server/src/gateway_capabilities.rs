@@ -329,6 +329,20 @@ pub(crate) async fn advertise_policy_acceptance(reporter: &tonic_health::server:
         .await;
 }
 
+/// Advertise that Create, Start and pool adoption check an expected policy
+/// reference and answer the one they accepted. Unlike the acceptance above it
+/// doesn't depend on whether forward rules are accepted.
+pub(crate) async fn advertise_guarded_policy_delivery(
+    reporter: &tonic_health::server::HealthReporter,
+) {
+    reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::GUARDED_POLICY_DELIVERY_HEALTH_SERVICE,
+            tonic_health::ServingStatus::Serving,
+        )
+        .await;
+}
+
 /// Probe the installed gateway at startup and whenever it changes, checking
 /// every [`RECHECK_INTERVAL`], until `shutdown` fires.
 pub(crate) async fn run_advertiser(

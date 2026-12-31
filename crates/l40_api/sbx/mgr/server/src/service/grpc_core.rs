@@ -697,8 +697,14 @@ impl SandboxManagerService {
         &self,
         request: Request<StartRequest>,
     ) -> Result<Response<StartResponse>, Status> {
-        self.start_with_runtime_upgrade(request, super::start::StartAdmission::default())
-            .await
+        self.start_with_runtime_upgrade(
+            request,
+            super::start::StartAdmission {
+                refuses_unguarded_forward_rules: true,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// [`Self::start`] with what sandbox-manager's own caller may claim

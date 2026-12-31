@@ -676,6 +676,7 @@ pub(super) fn checkpoint_start_response_for_live_runtime(
     };
 
     Some(StartResponse {
+        accepted_policy_ref: String::new(),
         sandbox_id: existing.id.clone(),
         pid,
         guest_ip: GUEST_IP.to_string(),

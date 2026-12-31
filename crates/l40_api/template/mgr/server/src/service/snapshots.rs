@@ -29,6 +29,7 @@ fn base_snapshot_start_request(
     ready_timeout: u32,
 ) -> pplx_space_sbx_mgr_client::proto::StartRequest {
     pplx_space_sbx_mgr_client::proto::StartRequest {
+        expected_policy_ref: String::new(),
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
         restore_artifact_as_new: None,

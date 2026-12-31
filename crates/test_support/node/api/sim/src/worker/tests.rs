@@ -121,6 +121,7 @@ async fn create_then_state_then_start() {
     assert_eq!(state_resp.missing_ids, vec!["missing".to_string()]);
 
     svc.start_sandbox(Request::new(sbx::StartRequest {
+        expected_policy_ref: String::new(),
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
         sandbox_id: "sbx-1".into(),
@@ -215,6 +216,7 @@ async fn suspend_on_node_a_then_wake_on_node_b_restores() {
     svc_a.create_sandbox(Request::new(create)).await.unwrap();
     svc_a
         .start_sandbox(Request::new(sbx::StartRequest {
+            expected_policy_ref: String::new(),
             activation_auto_lifecycle: None,
             operation_activation_attempt_id: None,
             sandbox_id: "sbx-x".into(),
@@ -561,6 +563,7 @@ async fn generation_suspend_returns_exact_artifact_and_fences_older_requests() {
 
 fn start_request(sandbox_id: &str) -> sbx::StartRequest {
     sbx::StartRequest {
+        expected_policy_ref: String::new(),
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
         sandbox_id: sandbox_id.into(),

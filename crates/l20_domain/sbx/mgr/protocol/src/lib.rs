@@ -281,6 +281,15 @@ pub const EGRESS_FORWARD_RULES_HEALTH_SERVICE: &str =
 /// UNSUPPORTED.
 pub const EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.egress-forward-rules-policies.v1";
+/// Serving while Create, Start and pool adoption check the expected policy
+/// reference (or digest) a caller sends and answer the reference they
+/// accepted in `accepted_policy_ref`, independently of whether forward rules
+/// are accepted. Start's answer names the policy its check read: a
+/// concurrent network policy update may already have replaced it, and the
+/// gateway enforces the newer one once it is delivered. A caller that finds
+/// the service missing or not serving treats the node as unguarded.
+pub const GUARDED_POLICY_DELIVERY_HEALTH_SERVICE: &str =
+    "space.sandbox-manager.capability.guarded-policy-delivery.v1";
 
 pub fn restart_retry_on_successor_status(message: impl Into<String>) -> tonic::Status {
     mark_restart_retry_on_successor(tonic::Status::unavailable(message))
@@ -368,6 +377,7 @@ pub fn direct_restore_start_request(
     suspend_restore_source_node: Option<String>,
 ) -> proto::StartRequest {
     proto::StartRequest {
+        expected_policy_ref: String::new(),
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
         restore_artifact_as_new: None,

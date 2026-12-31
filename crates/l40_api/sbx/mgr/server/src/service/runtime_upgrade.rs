@@ -1718,12 +1718,20 @@ fn parse_upgrade_identity(
 }
 
 /// Refuse an upgrade Start other than the plain blocking cold start the
-/// upgrade runs: readiness is its verification.
+/// upgrade runs: readiness is its verification. It takes no expected policy
+/// reference: a fresh upgrade, a replay and an already-running answer would
+/// otherwise each treat one differently, so every `UpgradeRuntime` call
+/// refuses it here, before anything is read or changed.
 fn require_cold_upgrade_start(start: &StartRequest, sandbox_id: &str) -> Result<(), Status> {
     use crate::proto::WakeTargetState;
     if start.sandbox_id != sandbox_id {
         return Err(Status::invalid_argument(
             "the upgrade's Start must name the upgraded sandbox",
+        ));
+    }
+    if !start.expected_policy_ref.is_empty() {
+        return Err(Status::invalid_argument(
+            "the upgrade's Start takes no expected_policy_ref",
         ));
     }
     if !start.blocking {
