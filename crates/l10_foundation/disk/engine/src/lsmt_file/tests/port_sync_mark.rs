@@ -272,7 +272,7 @@ async fn an_index_file_without_a_sync_mark_opens_and_reads_the_same() {
             assert!(got[..] == expected[..], "{layout:?}: the block at {at}");
         }
         let hole = file.read_at(BLOCK, first.len()).await.unwrap();
-        assert!(hole.iter().all(|byte| *byte == 0), "{layout:?}");
+        assert!(hole[..] == vec![0u8; first.len()][..], "{layout:?}");
         drop(file);
         assert_eq!(fs::read(upper.index_path()).unwrap(), without, "{layout:?}");
     }
