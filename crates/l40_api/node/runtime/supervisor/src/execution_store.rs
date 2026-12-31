@@ -17,12 +17,28 @@ mod tests;
 #[derive(Clone, Debug)]
 pub(crate) struct ExecutionStore {
     root: PathBuf,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fail_cutoff_sync: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Cutoff {
+    pub execution: SandboxActivationAttemptId,
+    pub operation: [u8; 16],
+    pub launch_digest: [u8; 32],
+    pub daemon: [u8; 16],
+    pub dispatch: [u8; 16],
+    pub withdrawn_at: Option<std::time::SystemTime>,
+    pub stopped_at: Option<std::time::SystemTime>,
+    pub deadlines: Option<(std::time::SystemTime, std::time::SystemTime)>,
 }
 
 impl Default for ExecutionStore {
     fn default() -> Self {
         Self {
             root: "/space/run/runtime-supervisor/executions".into(),
+            #[cfg(all(test, target_os = "linux"))]
+            fail_cutoff_sync: false,
         }
     }
 }
@@ -30,7 +46,11 @@ impl Default for ExecutionStore {
 impl ExecutionStore {
     #[cfg(test)]
     pub(crate) fn at(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            #[cfg(target_os = "linux")]
+            fail_cutoff_sync: false,
+        }
     }
 
     fn directory(&self, create: bool) -> io::Result<Option<File>> {
@@ -107,6 +127,7 @@ impl ExecutionStore {
             &format!(".{sandbox}.new"),
             |mut file| file.write_all(execution.to_string().as_bytes()),
         )
+        .map_err(record_error)
     }
 
     /// The companion format leaves the original identity readable by older
@@ -194,27 +215,152 @@ impl ExecutionStore {
                 file.write_all(&budget.get().get().to_be_bytes())
             },
         )
+        .map_err(record_error)
+    }
+
+    pub(crate) fn stopped(
+        &self,
+        sandbox: SandboxId,
+        execution: SandboxActivationAttemptId,
+    ) -> io::Result<bool> {
+        self.root
+            .join(format!("{sandbox}.{execution}.stopped"))
+            .try_exists()
+    }
+
+    /// Ok means published. Only a successful directory sync permits dispatch.
+    pub(crate) fn persist_cutoff(&self, sandbox: SandboxId, cutoff: Cutoff) -> io::Result<bool> {
+        let dir = self
+            .directory(false)?
+            .ok_or_else(|| io::Error::other("execution store absent"))?;
+        let name = cutoff_name(sandbox, cutoff.execution, cutoff.operation);
+        // Bind has no operation ID. Index irreversible stops before publishing
+        // the receipt so a delayed bind cannot resurrect a retired execution.
+        if cutoff.stopped_at.is_some() {
+            let stop = format!("{sandbox}.{}.stopped", cutoff.execution);
+            write_record(&dir, &stop, &format!(".{stop}.new"), |_| Ok(())).map_err(record_error)?;
+        }
+        let published = write_record(&dir, &name, &format!(".{name}.new"), |file| {
+            serde_json::to_writer(file, &cutoff).map_err(io::Error::other)
+        });
+        #[cfg(all(test, target_os = "linux"))]
+        let published = if self.fail_cutoff_sync && published.is_ok() {
+            Err(atomic_file::AtomicWriteError::SyncDirectory(
+                io::Error::other("injected sync error"),
+            ))
+        } else {
+            published
+        };
+        match published {
+            Ok(()) => Ok(true),
+            Err(atomic_file::AtomicWriteError::SyncDirectory(_)) => Ok(false),
+            Err(error) => Err(record_error(error)),
+        }
+    }
+
+    pub(crate) fn cutoff(
+        &self,
+        sandbox: SandboxId,
+        execution: SandboxActivationAttemptId,
+        operation: [u8; 16],
+    ) -> io::Result<Option<Cutoff>> {
+        let name = cutoff_name(sandbox, execution, operation);
+        let Some(directory) = self.directory(false)? else {
+            return Ok(None);
+        };
+        let record = match self.read_cutoff(&name) {
+            Ok(record) if record.execution == execution && record.operation == operation => record,
+            Ok(_) => return Err(io::Error::other("cutoff identity mismatch")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // A prior publication may have lost its directory sync acknowledgement.
+        directory.sync_all()?;
+        Ok(Some(record))
+    }
+
+    fn read_cutoff(&self, name: &str) -> io::Result<Cutoff> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(self.root.join(name))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid cutoff record",
+            ));
+        }
+        Ok(serde_json::from_reader(file.take(1025))?)
+    }
+
+    // Startup, before accepting any launches. Never recover a lease onto
+    // a successor that reused the sandbox name.
+    pub(crate) fn cutoffs(&self) -> io::Result<Vec<(SandboxId, Cutoff)>> {
+        let mut pending = Vec::new();
+        let Some(_dir) = self.directory(false)? else {
+            return Ok(pending);
+        };
+        for item in fs::read_dir(&self.root)? {
+            let item = item?;
+            let name = item.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".cutoff")) else {
+                continue;
+            };
+            let sandbox = id
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .parse()
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid cutoff sandbox")
+                })?;
+            let cutoff = self.read_cutoff(&format!("{id}.cutoff"))?;
+            if cutoff_name(sandbox, cutoff.execution, cutoff.operation) != format!("{id}.cutoff") {
+                return Err(io::Error::other("cutoff file identity mismatch"));
+            }
+            if cutoff.withdrawn_at.is_none() && self.read(sandbox)? == Some(cutoff.execution) {
+                if cutoff.deadlines.is_none() || pending.iter().any(|(id, _)| *id == sandbox) {
+                    return Err(io::Error::other("invalid or duplicate live cutoff"));
+                }
+                pending.push((sandbox, cutoff));
+            }
+        }
+        Ok(pending)
     }
 
     pub(crate) fn remove(&self, sandbox: SandboxId) -> io::Result<()> {
         let Some(directory) = self.directory(false)? else {
             return Ok(());
         };
-        // Retirement already checked identity and quiescence under the write
-        // lock, so it cannot erase a replacement execution's budget.
+        // Remove authority durably before its fence. A retry after an
+        // uncertain directory sync must sync even if the name is gone.
+        match fs::remove_file(self.root.join(sandbox.to_string())) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        directory.sync_all()?;
         for name in [format!(".{sandbox}.cpu.new"), format!("{sandbox}.cpu")] {
             match fs::remove_file(self.root.join(name)) {
-                Ok(()) => directory.sync_all()?,
+                Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
-        match fs::remove_file(self.root.join(sandbox.to_string())) {
-            Ok(()) => directory.sync_all(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        directory.sync_all()
     }
+}
+
+fn cutoff_name(
+    sandbox: SandboxId,
+    execution: SandboxActivationAttemptId,
+    operation: [u8; 16],
+) -> String {
+    format!(
+        "{sandbox}.{execution}.{}.cutoff",
+        uuid::Uuid::from_bytes(operation)
+    )
 }
 
 fn write_record(
@@ -222,8 +368,7 @@ fn write_record(
     name: &str,
     temporary: &str,
     write: impl FnOnce(&File) -> io::Result<()>,
-) -> io::Result<()> {
-    use atomic_file::AtomicWriteError as Failed;
+) -> Result<(), atomic_file::AtomicWriteError<io::Error>> {
     atomic_file::write_at_with(
         directory,
         name.as_ref(),
@@ -232,11 +377,15 @@ fn write_record(
         write,
     )
     .map(drop)
-    .map_err(|failure| match failure {
+}
+
+fn record_error(failure: atomic_file::AtomicWriteError<io::Error>) -> io::Error {
+    use atomic_file::AtomicWriteError as Failed;
+    match failure {
         Failed::CreateTemporary(error) | Failed::Rename(error) => error.into(),
         Failed::Write(error) | Failed::SyncFile(error) | Failed::SyncDirectory(error) => error,
         refused @ (Failed::InvalidTemporaryName | Failed::InvalidName) => {
             io::Error::new(io::ErrorKind::InvalidInput, refused.to_string())
         }
-    })
+    }
 }

@@ -36,6 +36,10 @@ pub mod volume_file;
 pub mod volume_slot;
 
 pub mod proto {
+    pub use pplx_space_execution_common::proto::{
+        ArmExecutionCutoffRequest, ExecutionCutoffStatus, ExecutionCutoffTarget,
+        ReportExecutionWithdrawalRequest,
+    };
     tonic::include_proto!("space.node.runtime.v1");
 }
 

@@ -3,6 +3,10 @@ use crate::proto::{
     CloneCapabilitiesRequest, CloneCapabilitiesResponse, GetVolumeSlotRequest,
     GetVolumeSlotResponse,
 };
+use pplx_space_execution_common::proto::{
+    ArmExecutionCutoffRequest, ExecutionCutoffStatus, ExecutionCutoffTarget,
+    ReportExecutionWithdrawalRequest,
+};
 use pplx_space_node_runtime_core::launch_admission::runtime_operation_status;
 use tracing::Instrument as _;
 
@@ -46,8 +50,80 @@ async fn observe_rpc<T>(
     result
 }
 
+impl NodeManagerService {
+    async fn lock_cutoff(
+        &self,
+        target: Option<&ExecutionCutoffTarget>,
+    ) -> Result<SandboxCgroupLaunchGuards, Status> {
+        let target = target.ok_or_else(|| Status::invalid_argument("missing cutoff target"))?;
+        super::trusted_paths::canonical_sandbox_id(&target.sandbox_id)?;
+        let gate = self.lock_sandbox_vm_cgroup_launch(&target.sandbox_id).await;
+        self.check_cutoff_target(target)?;
+        Ok(gate)
+    }
+
+    fn check_cutoff_target(&self, target: &ExecutionCutoffTarget) -> Result<(), Status> {
+        let fence = crate::proto::ExecutionFence {
+            execution_id: target.execution_id.clone(),
+            previous_id: None,
+        };
+        self.check_execution(&target.sandbox_id, Some(&fence), false)?
+            .ok_or_else(|| Status::failed_precondition("missing cutoff execution"))?;
+        Ok(())
+    }
+}
+
 #[tonic::async_trait]
 impl NodeManager for NodeManagerService {
+    async fn arm_execution_cutoff(
+        &self,
+        request: Request<ArmExecutionCutoffRequest>,
+    ) -> Result<Response<ExecutionCutoffStatus>, Status> {
+        self.authorize_peer(
+            &request,
+            "ArmExecutionCutoff",
+            &[UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR)],
+        )?;
+        let req = request.into_inner();
+        let _gate = self.lock_cutoff(req.target.as_ref()).await?;
+        self.runtime_supervisor.arm_execution_cutoff(req).await
+    }
+
+    async fn report_execution_withdrawal(
+        &self,
+        request: Request<ReportExecutionWithdrawalRequest>,
+    ) -> Result<Response<ExecutionCutoffStatus>, Status> {
+        self.authorize_peer(
+            &request,
+            "ReportExecutionWithdrawal",
+            &[UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR)],
+        )?;
+        let req = request.into_inner();
+        let _gate = self.lock_cutoff(req.target.as_ref()).await?;
+        self.runtime_supervisor
+            .report_execution_withdrawal(req)
+            .await
+    }
+
+    async fn inspect_execution_cutoff(
+        &self,
+        request: Request<ExecutionCutoffTarget>,
+    ) -> Result<Response<ExecutionCutoffStatus>, Status> {
+        self.authorize_peer(
+            &request,
+            "InspectExecutionCutoff",
+            &[UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR)],
+        )?;
+        let target = request.into_inner();
+        // A bound receipt remains readable after execution retirement.
+        // Capture eligibility, unlike receipt lookup, needs the live owner.
+        if target.operation_id.is_empty() || target.dispatch_id.is_empty() {
+            self.check_cutoff_target(&target)?;
+        }
+        self.runtime_supervisor
+            .inspect_execution_cutoff(target)
+            .await
+    }
     type OpenGuestChannelStream = super::guest_control::ChannelStream;
     async fn request_guest_shutdown(
         &self,
