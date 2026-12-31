@@ -737,7 +737,10 @@ fn a_panic_in_the_report_does_not_hold_the_exit() {
     panic_on_another_thread();
 }
 
-#[allow(unconditional_recursion)]
+#[allow(
+    unconditional_recursion,
+    reason = "recurses without a base case on purpose, to overflow the stack in a child process"
+)]
 fn deeper(depth: u64) -> u64 {
     let frame = std::hint::black_box([depth; 512]);
     deeper(depth + 1) + frame[0]
