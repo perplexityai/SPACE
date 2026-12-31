@@ -30,7 +30,8 @@ use pplx_space_disk_engine::lsmt_file::merge::plan_merge;
 use pplx_space_disk_engine::lsmt_file::merge::write::write_merged_layer_in_flight;
 use pplx_space_disk_engine::lsmt_file::{
     LSMTReadOnlyFile, SealProof, SealedLayer, StandIns, meta_sha256, open_file_ro,
-    open_files_ro_unchecked, read_sealed_parent_uuid, read_stand_ins, stand_in_tag,
+    open_files_ro_unchecked, read_seal_proof, read_sealed_parent_uuid, read_stand_ins,
+    stand_in_tag,
 };
 use pplx_space_disk_engine::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use pplx_space_disk_engine::lsmt_index::index::ReadOnlyIndex;
@@ -582,6 +583,24 @@ impl EngineFiles {
                      and the layer under the run is {:?}",
                     named.under
                 ));
+            }
+            // Each layer above the oldest must lie on the one before it in the
+            // run, by the rule that the engine opens a stack with.
+            for (lower, upper) in run.iter().zip(run.iter().skip(1)) {
+                let parent = read_sealed_parent_uuid(&upper.file).await.map_err(text)?;
+                let stands = read_stand_ins(&lower.file).await.map_err(text)?;
+                // The id of the file: whether it is the one of its record is
+                // the engine's check, with its own error.
+                let id = read_seal_proof(&lower.file).await.map_err(text)?.uuid();
+                let lies_on_it = parent.is_some_and(|parent| {
+                    parent == id || stands.is_some_and(|ids| ids.contains(parent))
+                });
+                if !lies_on_it {
+                    return Err(format!(
+                        "a layer of the run names the parent {parent:?}, \
+                         and the one before it in the run is {id}"
+                    ));
+                }
             }
             // The record's ids for the newest layer of the run must be the ones
             // that its own file names: with fewer, a layer above the merged one

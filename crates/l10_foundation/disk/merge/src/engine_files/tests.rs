@@ -878,6 +878,45 @@ fn without_a_cap_no_sync_is_left_more_than_a_part_to_write() {
     assert!(most > 0 && most < super::SYNC_EVERY, "{most}");
 }
 
+/// The file of a refused run is not made.
+fn assert_not_built(volume: &Volume, request: &BuildRequest) {
+    let engine = volume.engine();
+    let run: Vec<_> = request
+        .run
+        .iter()
+        .map(|layer| engine.open(&volume.directory, layer).unwrap())
+        .collect();
+    let target = volume.path("refused");
+
+    let built = engine.build(&run, &target, &bottom(request.merged, &request.stands_for));
+
+    let reason = built.unwrap_err();
+    assert!(reason.contains("the one before it in the run"), "{reason}");
+    assert!(!target.exists());
+}
+
+/// The parent of the oldest layer and the ids of the newest one are right
+/// here, so only the layers between them show the gap.
+#[test]
+fn a_run_that_skips_an_inner_layer_is_not_built() {
+    let layers: Vec<Layer> = (0..4).map(|at| layer(&[(at * 8, 8, 1)], &[])).collect();
+    let volume = Volume::new(SIZE, &layers);
+    let mut request = volume.request(0..4, 9);
+    request.run.remove(1);
+
+    assert_not_built(&volume, &request);
+}
+
+#[test]
+fn a_run_with_two_inner_layers_swapped_is_not_built() {
+    let layers: Vec<Layer> = (0..4).map(|at| layer(&[(at * 8, 8, 1)], &[])).collect();
+    let volume = Volume::new(SIZE, &layers);
+    let mut request = volume.request(0..4, 9);
+    request.run.swap(1, 2);
+
+    assert_not_built(&volume, &request);
+}
+
 /// With a rate cap, every read and write of a layer file waits for its turn:
 /// the build, the compare, a digest and the hash of the merged file.
 #[test]
@@ -905,6 +944,11 @@ fn a_rate_cap_is_charged_for_every_read_and_write() {
     let compare = charged();
     engine.digest(&run[0]).unwrap();
     let digest = charged();
+    for source in &run[1..] {
+        engine.digest(source).unwrap();
+    }
+    // The helper hashes each layer of the run before it builds.
+    let digests = digest + charged();
     let outcome = volume.helper(&request, &engine);
     let helper = charged();
 
@@ -913,7 +957,7 @@ fn a_rate_cap_is_charged_for_every_read_and_write() {
     assert!(compare >= 2 * data, "{compare}");
     assert!(digest >= 1 << 20, "{digest}");
     let merged = fs::metadata(volume.path(&request.file)).unwrap().len();
-    assert!(helper >= build + compare + merged, "{helper}");
+    assert!(helper >= digests + build + compare + merged, "{helper}");
 }
 
 /// The settings reach the steps: a cap slows a build by at least the time its
@@ -1114,23 +1158,18 @@ fn a_zeroed_range_is_not_equal_to_a_hole() {
 #[test]
 fn stored_zeros_a_zero_record_and_a_hole_are_not_equal_to_each_other() {
     let volume = Volume::new(SIZE, &[]);
-    // None of them names a parent. Each of the three is merged with the same
-    // newer layer, which has other sectors.
+    // The three have one id, so that the same newer layer, which has other
+    // sectors, lies on each of them.
     let made = [
         layer(&[(0, 1, 1)], &[(1, 1)]),
         layer(&[(0, 1, 1), (1, 1, 0)], &[]),
         layer(&[(0, 1, 1)], &[]),
     ];
     for (place, layer) in made.iter().enumerate() {
-        volume.seal(
-            &format!("{place}.layer"),
-            layer_id(place),
-            None,
-            SIZE,
-            layer,
-        );
+        volume.seal(&format!("{place}.layer"), layer_id(0), None, SIZE, layer);
     }
-    volume.seal("over", layer_id(3), None, SIZE, &layer(&[(32, 1, 9)], &[]));
+    let over = layer(&[(32, 1, 9)], &[]);
+    volume.seal("over", layer_id(3), Some(layer_id(0)), SIZE, &over);
     // A write stores the number of the sector at its start, so sector 1 is
     // made of zeros by hand.
     let path = volume.path("1.layer");
@@ -1139,7 +1178,7 @@ fn stored_zeros_a_zero_record_and_a_hole_are_not_equal_to_each_other() {
     fs::write(&path, bytes).unwrap();
     let run_of = |engine: &EngineFiles, place: usize| {
         [
-            (format!("{place}.layer"), layer_id(place)),
+            (format!("{place}.layer"), layer_id(0)),
             ("over".to_owned(), layer_id(3)),
         ]
         .map(|(name, id)| {
