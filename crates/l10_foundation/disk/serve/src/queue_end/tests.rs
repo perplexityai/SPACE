@@ -279,6 +279,28 @@ fn a_device_with_no_queue_left_is_not_given_for_the_stop() {
     });
 }
 
+/// The drop of `held`, a serving device or a call that was never polled.
+fn drop_with_every_queue_running<H>(name: &str, hold: fn(ServingDevice<TwoQueues>) -> H) {
+    if !is_child() {
+        return assert_ended_for(name, "dropped with no stop asked");
+    }
+    let (device, _ends) = two_queues();
+    drop(hold(run(serving(device))));
+}
+
+#[test]
+fn a_dropped_serving_device_ends_the_process() {
+    drop_with_every_queue_running("a_dropped_serving_device_ends_the_process", |device| device);
+}
+
+#[test]
+fn a_hand_over_that_was_never_polled_ends_the_process_when_dropped() {
+    drop_with_every_queue_running(
+        "a_hand_over_that_was_never_polled_ends_the_process_when_dropped",
+        ServingDevice::into_stopping,
+    );
+}
+
 const FAILURE: &str = "a target panicked";
 
 #[test]
@@ -443,7 +465,7 @@ fn a_caught_panic_before_a_device_serves_ends_nothing() {
     }
     let (device, _ends) = two_queues();
     panic_on_another_thread();
-    drop(run(serving(device)));
+    drop(run(async { serving(device).await.into_stopping().await }));
 }
 
 /// Returns once a panic on another thread has begun to end the process. Its

@@ -318,6 +318,8 @@ impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
 /// A started device that nobody has asked to stop. Any failure or end of a
 /// queue here ends the process. [`Self::into_stopping`] gives the device back
 /// for the stop, so the ends that the stop causes are not taken for failures.
+/// A drop of this value, also inside a call that was never polled, ends the
+/// process.
 ///
 /// The process ends with [`DEVICE_STANDS_EXIT_CODE`] and nothing of it runs
 /// further: no destructor, so nothing deletes the device, and no exit handler,
@@ -328,6 +330,8 @@ impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
 /// queues on, also one that would be caught.
 #[must_use = "a queue failure or end is only acted on through this value"]
 pub struct ServingDevice<Q: QueueEnds> {
+    /// First, so that the process ends before anything else here is dropped.
+    stop: StopAsked,
     device: Q,
     failures: watch::Receiver<Option<Q::Failure>>,
 }
@@ -353,7 +357,11 @@ impl<Q: QueueEnds> ServingDevice<Q> {
             whole.0 = true;
             started
         };
-        let serving = Self { device, failures };
+        let serving = Self {
+            stop: StopAsked(false),
+            device,
+            failures,
+        };
         serving.end_process_if_failed();
         (serving, started)
     }
@@ -415,6 +423,7 @@ impl<Q: QueueEnds> ServingDevice<Q> {
         if let Poll::Ready(ended) = ended {
             end_process(&ended_because(ended));
         }
+        self.stop.0 = true;
         self.device
     }
 }
@@ -424,6 +433,18 @@ fn ended_because(ended: Option<EndedQueue>) -> String {
     match ended {
         Some(ended) => format!("queue {} ended: {}", ended.qid, ended.how),
         None => "no queue is running".to_owned(),
+    }
+}
+
+/// Ends the process if a serving device is dropped before its stop was asked:
+/// nobody would watch its queues from then on.
+struct StopAsked(bool);
+
+impl Drop for StopAsked {
+    fn drop(&mut self) {
+        if !self.0 {
+            end_process("the serving device was dropped with no stop asked");
+        }
     }
 }
 
