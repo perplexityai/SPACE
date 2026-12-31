@@ -623,7 +623,20 @@ fn extract_required_node_names(required_terms: &[NodeSelectorTerm]) -> Option<Bo
         return None;
     }
     let mut allowed = BTreeSet::new();
+    let mut saw_non_empty_term = false;
     for term in required_terms {
+        let has_expressions = term
+            .match_expressions
+            .as_deref()
+            .is_some_and(|exprs| !exprs.is_empty());
+        let has_fields = term
+            .match_fields
+            .as_deref()
+            .is_some_and(|fields| !fields.is_empty());
+        if !has_expressions && !has_fields {
+            continue;
+        }
+        saw_non_empty_term = true;
         let mut term_allowed: Option<BTreeSet<&str>> = None;
         for field in term
             .match_fields
@@ -646,7 +659,7 @@ fn extract_required_node_names(required_terms: &[NodeSelectorTerm]) -> Option<Bo
         let term_allowed = term_allowed?;
         allowed.extend(term_allowed.into_iter().map(Box::<str>::from));
     }
-    Some(allowed.into_iter().collect())
+    saw_non_empty_term.then(|| allowed.into_iter().collect())
 }
 
 fn container_requests_gpu(container: &Container) -> bool {

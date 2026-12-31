@@ -3245,6 +3245,11 @@ async fn fallback_excess_trim_skips_mismatched_slot_id_and_sends_uid_preconditio
         vec!["pod-match".to_owned()],
         "fallback trim must skip mismatched PoolSlotId and target only the matched slot"
     );
+    assert_eq!(
+        faults.delete_opts.lock().unwrap()[0]["preconditions"]["uid"],
+        "uid-match",
+        "fallback trim DELETE must carry the exact UID precondition"
+    );
 
     let (match_state, match_uid): (String, Option<String>) = sqlx::query_as(sql!(
         "SELECT state, pod_uid FROM kubernetes_pool_slots WHERE id = $1"
@@ -3268,6 +3273,74 @@ async fn fallback_excess_trim_skips_mismatched_slot_id_and_sends_uid_preconditio
     assert!(open_ids.contains(&ready.id));
     assert!(open_ids.contains(&mismatched.id));
     assert!(!open_ids.contains(&matched.id));
+
+    // Part 2: with target=1, 1 valid warming row + 1 mismatched warming row must
+    // compute usable_count=1 and NOT delete the sole valid warming Pod.
+    let p2 = SeededPool::new(&db.pool, 0x9e).await?;
+    p2.set_target_ready(1).await?;
+    set_pool_max_warming(&db.pool, p2.config_id, 4).await?;
+    let valid_warming = p2.warming("pod-valid-warming").await?;
+    let mismatch_warming = p2.warming("pod-mismatch-warming").await?;
+
+    let mut pod_valid = wpod_state(
+        &valid_warming.pod_name,
+        p2.config_id,
+        Some("w-new"),
+        "Pending",
+    );
+    pod_valid.metadata.uid = Some("uid-valid".into());
+    pod_valid
+        .metadata
+        .annotations
+        .get_or_insert_default()
+        .insert(
+            SANDBOX_POOL_SLOT_ID_KEY.into(),
+            valid_warming.id.to_string(),
+        );
+    let mut pod_mm = wpod_state(
+        &mismatch_warming.pod_name,
+        p2.config_id,
+        Some("w-new"),
+        "Pending",
+    );
+    pod_mm.metadata.uid = Some("uid-mm".into());
+    pod_mm
+        .metadata
+        .annotations
+        .get_or_insert_default()
+        .insert(SANDBOX_POOL_SLOT_ID_KEY.into(), Uuid::now_v7().to_string());
+
+    deleted.lock().unwrap().clear();
+    faults.delete_opts.lock().unwrap().clear();
+    *faults.live_pod_uid.lock().unwrap() = None;
+    reconciler.pod_cache = pod_cache_from([pod_valid, pod_mm]);
+    let snap2 = NodeHealthSnapshot::capture(&nodes, &reconciler.pod_cache.store, cfg);
+    let cfg2 = seeded_pool_config(&p2.store, p2.config_id).await;
+    let summary2 = reconciler
+        .delete_excess_open_slots(&cfg2, Some(None), &snap2, &mut moving)
+        .await?;
+    assert_eq!(summary2.deleted_excess_slots, 0);
+    assert!(
+        deleted.lock().unwrap().is_empty(),
+        "mismatched row must not cause deletion of the sole valid warming Pod"
+    );
+
+    // Part 3: an unobserved warming row with uid=None must be skipped rather
+    // than issuing a UID-less DELETE.
+    let _uidless = p2.warming("pod-uidless").await?;
+    let summary3 = reconciler
+        .delete_excess_open_slots(&cfg2, Some(None), &snap2, &mut moving)
+        .await?;
+    assert_eq!(summary3.deleted_excess_slots, 1);
+    assert_eq!(
+        *deleted.lock().unwrap(),
+        vec!["pod-valid-warming".to_owned()]
+    );
+    assert_eq!(
+        faults.delete_opts.lock().unwrap()[0]["preconditions"]["uid"],
+        "uid-valid",
+        "only the UID-verified row may be deleted; uid=None row must not trigger a UID-less DELETE"
+    );
     Ok(())
 }
 
@@ -3348,9 +3421,47 @@ fn unbound_replay_respects_metadata_name_match_fields() {
         Some(vec!["w-settled-b"])
     );
 
-    // An OR term without metadata.name leaves the Pod unconstrained across nodes.
+    // A non-empty OR term without metadata.name leaves the Pod unconstrained across nodes.
     let mut unconstrained_pod = wpod_state("unconstrained", Uuid::now_v7(), None, "Pending");
     unconstrained_pod.spec = Some(PodSpec {
+        affinity: Some(Affinity {
+            node_affinity: Some(NodeAffinity {
+                required_during_scheduling_ignored_during_execution: Some(NodeSelector {
+                    node_selector_terms: vec![
+                        NodeSelectorTerm {
+                            match_fields: Some(vec![NodeSelectorRequirement {
+                                key: "metadata.name".into(),
+                                operator: "In".into(),
+                                values: Some(vec!["w-settled-b".into()]),
+                            }]),
+                            ..Default::default()
+                        },
+                        NodeSelectorTerm {
+                            match_expressions: Some(vec![NodeSelectorRequirement {
+                                key: "kubernetes.io/os".into(),
+                                operator: "In".into(),
+                                values: Some(vec!["linux".into()]),
+                            }]),
+                            ..Default::default()
+                        },
+                    ],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert!(
+        SandboxPodView::from(unconstrained_pod)
+            .required_node_names()
+            .is_none()
+    );
+
+    // An empty OR term matches no nodes in Kubernetes, so it is skipped and
+    // the remaining pinned term still restricts the Pod to `w-settled-b`.
+    let mut with_empty_term = wpod_state("with-empty-term", Uuid::now_v7(), None, "Pending");
+    with_empty_term.spec = Some(PodSpec {
         affinity: Some(Affinity {
             node_affinity: Some(NodeAffinity {
                 required_during_scheduling_ignored_during_execution: Some(NodeSelector {
@@ -3372,10 +3483,11 @@ fn unbound_replay_respects_metadata_name_match_fields() {
         }),
         ..Default::default()
     });
-    assert!(
-        SandboxPodView::from(unconstrained_pod)
+    assert_eq!(
+        SandboxPodView::from(with_empty_term)
             .required_node_names()
-            .is_none()
+            .map(|names| names.iter().map(AsRef::as_ref).collect::<Vec<_>>()),
+        Some(vec!["w-settled-b"])
     );
 
     // w-settled-b has 1 free slot (settled), while w-fresh-c has 5 free slots (fresher).

@@ -455,19 +455,28 @@ impl Reconciler {
         }
         let slots =
             fallback_slots.unwrap_or_else(|| self.move_slots(config, open_slots, node_health));
+        let usable_count = slots
+            .iter()
+            .filter(|slot| !slot.pod_slot_id_mismatch)
+            .count();
+        let fallback_delete_count = usable_count.saturating_sub(target);
+        if fallback_delete_count == 0 {
+            return Ok(summary);
+        }
         let min_ready_floor = (target > 0).then_some(target);
 
-        for slot in slots
+        for (slot, uid) in slots
             .into_iter()
             .rev()
             .filter(|slot| !slot.pod_slot_id_mismatch)
-            .take(delete_count)
+            .filter_map(|slot| slot.uid.map(|uid| (slot.slot, uid)))
+            .take(fallback_delete_count)
         {
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
             }
             if self
-                .delete_slot_pod_with_uid(&slot.slot, slot.uid.as_deref(), min_ready_floor)
+                .delete_slot_pod_with_uid(&slot, Some(&uid), min_ready_floor)
                 .await?
             {
                 summary.deleted_excess_slots += 1;
