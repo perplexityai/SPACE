@@ -41,7 +41,9 @@ impl From<Cli> for ClusterControllerConfig {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let telemetry = pplx_space_service_host::init_service(SERVICE_NAME)?;
-    pplx_space_volume_settings::report_byok_refusal(&pplx_space_env_vars::ProcessEnvironment);
+    pplx_space_volume_settings::report_byok_refusal_volumes_unknown(
+        &pplx_space_env_vars::ProcessEnvironment,
+    );
     let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
 
     let result = pplx_space_cluster_controller_server::run(cli.into(), shutdown_token).await;

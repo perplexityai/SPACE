@@ -11783,8 +11783,8 @@ dependencies = [
 name = "pplx-space-volume-settings"
 version = "0.8.4"
 dependencies = [
- "metrics",
  "pplx-space-env-vars",
+ "pplx-space-metrics-emit",
  "thiserror 2.0.20",
  "tracing",
 ]

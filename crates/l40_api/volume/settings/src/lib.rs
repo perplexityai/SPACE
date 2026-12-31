@@ -1,6 +1,8 @@
 //! Where volumes are stored: the one reader of those settings, for every
 //! service that acts on them.
 
+mod metrics;
+
 use std::env::VarError;
 
 use pplx_space_env_vars::Environment;
@@ -38,6 +40,8 @@ pub enum ByokRefusal {
     VolumesOff,
     /// Volumes are configured, but none can be created or attached.
     VolumesOn,
+    /// The process does not read the volume settings.
+    VolumesUnknown,
 }
 
 /// Settings that cannot be read count as volumes on: the louder answer.
@@ -48,10 +52,21 @@ pub fn byok_refusal(environment: &impl Environment) -> Option<ByokRefusal> {
     })
 }
 
-/// Logs and counts [`byok_refusal`], once at startup. It never stops a process:
-/// traffic that uses no volume is served as before.
+/// Logs and counts [`byok_refusal`], once at startup, for the process that
+/// reads the volume settings. It never stops a process: traffic that uses no
+/// volume is served as before.
 pub fn report_byok_refusal(environment: &impl Environment) {
-    let Some(refusal) = byok_refusal(environment) else {
+    report(byok_refusal(environment));
+}
+
+/// [`report_byok_refusal`] for a process that does not read the volume
+/// settings, and so cannot say whether volumes are on.
+pub fn report_byok_refusal_volumes_unknown(environment: &impl Environment) {
+    report(byok_volume_encryption(environment).then_some(ByokRefusal::VolumesUnknown));
+}
+
+fn report(refusal: Option<ByokRefusal>) {
+    let Some(refusal) = refusal else {
         return;
     };
     let volumes = match refusal {
@@ -69,8 +84,15 @@ pub fn report_byok_refusal(environment: &impl Environment) {
             );
             "on"
         }
+        ByokRefusal::VolumesUnknown => {
+            tracing::warn!(
+                "{BYOK_VOLUME_ENCRYPTION} is on: volume requests are refused, since volumes \
+                 cannot use a customer key; whether volumes are on is unknown here"
+            );
+            "unknown"
+        }
     };
-    metrics::counter!("volume.byok_refusal_configured", "volumes" => volumes).increment(1);
+    metrics::byok_refusal_configured(volumes);
 }
 
 /// Why a process must not start with the volume settings it was given.
