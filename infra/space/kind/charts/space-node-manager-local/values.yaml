@@ -54,7 +54,10 @@ diskIoMaxOperationsPerSec: ""
 # guest connections can reach past the packaged RFC1918 drops; the sandbox's
 # egress policy still decides each connection. denyCidrs lists more IPv4 ranges
 # to drop, such as 100.64.0.0/10. Empty lists render nothing and keep the
-# packaged rules. node-manager fails startup on an entry it refuses.
+# packaged rules. node-manager fails startup on an entry it refuses. On Kind,
+# the sandbox pods' NetworkPolicy (space-sandbox-network-policy's
+# internetExcept) also blocks RFC1918 and 100.64.0.0/10, so an accepted
+# destination there stays unreachable unless that policy allows it too.
 guestEgress:
   allowDestinations: []
   denyCidrs: []

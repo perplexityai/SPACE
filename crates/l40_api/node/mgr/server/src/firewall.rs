@@ -447,7 +447,7 @@ fn guest_dhcp_bootstrap_rule() -> serde_json::Value {
     })
 }
 
-fn load_pre_tproxy_guardrail_rules() -> FirewallResult<String> {
+pub(crate) fn load_pre_tproxy_guardrail_rules() -> FirewallResult<String> {
     let policy = fs::read_to_string(PRE_TPROXY_GUARDRAILS_POLICY_PATH).map_err(|source| {
         FirewallError::ReadPreTproxyPolicy {
             path: PRE_TPROXY_GUARDRAILS_POLICY_PATH,

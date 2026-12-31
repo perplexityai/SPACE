@@ -176,12 +176,10 @@ fn deny_rules_follow_the_established_return() {
 }
 
 /// The pre-TPROXY chain as `nft -j list chain` prints it after installing
-/// the node-manager guards and then `rules`: handles, counters, a bare
-/// `ct state` value and no `meta l4proto` before a `tcp dport` match.
+/// the node-manager guards and then `rules`: handles, a bare `ct state`
+/// value and no `meta l4proto tcp` in a rule with a later `tcp` match.
 fn listed_chain(rules: &str) -> Value {
-    let guard = |comment: &str| {
-        json!({ "add": { "rule": { "comment": comment, "expr": [{ "drop": null }] } } })
-    };
+    let guard = |comment: &str| json!({ "add": { "rule": { "comment": comment, "expr": [{ "drop": null }] } } });
     let mut commands = vec![guard(SOURCE_GUARD_COMMENT), guard(MPTCP_GUARD_COMMENT)];
     commands.extend(serde_json::from_str::<Vec<Value>>(&format!("[{rules}]")).unwrap());
     listing(commands)
@@ -209,10 +207,14 @@ fn listing(commands: Vec<Value>) -> Value {
     for (handle, command) in commands.into_iter().enumerate() {
         let mut rule = command["add"]["rule"].clone();
         rule["handle"] = json!(handle + 2);
-        rule["expr"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|expr| *expr != tcp());
+        let expr = rule["expr"].as_array_mut().unwrap();
+        let tcp_match =
+            |expr: &Value| expr.pointer("/match/left/payload/protocol") == Some(&json!("tcp"));
+        if let Some(protocol) = expr.iter().position(|expr| *expr == tcp())
+            && expr.iter().skip(protocol + 1).any(tcp_match)
+        {
+            expr.remove(protocol);
+        }
         for expr in rule["expr"].as_array_mut().unwrap() {
             if expr.pointer("/match/left/ct/key") == Some(&json!("state"))
                 && expr["match"]["right"] == json!({ "set": ["new"] })
@@ -263,6 +265,21 @@ fn chain_validation_requires_exactly_the_configured_exceptions_in_order() {
         .unwrap();
     accept["rule"]["expr"].as_array_mut().unwrap().remove(3);
     assert!(configured.validate_chain(&widened).is_err());
+
+    // A deny narrowed to TCP: nft lists the protocol match because no `tcp`
+    // match follows it.
+    let mut narrowed = chain.clone();
+    let deny = narrowed["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["rule"]["comment"] == "operator-egress-deny-100.64.0.0-10")
+        .unwrap();
+    deny["rule"]["expr"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, tcp());
+    assert!(configured.validate_chain(&narrowed).is_err());
 
     // Each exception moved where it does not do its job: an accept after the
     // RFC1918 drop or before a guard, a drop before a packaged rule.
@@ -315,4 +332,70 @@ fn move_rule_before(chain: &Value, comment: &str, before: &str) -> Value {
         .unwrap();
     entries.insert(to, rule);
     chain
+}
+
+// Catches accepts placed anywhere but just before a closing run of RFC1918
+// drops: into a policy without an RFC1918 drop, or one with another rule
+// after it.
+// A node manager refuses such a policy at startup, and a namespace built so
+// fails validation.
+#[test]
+fn accepts_go_only_into_a_policy_that_ends_with_its_rfc1918_drops() {
+    let packaged = crate::firewall::packaged_pre_tproxy_guardrails_policy_for_test();
+    let commands: Vec<Value> = serde_json::from_str(&format!("[{packaged}]")).unwrap();
+    let joined = |commands: &[Value]| {
+        commands
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let comment = |command: &Value| {
+        command["add"]["rule"]["comment"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let configured = exceptions(&["10.0.0.5:443"], &[]);
+
+    let without: Vec<Value> = commands
+        .iter()
+        .filter(|command| !comment(command).starts_with(RFC1918_COMMENT_PREFIX))
+        .cloned()
+        .collect();
+    assert!(matches!(
+        configured.wrap_pre_tproxy_policy(&joined(&without)),
+        Err(GuestEgressPolicyError::NoRfc1918Drop)
+    ));
+    exceptions(&[], &["100.64.0.0/10"])
+        .wrap_pre_tproxy_policy(&joined(&without))
+        .unwrap();
+    let imds = "platform-egress-pre-tproxy-guardrail-cloud-imds";
+    let mut late = commands.clone();
+    let rule = late.remove(late.iter().position(|c| comment(c) == imds).unwrap());
+    late.push(rule);
+    assert!(matches!(
+        configured.wrap_pre_tproxy_policy(&joined(&late)),
+        Err(GuestEgressPolicyError::RuleAfterRfc1918Drop { comment }) if comment == imds
+    ));
+
+    let chain = listed_chain(&configured.wrap_pre_tproxy_policy(packaged).unwrap());
+    configured.validate_chain(&chain).unwrap();
+    let mut late = chain.clone();
+    let entries = late["nftables"].as_array_mut().unwrap();
+    let rule = entries.remove(
+        entries
+            .iter()
+            .position(|entry| entry["rule"]["comment"] == imds)
+            .unwrap(),
+    );
+    entries.push(rule);
+    assert!(configured.validate_chain(&late).is_err());
+    let mut guardless = chain;
+    guardless["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["rule"]["comment"] != SOURCE_GUARD_COMMENT);
+    let error = configured.validate_chain(&guardless).unwrap_err();
+    assert!(error.contains("lacks a guard"), "{error}");
 }

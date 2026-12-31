@@ -206,9 +206,10 @@ pub use linux::{
     Netlink, NetlinkError, add_netns, add_tproxy_rule_tolerant, clear_tproxy_policy_routing,
     command_output_in_ns, command_output_in_pinned_ns, command_output_with_stdin_in_ns,
     command_status_in_ns, create_persistent_tap, default_iface, delete_default_route_for_link,
-    delete_link, delete_netns, external_ipv4, flush_neighbours, link_exists, netns_path, ns_exists,
-    read_sysctl, replace_tproxy_route, run_in_netns, try_link_exists, try_link_host_route_exists,
-    try_root_default_route_uses_link, try_tap_ownership, with_netlink, write_sysctl,
+    delete_link, delete_netns, external_ipv4, flush_conntrack, flush_neighbours, link_exists,
+    netns_path, ns_exists, read_sysctl, replace_tproxy_route, run_in_netns, try_link_exists,
+    try_link_host_route_exists, try_root_default_route_uses_link, try_tap_ownership, with_netlink,
+    write_sysctl,
 };
 
 #[cfg(test)]

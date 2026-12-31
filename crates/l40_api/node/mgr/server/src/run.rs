@@ -164,6 +164,10 @@ pub enum RunNodeMgrError {
     DiskIoCeiling(#[from] crate::service::disk_io_ceiling::InvalidCeiling),
     #[error("guest egress exceptions: {0}")]
     GuestEgress(#[from] crate::firewall::guest_egress::GuestEgressConfigError),
+    #[error("guest egress exceptions do not fit the packaged policy: {0}")]
+    GuestEgressPolicy(#[from] crate::firewall::guest_egress::GuestEgressPolicyError),
+    #[error("guest egress exceptions need the packaged policy: {0}")]
+    GuestEgressPackagedPolicy(#[source] crate::firewall::FirewallError),
     #[error("failed to read node config {path}: {source}")]
     ReadConfig {
         path: PathBuf,
@@ -658,8 +662,20 @@ fn resolve_guest_egress(
 
 /// Resolves the exceptions and fixes them for every namespace this process
 /// builds or validates.
-fn install_guest_egress(file: &GuestEgressFileConfig) -> Result<(), RunNodeMgrError> {
+/// `packaged` reads the packaged pre-TPROXY policy, only when there are
+/// exceptions: every namespace build puts them into it, and one that cannot
+/// take them fails startup rather than each slot build.
+fn install_guest_egress(
+    file: &GuestEgressFileConfig,
+    packaged: impl FnOnce() -> crate::firewall::FirewallResult<String>,
+) -> Result<(), RunNodeMgrError> {
     let guest_egress = resolve_guest_egress(file)?;
+    if guest_egress.allow_destinations().next().is_some()
+        || guest_egress.deny_cidrs().next().is_some()
+    {
+        let packaged = packaged().map_err(RunNodeMgrError::GuestEgressPackagedPolicy)?;
+        guest_egress.wrap_pre_tproxy_policy(&packaged)?;
+    }
     tracing::info!(
         allow_destinations = ?guest_egress.allow_destinations().collect::<Vec<_>>(),
         deny_cidrs = ?guest_egress.deny_cidrs().collect::<Vec<_>>(),
@@ -793,7 +809,10 @@ pub async fn run(
         resolve_disk_io_reservation_config(file.disk_io_reservation)?;
     let service_settings = crate::config::ServiceSettings::from_env()?;
     let disk_io_ceiling = crate::service::disk_io_ceiling::DiskIoCeiling::from_env()?;
-    install_guest_egress(&file.guest_egress)?;
+    install_guest_egress(
+        &file.guest_egress,
+        crate::firewall::load_pre_tproxy_guardrail_rules,
+    )?;
     tracing::info!(
         maximum_iops = disk_io_ceiling.configured(),
         "operator rootfs disk IOPS ceiling resolved; unset leaves assignments unchanged"

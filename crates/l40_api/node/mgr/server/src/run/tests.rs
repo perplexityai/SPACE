@@ -534,9 +534,9 @@ fn startup_installs_the_guest_egress_exceptions_namespaces_are_built_and_checked
     }
     let file: NodeConfig =
         toml::from_str("[guest_egress]\ndeny_cidrs = [\"100.64.0.0/10\"]").unwrap();
-    install_guest_egress(&file.guest_egress).unwrap();
-
     let policy = crate::firewall::packaged_pre_tproxy_guardrails_policy_for_test();
+    install_guest_egress(&file.guest_egress, || Ok(policy.to_string())).unwrap();
+
     let built = crate::firewall::namespace_rules_with_installed_exceptions(
         "vpeer-000001",
         "10.12.0.1",
@@ -593,4 +593,56 @@ fn guest_egress_variable_that_is_not_utf8_fails_startup() {
         ),
         "{error}"
     );
+}
+
+// Catches exceptions checked only when a slot is built: every build would
+// fail, after startup reported the node healthy.
+#[test]
+fn guest_egress_exceptions_the_packaged_policy_cannot_take_fail_startup() {
+    use crate::firewall::guest_egress::{ALLOW_ENV, DENY_ENV, GuestEgressPolicyError};
+    if !pplx_space_test_env::enter_test_process(&[(ALLOW_ENV, None), (DENY_ENV, None)]) {
+        return;
+    }
+    let file: NodeConfig =
+        toml::from_str("[guest_egress]\nallow_destinations = [\"10.0.0.5:443\"]").unwrap();
+    let packaged: Vec<serde_json::Value> = serde_json::from_str(&format!(
+        "[{}]",
+        crate::firewall::packaged_pre_tproxy_guardrails_policy_for_test()
+    ))
+    .unwrap();
+    let without_rfc1918 = packaged
+        .iter()
+        .filter(|command| {
+            !command["add"]["rule"]["comment"]
+                .as_str()
+                .is_some_and(|comment| comment.contains("-rfc1918-"))
+        })
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let error = install_guest_egress(&file.guest_egress, || Ok(without_rfc1918)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RunNodeMgrError::GuestEgressPolicy(GuestEgressPolicyError::NoRfc1918Drop)
+        ),
+        "{error}"
+    );
+    let error = install_guest_egress(&file.guest_egress, || {
+        Err(crate::firewall::FirewallError::ReadPreTproxyPolicy {
+            path: "absent",
+            source: std::io::ErrorKind::NotFound.into(),
+        })
+    })
+    .unwrap_err();
+    assert!(
+        matches!(error, RunNodeMgrError::GuestEgressPackagedPolicy(_)),
+        "{error}"
+    );
+    // Without exceptions the policy is not read.
+    install_guest_egress(&NodeConfig::default().guest_egress, || {
+        panic!("read the packaged policy without exceptions")
+    })
+    .unwrap();
 }

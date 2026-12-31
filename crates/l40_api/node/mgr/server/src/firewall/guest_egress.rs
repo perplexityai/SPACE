@@ -92,6 +92,10 @@ pub enum GuestEgressPolicyError {
         "packaged pre-TPROXY guardrails policy has no RFC1918 drop to put the operator accepts before"
     )]
     NoRfc1918Drop,
+    #[error(
+        "packaged pre-TPROXY guardrails policy has {comment:?} after its first RFC1918 drop; operator accepts go only before a closing run of RFC1918 drops"
+    )]
+    RuleAfterRfc1918Drop { comment: String },
 }
 
 /// One IPv4 range in canonical form: no host bits set.
@@ -155,7 +159,8 @@ impl GuestEgressExceptions {
 
     /// The packaged policy, unchanged when there are no exceptions, with the
     /// accepts just before its first RFC1918 drop and the drops after its
-    /// last rule. Every other packaged rule still applies before an accept.
+    /// last rule. A policy with any other rule after that drop is refused, so
+    /// the accepts always follow every other packaged rule.
     /// The drops follow every packaged rule, so an accept also exempts a
     /// destination inside a denied range.
     pub(crate) fn wrap_pre_tproxy_policy(
@@ -177,6 +182,17 @@ impl GuestEgressExceptions {
                         .is_some_and(|comment| comment.starts_with(RFC1918_COMMENT_PREFIX))
                 })
                 .ok_or(GuestEgressPolicyError::NoRfc1918Drop)?;
+            if let Some(other) = commands.iter().skip(rfc1918).find_map(|command| {
+                let comment = command
+                    .pointer("/add/rule/comment")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                (!comment.starts_with(RFC1918_COMMENT_PREFIX)).then_some(comment)
+            }) {
+                return Err(GuestEgressPolicyError::RuleAfterRfc1918Drop {
+                    comment: other.to_string(),
+                });
+            }
             commands.splice(rfc1918..rfc1918, self.allow_rules().map(command));
         }
         commands.extend(self.deny_rules().map(command));
@@ -295,6 +311,18 @@ impl GuestEgressExceptions {
                 );
             }
             placed.extend(first..rfc1918);
+            let tail = rules
+                .get(rfc1918..rules.len().saturating_sub(self.deny.len()))
+                .unwrap_or_default();
+            if !tail
+                .iter()
+                .all(|rule| comment(rule).is_some_and(|c| c.starts_with(RFC1918_COMMENT_PREFIX)))
+            {
+                return Err(
+                    "namespace pre-TPROXY chain has rules other than RFC1918 drops after the operator accepts"
+                        .into(),
+                );
+            }
         }
         placed.extend(rules.len().saturating_sub(self.deny.len())..rules.len());
         if operator != placed {
@@ -337,14 +365,25 @@ fn rule<const N: usize>(comment: String, tail: [Value; N]) -> Value {
 }
 
 /// A rule's comment and expressions, in the spelling nft lists them back.
-// nft lists `meta l4proto tcp` folded into the `tcp dport` match that
-// depends on it; the kernel rule is the same.
+// nft lists `meta l4proto tcp` folded into a later `tcp` match of the same
+// rule that depends on it; the kernel rule is the same. Without one it stays.
 fn comparable(rule: &Value) -> (Value, Option<Vec<Value>>) {
     let expr = rule["expr"].as_array().map(|expr| {
-        expr.iter()
-            .filter(|expr| expr.get("counter").is_none() && **expr != tcp())
-            .map(super::normalize_set_membership_op)
-            .collect()
+        let expr: Vec<&Value> = expr
+            .iter()
+            .filter(|expr| expr.get("counter").is_none())
+            .collect();
+        let mut kept = Vec::with_capacity(expr.len());
+        for (index, current) in expr.iter().enumerate() {
+            let folded = **current == tcp()
+                && expr.iter().skip(index + 1).any(|later| {
+                    later.pointer("/match/left/payload/protocol") == Some(&json!("tcp"))
+                });
+            if !folded {
+                kept.push(super::normalize_set_membership_op(current));
+            }
+        }
+        kept
     });
     (rule["comment"].clone(), expr)
 }
