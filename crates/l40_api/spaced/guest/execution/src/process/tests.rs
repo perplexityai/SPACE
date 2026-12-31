@@ -4,6 +4,19 @@ use pplx_space_guest_process::GuestUserName;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::StartRequest;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_server::Process;
 
+#[tokio::test]
+async fn elapsed_monotonic_start_deadline_blocks_exec_even_if_wall_time_allows_it() {
+    let mut command = Command::new("/bin/true");
+    SpawnProgress::new().unwrap().record_exec(
+        &mut command,
+        Some((SystemTime::now() + Duration::from_secs(30), Instant::now())),
+    );
+    assert_eq!(
+        command.spawn().unwrap_err().raw_os_error(),
+        Some(libc::ETIMEDOUT)
+    );
+}
+
 #[test]
 fn dropping_a_pending_pty_read_releases_blocking_capacity() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1616,7 +1629,7 @@ fn failed_spawn_status(
     account
         .configure_child_credentials(&mut command, IdentityPolicy::Guest, working_dir, &progress)
         .expect("current account's credentials");
-    progress.record_exec(&mut command);
+    progress.record_exec(&mut command, None);
     let error = command.spawn().expect_err("the spawn must fail");
     after_spawn();
     spawn_error_status(error, progress.stage())
@@ -2215,6 +2228,7 @@ async fn a_completed_process_exit_stays_connectable_until_its_retention_ends() {
         Process::connect_process(
             &service,
             Request::new(ConnectProcessRequest {
+                dispatch_id: None,
                 process_id: process_id.into(),
                 timeout: None,
                 output_cursor: None,
@@ -2364,6 +2378,7 @@ async fn a_completed_process_releases_its_output_after_the_idempotency_window() 
     let events = Process::connect_process(
         &service,
         Request::new(ConnectProcessRequest {
+            dispatch_id: None,
             process_id: process_id.into(),
             timeout: None,
             output_cursor: None,

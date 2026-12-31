@@ -1149,6 +1149,7 @@ pub(super) async fn exited_process_retained_start(
         SpacedListProcessesRequest {
             sandbox_id: sandbox_id.to_string(),
             operation: Some(ListProcessesRequest {
+                dispatch_id: None,
                 include_exited: false,
                 process_id: Some(process_id.to_string()),
             }),

@@ -268,6 +268,7 @@ message ConnectProcessRequest {
   // its reader position, so output written meanwhile cannot evict it, and
   // reports it in `ProcessConnected.output_cursor`. Older guests ignore it.
   bool resume_from_oldest_retained = 4;
+  optional bytes dispatch_id = 5;
 }
 message ListProcessesRequest {
   // Also list processes that have exited but are still retained, with their
@@ -276,6 +277,7 @@ message ListProcessesRequest {
   // List only this process. Older guests ignore it and list every process,
   // so a caller still selects the one it wants.
   optional string process_id = 2;
+  optional bytes dispatch_id = 3;
 }
 message ProcessInfo {
   string process_id = 1;
@@ -423,4 +425,25 @@ message LaunchConfinement {
   ConfinementAck expected = 1;
   // Intersection with the sandbox profile, never a replacement.
   ConfinementProfile limits = 2;
+  // Exclusive with limits and all ordinary Start fields.
+  ProcessDispatch dispatch = 3;
+}
+
+// Internal reference to a spent operation. No command, environment or stdin.
+message ProcessDispatch {
+  string process_id = 1;
+  bytes dispatch_id = 2;
+  bytes operation_id = 3;
+  bytes activation_id = 4;
+  int64 execution_generation = 5;
+  int64 policy_revision = 6;
+  string daemon_id = 7;
+  bytes launch_digest = 8;
+  google.protobuf.Timestamp start_by = 9;
+  google.protobuf.Timestamp withdraw_by = 10;
+}
+
+message DispatchClosure {
+  bool admission_closed = 1;
+  bool tree_drained = 2;
 }

@@ -455,6 +455,7 @@ dispatch!(
 );
 dispatch!(connect_process: spaced_connect_process(SpacedConnectProcessRequest), |payload| {
     ops::ConnectProcessRequest {
+        dispatch_id: None,
         process_id: process_id(payload),
         ..Default::default()
     }

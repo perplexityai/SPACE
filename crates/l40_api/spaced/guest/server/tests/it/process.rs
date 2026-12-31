@@ -192,6 +192,7 @@ async fn bridge_guest_process_stalled_stream_does_not_block_reconnect_exit() {
 
     let mut connected = service
         .connect_process(tonic::Request::new(bridge_guest::ConnectProcessRequest {
+            dispatch_id: None,
             process_id: started.process_id,
             timeout: None,
             output_cursor: None,
@@ -246,6 +247,7 @@ async fn bridge_guest_process_connect_replays_from_output_cursor() {
 
     let mut connected = service
         .connect_process(tonic::Request::new(bridge_guest::ConnectProcessRequest {
+            dispatch_id: None,
             process_id: started.process_id,
             timeout: None,
             output_cursor: Some(0),
@@ -614,6 +616,7 @@ async fn bridge_guest_process_start_replays_output_while_cursorless_connect_retu
         let stream = if reconnect {
             client
                 .connect_process(bridge_guest::ConnectProcessRequest {
+                    dispatch_id: None,
                     process_id: started.process_id.clone(),
                     timeout: None,
                     output_cursor: None,
@@ -769,6 +772,7 @@ async fn bridge_guest_process_connect_and_signal_validation_work() {
     let connected = first_process_event(
         client
             .connect_process(bridge_guest::ConnectProcessRequest {
+                dispatch_id: None,
                 process_id: process_id.clone(),
                 timeout: None,
                 output_cursor: None,
@@ -869,6 +873,7 @@ async fn bridge_guest_process_connect_unknown_returns_not_found() {
 
     let error = client
         .connect_process(bridge_guest::ConnectProcessRequest {
+            dispatch_id: None,
             process_id: "missing".into(),
             timeout: None,
             output_cursor: None,

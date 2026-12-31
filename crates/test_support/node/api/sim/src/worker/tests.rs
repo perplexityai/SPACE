@@ -671,6 +671,7 @@ async fn stop_and_kill_end_the_sandbox_processes_before_a_restart() {
             .spaced_connect_process(Request::new(sbx::SpacedConnectProcessRequest {
                 sandbox_id: sandbox_id.into(),
                 operation: Some(ops::ConnectProcessRequest {
+                    dispatch_id: None,
                     process_id: process_id.clone(),
                     timeout: None,
                     output_cursor: None,

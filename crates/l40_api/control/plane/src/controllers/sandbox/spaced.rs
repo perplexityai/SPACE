@@ -568,6 +568,7 @@ impl GuestAccess<'_> {
             .spaced_list_processes(SpacedListProcessesRequest {
                 sandbox_id: id.to_string(),
                 operation: Some(spaced_ops::ListProcessesRequest {
+                    dispatch_id: None,
                     include_exited,
                     process_id: process_id.map(|process_id| process_id.as_str().to_owned()),
                 }),

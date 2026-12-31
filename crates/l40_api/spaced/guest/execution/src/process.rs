@@ -8,6 +8,9 @@ use crate::identity::GuestAccount;
 use dashmap::DashMap;
 use pplx_space_guest_process::{GuestUserName, ProcessCommand, ProcessId, ProcessSignal};
 use pplx_space_pii::Pii;
+pub(crate) use pplx_space_spaced_guest_protocol::proto::operations::{
+    DispatchClosure, ProcessDispatch,
+};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -936,7 +939,84 @@ impl Drop for ProcessIdClaim {
 
 type LaunchScope = Option<[u8; 32]>;
 
+#[derive(Default)]
+pub(super) struct StartGate {
+    // A start can outlive its caller and its journal. Never evict a spent
+    // operation to admit another one in the same daemon.
+    #[cfg(target_os = "linux")]
+    spent: HashMap<[u8; 16], ([u8; 32], bool)>,
+}
+
+#[cfg(target_os = "linux")]
+impl StartGate {
+    fn deadline(dispatch: &ProcessDispatch) -> Result<(SystemTime, Instant), Status> {
+        let start = dispatch
+            .start_by
+            .and_then(|t| SystemTime::try_from(t).ok())
+            .ok_or_else(|| Status::invalid_argument("missing dispatch deadline"))?;
+        let end = dispatch
+            .withdraw_by
+            .and_then(|t| SystemTime::try_from(t).ok())
+            .ok_or_else(|| Status::invalid_argument("missing withdrawal deadline"))?;
+        if start >= end
+            || dispatch.execution_generation <= 0
+            || dispatch.policy_revision <= 0
+            || dispatch.launch_digest.len() != 32
+            || dispatch.activation_id.len() != 16
+            || dispatch.operation_id.len() != 16
+            || dispatch.dispatch_id.len() != 16
+        {
+            return Err(Status::invalid_argument("invalid dispatch binding"));
+        }
+        let now = Instant::now();
+        let monotonic = start
+            .duration_since(SystemTime::now())
+            .ok()
+            .and_then(|remaining| now.checked_add(remaining))
+            .ok_or_else(|| Status::deadline_exceeded("dispatch deadline elapsed"))?;
+        Ok((start, monotonic))
+    }
+
+    fn settle(
+        &mut self,
+        dispatch: &ProcessDispatch,
+        start: bool,
+    ) -> Result<DispatchClosure, Status> {
+        use prost::Message;
+        use sha2::{Digest, Sha256};
+        let operation = <[u8; 16]>::try_from(dispatch.operation_id.as_slice())
+            .map_err(|_| Status::invalid_argument("invalid operation id"))?;
+        let digest: [u8; 32] = Sha256::digest(dispatch.encode_to_vec()).into();
+        let admitted = match self.spent.get(&operation) {
+            Some((prior, _)) if *prior != digest => {
+                return Err(Status::failed_precondition("dispatch binding changed"));
+            }
+            Some(_) if start => {
+                return Err(Status::failed_precondition(
+                    "dispatch already consumed or closed",
+                ));
+            }
+            Some((_, admitted)) => *admitted,
+            None => {
+                if self.spent.len() >= EVICTED_PROCESS_ID_LIMIT {
+                    return Err(Status::resource_exhausted(
+                        "dispatch replay capacity exhausted",
+                    ));
+                }
+                self.spent.insert(operation, (digest, start));
+                start
+            }
+        };
+        // A closed gate proves absence only if no handoff ever began.
+        Ok(DispatchClosure {
+            admission_closed: true,
+            tree_drained: !admitted,
+        })
+    }
+}
+
 struct ProcessRecord {
+    dispatch_id: Option<[u8; 16]>,
     scope: LaunchScope,
     // Start keys can outlive registry eviction and reuse of a caller's ID.
     // Keep just this identity alive, not the record or its admission slot.
@@ -966,6 +1046,7 @@ impl ProcessRecord {
         Self {
             instance: Arc::new(()),
             scope: reservation.scope,
+            dispatch_id: reservation.dispatch_id,
             _record_slot: reservation.record_slot,
             started,
             info,
@@ -1044,6 +1125,7 @@ impl ProcessRegistry {
 }
 
 struct ProcessRecordReservation {
+    dispatch_id: Option<[u8; 16]>,
     scope: LaunchScope,
     record_slot: OwnedSemaphorePermit,
     shared_output_slots: Arc<Semaphore>,
@@ -1971,6 +2053,7 @@ impl ProcessRegistry {
             match self.record_slots.clone().try_acquire_owned() {
                 Ok(record_slot) => {
                     return Ok(ProcessRecordReservation {
+                        dispatch_id: None,
                         scope,
                         record_slot,
                         shared_output_slots: Arc::clone(&self.shared_output_slots),
@@ -2051,7 +2134,7 @@ impl ProcessRegistry {
 
     fn get_running(&self, process_id: &ProcessId) -> Option<Arc<ProcessRecord>> {
         let record = self.get_record(process_id)?;
-        if record.journal.is_completed() {
+        if record.dispatch_id.is_some() || record.journal.is_completed() {
             return None;
         }
         Some(record)
@@ -2060,11 +2143,15 @@ impl ProcessRegistry {
     fn replay(
         &self,
         process_id: &ProcessId,
+        dispatch_id: Option<&[u8]>,
         instance: Option<&Arc<()>>,
         output_cursor: Option<u64>,
         from_oldest_retained: bool,
     ) -> Option<ProcessReplay> {
         let record = self.get_record(process_id)?;
+        if record.dispatch_id.as_ref().map(|id| id.as_slice()) != dispatch_id {
+            return None;
+        }
         if instance.is_some_and(|expected| !Arc::ptr_eq(expected, &record.instance)) {
             return None;
         }
@@ -2149,6 +2236,15 @@ impl ProcessRegistry {
     /// Running processes, and with `include_exited` also the retained
     /// completed ones, each with its exit. With `process_id`, only that one.
     fn list(&self, include_exited: bool, process_id: Option<&str>) -> Vec<ProcessInfo> {
+        self.list_bound(include_exited, process_id, None)
+    }
+
+    fn list_bound(
+        &self,
+        include_exited: bool,
+        process_id: Option<&str>,
+        dispatch_id: Option<&[u8]>,
+    ) -> Vec<ProcessInfo> {
         let mut expired = Vec::new();
         let listed = self
             .records
@@ -2156,6 +2252,9 @@ impl ProcessRegistry {
             .filter(|entry| process_id.is_none_or(|process_id| entry.key().as_str() == process_id))
             .filter_map(|entry| {
                 let record = entry.record()?;
+                if record.dispatch_id.as_ref().map(|id| id.as_slice()) != dispatch_id {
+                    return None;
+                }
                 if record.journal.is_expired() {
                     expired.push((entry.key().clone(), Arc::clone(&record.instance)));
                     return None;
@@ -2628,6 +2727,32 @@ fn process_exit_event(
 
 #[tonic::async_trait]
 impl Process for ExecutionService {
+    async fn close_dispatch(
+        &self,
+        request: Request<ProcessDispatch>,
+    ) -> Result<Response<DispatchClosure>, Status> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = request;
+            Err(Status::unimplemented("dispatch requires Linux"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let dispatch = request.into_inner();
+            if self
+                .confinement_ack()
+                .is_none_or(|ack| ack.service_generation != dispatch.daemon_id)
+            {
+                return Err(Status::failed_precondition("dispatch daemon mismatch"));
+            }
+            self.inner
+                .start_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .settle(&dispatch, false)
+                .map(Response::new)
+        }
+    }
     type StartStream =
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
     type ConnectProcessStream =
@@ -2645,6 +2770,12 @@ impl Process for ExecutionService {
             pplx_space_spaced_guest_protocol::process_limits::MAX_MESSAGE_BYTES,
         )?;
         let received_at = Instant::now();
+        #[cfg(target_os = "linux")]
+        let dispatch = request.get_ref().dispatch()?.cloned();
+        #[cfg(target_os = "linux")]
+        let deadline = dispatch.as_ref().map(StartGate::deadline).transpose()?;
+        #[cfg(not(target_os = "linux"))]
+        let deadline = None;
         #[cfg(target_os = "linux")]
         let limits = self.launch_limits(&mut request)?;
         #[cfg(not(target_os = "linux"))]
@@ -2825,7 +2956,7 @@ impl Process for ExecutionService {
                 let replay = self
                     .inner
                     .processes
-                    .replay(&process_id, Some(&instance), Some(0), false)
+                    .replay(&process_id, None, Some(&instance), Some(0), false)
                     .ok_or_else(process_replay_expired)?;
                 return Ok(Response::new(
                     replay_process_event_stream(replay) as Self::StartStream
@@ -2847,7 +2978,7 @@ impl Process for ExecutionService {
             }
         }
         // The last hook, so it runs only once every other one has.
-        spawn_progress.record_exec(&mut command);
+        spawn_progress.record_exec(&mut command, deadline);
         // Before the start begins: a refused thread ends this start with its
         // key released, so a retry with the same key can succeed.
         let spawn_thread = SpawnThread::start(None).map_err(|error| {
@@ -2889,6 +3020,27 @@ impl Process for ExecutionService {
         };
         // Only a new identity may displace another process's history.
         let process_reservation = self.inner.processes.reserve(scope)?;
+        #[cfg(target_os = "linux")]
+        let (start_gate, process_reservation) = {
+            let mut gate = start_gate;
+            let mut slot = process_reservation;
+            if let Some(binding) = &dispatch {
+                if deadline
+                    .is_none_or(|(wall, mono)| SystemTime::now() >= wall || Instant::now() >= mono)
+                {
+                    return Err(Status::deadline_exceeded("dispatch deadline elapsed"));
+                }
+                slot.dispatch_id = Some(
+                    binding
+                        .dispatch_id
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Status::invalid_argument("invalid dispatch id"))?,
+                );
+                gate.settle(binding, true)?;
+            }
+            (gate, slot)
+        };
         let operation = reservation.begin()?;
         let request_lifetime = _start_admission.request_lifetime();
         let launch = ProcessLaunch {
@@ -2975,6 +3127,7 @@ impl Process for ExecutionService {
             .processes
             .replay(
                 &process_id,
+                request.dispatch_id.as_deref(),
                 None,
                 request.output_cursor,
                 request.resume_from_oldest_retained,
@@ -3014,10 +3167,20 @@ impl Process for ExecutionService {
             pplx_space_spaced_guest_protocol::process_limits::MAX_MESSAGE_BYTES,
         )?;
         let request = request.into_inner();
-        let processes = self
-            .inner
-            .processes
-            .list(request.include_exited, request.process_id.as_deref());
+        let processes = match request.dispatch_id.as_deref() {
+            Some(id) => {
+                let target = request.process_id.as_deref().ok_or_else(|| {
+                    Status::invalid_argument("dispatch inspection requires a process")
+                })?;
+                self.inner
+                    .processes
+                    .list_bound(request.include_exited, Some(target), Some(id))
+            }
+            None => self
+                .inner
+                .processes
+                .list(request.include_exited, request.process_id.as_deref()),
+        };
         tracing::debug!(
             command = "bridge_guest_process_list",
             count = processes.len(),
