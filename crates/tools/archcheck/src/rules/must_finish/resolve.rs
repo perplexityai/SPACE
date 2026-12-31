@@ -23,6 +23,7 @@ pub(super) type Bounds = BTreeMap<String, Ty>;
 pub(super) struct Source {
     pub path: String,
     pub krate: String,
+    pub text: String,
     pub ast: syn::File,
     /// Each imported name to the path it was imported by.
     uses: BTreeMap<String, Vec<String>>,
@@ -45,6 +46,10 @@ pub(super) struct Index {
 
 /// Every `.rs` file under the `src/` and `tests/` of each member. A file that
 /// does not parse is left out: `guarded_calls` reports those of `src/`.
+///
+/// The rule parses the workspace here, and only here when the text a check
+/// reads is the one on disk: parsing it again for each check costs more than
+/// the rest of archcheck.
 pub(super) fn sources(ctx: &Context) -> Vec<Source> {
     let mut sources = Vec::new();
     for krate in &ctx.crates {
@@ -54,7 +59,10 @@ pub(super) fn sources(ctx: &Context) -> Vec<Source> {
         }
         paths.sort();
         for path in paths {
-            let Ok(Ok(ast)) = fs::read_to_string(&path).map(|text| syn::parse_file(&text)) else {
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(ast) = syn::parse_file(&text) else {
                 continue;
             };
             let Ok(relative) = path.strip_prefix(&ctx.root) else {
@@ -65,6 +73,7 @@ pub(super) fn sources(ctx: &Context) -> Vec<Source> {
             sources.push(Source {
                 path: relative.to_string_lossy().replace('\\', "/"),
                 krate: krate.name.clone(),
+                text,
                 ast,
                 uses,
             });

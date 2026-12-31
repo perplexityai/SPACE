@@ -1,16 +1,13 @@
 //! What one crate's sources say about its calls, policies and sweeps.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use syn::{
     Attribute, Fields, FnArg, GenericArgument, Generics, ImplItem, Item, Meta, PathArguments,
     ReturnType, Signature, TraitItem, Type, TypeParamBound, Visibility,
 };
 
+use super::resolve::Source;
 use crate::context::{Context, Crate, ProductionFile};
 
 /// A call that needs a guarded future and does not return one.
@@ -42,36 +39,65 @@ struct Types {
     fields: BTreeMap<String, Vec<Type>>,
 }
 
-pub(super) fn scan(ctx: &Context, krate: &Crate, free_calls: bool) -> Scanned {
-    let src = if krate.member.is_empty() {
-        "src/".to_owned()
-    } else {
-        format!("{}/src/", krate.member)
+/// `parsed` is each of `sources` by its path.
+pub(super) fn scan(
+    ctx: &Context,
+    krate: &Crate,
+    free_calls: bool,
+    sources: &[Source],
+    parsed: &HashMap<&str, &Source>,
+) -> Scanned {
+    let below = |part: &str| {
+        if krate.member.is_empty() {
+            format!("{part}/")
+        } else {
+            format!("{}/{part}/", krate.member)
+        }
     };
+    let src = below("src");
     let files: Vec<&ProductionFile> = ctx
         .files
         .iter()
         .filter(|file| file.path.starts_with(&src))
         .collect();
-    let mut scanned = scan_sources(&files, free_calls);
+    let mut scanned = scan_sources(&files, free_calls, parsed);
     if !scanned.policies.is_empty() {
-        let dir = ctx.root.join(&krate.member);
-        for part in ["src", "tests"] {
-            sweeps_below(&dir.join(part), &mut scanned.sweeps);
+        // Sweeps also count in test files. A file that cannot be read or
+        // parsed has none, so its policy is reported.
+        let dirs = [src, below("tests")];
+        for source in sources {
+            if dirs.iter().any(|dir| source.path.starts_with(dir)) {
+                collect_sweeps(&source.ast.items, &mut scanned.sweeps);
+            }
         }
     }
     scanned
 }
 
-fn scan_sources(files: &[&ProductionFile], free_calls: bool) -> Scanned {
+fn scan_sources(
+    files: &[&ProductionFile],
+    free_calls: bool,
+    sources: &HashMap<&str, &Source>,
+) -> Scanned {
     let mut scanned = Scanned::default();
-    let mut parsed = Vec::new();
+    // The files whose text is not one already parsed.
+    let mut others = Vec::new();
+    let mut known = Vec::new();
     for file in files {
-        match syn::parse_file(&file.text) {
-            Ok(syntax) => parsed.push((file.path.as_str(), syntax)),
-            Err(error) => scanned.unparsed.push((file.path.clone(), error)),
+        match sources.get(file.path.as_str()) {
+            Some(source) if source.text == file.text => {
+                known.push((file.path.as_str(), &source.ast));
+            }
+            _ => match syn::parse_file(&file.text) {
+                Ok(syntax) => others.push((file.path.as_str(), syntax)),
+                Err(error) => scanned.unparsed.push((file.path.clone(), error)),
+            },
         }
     }
+    let mut parsed = known;
+    parsed.extend(others.iter().map(|(path, syntax)| (*path, syntax)));
+    // In path order, as `files` is: the first place a policy is named is kept.
+    parsed.sort_by_key(|(path, _)| *path);
     let mut types = Types::default();
     for (_, file) in &parsed {
         collect_types(&file.items, &mut types);
@@ -478,25 +504,6 @@ fn collect_sweeps(items: &[Item], sweeps: &mut BTreeSet<String>) {
                 }
             }
             _ => {}
-        }
-    }
-}
-
-/// The sweeps of every `.rs` file under `dir`. A file that cannot be read or
-/// parsed has none, so its policy is reported.
-fn sweeps_below(dir: &Path, sweeps: &mut BTreeSet<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            sweeps_below(&path, sweeps);
-        } else if path.extension().is_some_and(|extension| extension == "rs")
-            && let Ok(text) = fs::read_to_string(&path)
-            && let Ok(file) = syn::parse_file(&text)
-        {
-            collect_sweeps(&file.items, sweeps);
         }
     }
 }

@@ -144,6 +144,8 @@ fn sql_wrapped_column_predicate_flags_wrapped_probes_not_projections() {
         .retain(|name, _| name.as_str() == "sql_wrapped_column_predicate");
     assert_eq!(ctx.config.rules.pattern_ratchet.len(), 1);
     ctx.config.rules.layers = None;
+    // It reads the workspace from disk, whatever `ctx.files` holds.
+    ctx.config.rules.must_finish = None;
     // Only the case's own file: the instance's patterns over every production
     // file, once per case, would take seconds. Its baselined files then read
     // as stale, which the check below doesn't look at.

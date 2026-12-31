@@ -18,7 +18,7 @@ mod callers;
 mod resolve;
 mod scan;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use allowlist::CallerKey;
 pub use allowlist::{ALLOWLIST_FILE, Allowlist, CallerEntry, Entry, UnfinishedCaller, UnseenCall};
@@ -65,6 +65,11 @@ impl Rule for MustFinish {
                 _ => Vec::new(),
             };
         };
+        let sources = resolve::sources(ctx);
+        let parsed: HashMap<&str, &resolve::Source> = sources
+            .iter()
+            .map(|source| (source.path.as_str(), source))
+            .collect();
         let mut findings = Vec::new();
         let mut hits: BTreeMap<Key, Vec<(scan::Hit, &Crate)>> = BTreeMap::new();
         for krate in &ctx.crates {
@@ -72,7 +77,7 @@ impl Rule for MustFinish {
                 .free_calls_in
                 .iter()
                 .any(|dir| is_under(&krate.member, dir));
-            let scanned = scan::scan(ctx, krate, free_calls);
+            let scanned = scan::scan(ctx, krate, free_calls, &sources, &parsed);
             for (path, error) in scanned.unparsed {
                 findings.push(finding(
                     config.guarded_calls.mode,
@@ -106,7 +111,7 @@ impl Rule for MustFinish {
         }
         check_allowlist(ctx, config, &hits, &mut findings);
         check_free_calls_in(ctx, config, &mut findings);
-        check_callers(ctx, config, &mut findings);
+        check_callers(ctx, config, &sources, &mut findings);
         check_growth(ctx, config, &mut findings);
         findings
     }
@@ -125,9 +130,13 @@ impl Rule for MustFinish {
 /// No call of a future that must finish is made so that it can be dropped,
 /// but the ones listed: those from before the rule, and those a test makes on
 /// purpose.
-fn check_callers(ctx: &Context, config: &MustFinishConfig, findings: &mut Vec<Finding>) {
-    let sources = resolve::sources(ctx);
-    let index = resolve::Index::new(ctx, &sources);
+fn check_callers(
+    ctx: &Context,
+    config: &MustFinishConfig,
+    sources: &[resolve::Source],
+    findings: &mut Vec<Finding>,
+) {
+    let index = resolve::Index::new(ctx, sources);
     let mut allowed: Vec<(&CallerEntry, bool)> = ctx
         .allowlist
         .allow_caller
@@ -140,7 +149,7 @@ fn check_callers(ctx: &Context, config: &MustFinishConfig, findings: &mut Vec<Fi
         .iter()
         .map(|entry| (entry, false))
         .collect();
-    let (drops, unseen) = callers::drops(&index, &sources, &ctx.allowlist.allow);
+    let (drops, unseen) = callers::drops(&index, sources, &ctx.allowlist.allow);
     check_unseen(ctx, config, unseen, findings);
     for drop in drops {
         let entry = unfinished.iter_mut().find(|(entry, taken)| {
