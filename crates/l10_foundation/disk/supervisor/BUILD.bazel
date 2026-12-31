@@ -67,3 +67,21 @@ space_rust_test(
         "@crates//:uuid-1.26.1",
     ],
 )
+
+space_rust_test(
+    name = "integration_process_limits",
+    srcs = ["tests/process_limits.rs"],
+    crate_features = ["default"],
+    crate_name = "process_limits",
+    crate_root = "tests/process_limits.rs",
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "@crates//:nix-0.31.3",
+        "@crates//:rustix-1.1.6",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
+    ],
+)

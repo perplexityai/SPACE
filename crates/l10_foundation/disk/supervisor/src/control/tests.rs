@@ -1177,34 +1177,12 @@ async fn bind_control_refuses_a_folder_that_another_user_can_change() {
     bind_control(&socket).unwrap();
 }
 
-/// The mode comes with the bind, so a umask can narrow it: that is said, not
-/// passed over. A process of its own, as the umask is of the whole process.
-#[test]
-fn bind_control_says_that_a_umask_took_a_bit_of_the_mode() {
-    const NAME: &str = "control::tests::bind_control_says_that_a_umask_took_a_bit_of_the_mode";
-    const ALONE: &str = "PPLX_SPACE_TEST_UMASK";
-    if std::env::var_os(ALONE).is_none() {
-        let ran = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([NAME, "--exact"])
-            .env(ALONE, "1")
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&ran.stdout);
-        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
-        return;
-    }
-    let temp = tempfile::tempdir().unwrap();
-    rustix::process::umask(rustix::fs::Mode::WUSR);
-    let mut runtime = tokio::runtime::Builder::new_current_thread();
-    let runtime = runtime.enable_all().build().unwrap();
-    let bound = runtime.block_on(async { bind_control(&temp.path().join("c.sock")).map(drop) });
-    let bound = bound.map_err(|error| error.kind());
-    assert_eq!(bound, Err(ErrorKind::PermissionDenied));
-}
-
 /// A limit short enough to stall past, and a stall that is past it.
 const SHORT: Duration = Duration::from_millis(50);
-const STALL: Duration = Duration::from_millis(100);
+/// The limit of a call that has to get to its peer before the stall: room for a
+/// loaded machine.
+const LATE_AFTER: Duration = Duration::from_millis(500);
+const STALL: Duration = Duration::from_millis(600);
 
 /// The reply and the end of the limit are both there when the caller runs
 /// again: the reply is late.
@@ -1224,16 +1202,16 @@ async fn a_reply_that_is_read_after_the_limit_is_not_taken() {
         std::io::Write::write_all(&mut stream, &encode_answer(&Answer::Stopped).unwrap()).unwrap();
         stream
     };
-    let (got, _peer) = tokio::join!(SocketControl.stop(&socket, SHORT), peer);
+    let (got, _peer) = tokio::join!(SocketControl.stop(&socket, LATE_AFTER), peer);
     assert!(matches!(got, Err(ControlError::TimedOut)), "{got:?}");
 }
 
 #[tokio::test]
 async fn a_request_that_is_read_after_the_limit_is_not_handled() {
-    let served = serve_with(serving(), |options| options.request_limit = SHORT);
+    let served = serve_with(serving(), |options| options.request_limit = LATE_AFTER);
     let mut peer = std::os::unix::net::UnixStream::connect(&served.socket).unwrap();
     // The peer is taken and waits for its line.
-    tokio::time::sleep(SHORT / 5).await;
+    tokio::time::sleep(LATE_AFTER / 5).await;
     std::thread::sleep(STALL);
     let stop = encode_request(Request::Stop).unwrap();
     std::io::Write::write_all(&mut peer, &stop).unwrap();
@@ -1257,7 +1235,7 @@ async fn nothing_is_sent_once_the_limit_has_passed() {
         std::thread::sleep(STALL);
         true
     }));
-    let got = slow.stop(&socket, SHORT).await;
+    let got = slow.stop(&socket, LATE_AFTER).await;
     assert!(matches!(got, Err(ControlError::TimedOut)), "{got:?}");
     let (mut stream, _) = listener.accept().await.unwrap();
     let mut sent = Vec::new();
