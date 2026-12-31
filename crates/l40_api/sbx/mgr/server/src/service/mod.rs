@@ -953,6 +953,32 @@ fn map_runtime_fields_update_error(error: crate::db::Error) -> Status {
     }
 }
 
+/// Why a route adoption was refused, with the status `Wake` answers.
+#[derive(Debug)]
+pub(super) enum RouteAdoptionError {
+    /// A transition is moving the row or a cleanup owns it, so the write
+    /// refused it. The same adoption can succeed once the row settles.
+    RowOwned(Status),
+    /// Any other refusal: an older or conflicting identity, another pod, a
+    /// pending delete receipt for this generation or a newer one, a missing
+    /// row or a database error. It doesn't depend on the state of the row.
+    Refused(Status),
+}
+
+impl From<Status> for RouteAdoptionError {
+    fn from(status: Status) -> Self {
+        Self::Refused(status)
+    }
+}
+
+impl From<RouteAdoptionError> for Status {
+    fn from(error: RouteAdoptionError) -> Self {
+        match error {
+            RouteAdoptionError::RowOwned(status) | RouteAdoptionError::Refused(status) => status,
+        }
+    }
+}
+
 /// The write of an adopted route identity. With `guarded_pod_uid` it
 /// compares the pod UID in the write's transaction (see
 /// [`crate::db::update_space_api_route_identity_for_pod`]).
@@ -962,7 +988,7 @@ fn write_adopted_route_identity(
     merged: &SpaceApiRouteIdentity,
     provenance: crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance,
     guarded_pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
-) -> Result<(), Status> {
+) -> Result<(), RouteAdoptionError> {
     use crate::metrics::sandbox::worker::{
         RouteIdentityAdoptionOutcome, RouteIdentityAdoptionReason, route_identity_adoption,
     };
@@ -978,14 +1004,21 @@ fn write_adopted_route_identity(
             RouteIdentityAdoptionOutcome::Rejected,
             route_identity_adoption_write_rejection_reason(&error),
         );
-        map_runtime_fields_update_error(error)
+        let row_owned =
+            crate::db::auto_lifecycle_delete_receipts::is_lifecycle_execution_fence(&error);
+        let status = map_runtime_fields_update_error(error);
+        if row_owned {
+            RouteAdoptionError::RowOwned(status)
+        } else {
+            RouteAdoptionError::Refused(status)
+        }
     })?;
     if !written {
         route_identity_adoption(
             RouteIdentityAdoptionOutcome::Rejected,
             RouteIdentityAdoptionReason::StaleOrConflict,
         );
-        return Err(guarded_wake_other_pod_status());
+        return Err(guarded_wake_other_pod_status().into());
     }
     Ok(())
 }
@@ -1309,7 +1342,7 @@ impl SandboxManagerService {
         sandbox_id: SandboxId,
         incoming: &SpaceApiRouteIdentity,
         guarded_pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
-    ) -> Result<(), Status> {
+    ) -> Result<(), RouteAdoptionError> {
         use crate::metrics::sandbox::worker::{
             RouteIdentityAdoptionOutcome, RouteIdentityAdoptionReason, route_identity_adoption,
         };
@@ -1351,7 +1384,7 @@ impl SandboxManagerService {
                 RouteIdentityAdoptionOutcome::Rejected,
                 RouteIdentityAdoptionReason::NotFound,
             );
-            return Err(Status::not_found("sandbox not found"));
+            return Err(Status::not_found("sandbox not found").into());
         };
         if let Some(pod_uid) = guarded_pod_uid
             && crate::db::route_names_another_live_pod(&sandbox, Some(pod_uid))
@@ -1360,7 +1393,7 @@ impl SandboxManagerService {
                 RouteIdentityAdoptionOutcome::Rejected,
                 RouteIdentityAdoptionReason::StaleOrConflict,
             );
-            return Err(guarded_wake_other_pod_status());
+            return Err(guarded_wake_other_pod_status().into());
         }
         let current = sandbox.space_api_route_identity;
         let mut local = current.clone();
@@ -1515,6 +1548,7 @@ impl SandboxManagerService {
         incoming: &SpaceApiRouteIdentity,
     ) -> Result<(), Status> {
         self.adopt_authoritative_route_identity_for(sandbox_id, incoming, None)
+            .map_err(Status::from)
     }
 
     pub(super) fn update_runtime_fields_for_activation(
