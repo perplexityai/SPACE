@@ -1958,7 +1958,14 @@ shows it.
 ## Reserved DNS upstream connections
 
 The net-gateway resolves guest queries to the reserved resolver addresses over
-DNS-over-TLS through Hickory. Upstreams close idle connections routinely.
+DNS-over-TLS through Hickory, or over plain UDP and TCP DNS on port 53 when
+`SPACE_NET_GATEWAY_RESERVED_DNS_UPSTREAMS` is set to a valid list (an empty or
+invalid value keeps DNS-over-TLS, and a change takes effect after restarting
+the sandbox manager and relaunching the gateway; see
+[configuration](configuration.md)). The gateway tracks each upstream address
+and protocol on its own, and the `resolver` tag always names the guest-facing
+address (`cloudflare` or `google`), not the upstream that answered.
+Upstreams close idle connections routinely.
 Hickory would report a send on a closed connection as `Busy`, treat it as
 backpressure, and after a few closed pooled connections fail the lookup with
 `NoConnections`, which makes the gateway rebuild the resolver and drop its
@@ -2002,6 +2009,21 @@ and `outcome`: `answered`, `timeout` or `no_response` (Hickory's per-attempt
 timeout), `busy`, `error`, or `cancelled` when the send was dropped first.
 Unlike `gateway.reserved_dns.request.duration_ms`, it excludes cache hits,
 local answers and capacity rejections.
+
+With plain-DNS upstreams, one gateway rate-limits upstream sends across UDP and
+TCP and both resolvers together with a token bucket that refills at 128 tokens
+per second up to a burst of 128. A truncated UDP answer retried over TCP
+consumes two tokens. A refused send never reaches an upstream or records
+`gateway.reserved_dns.upstream.request.duration_ms` (if the TCP retry of a
+truncated UDP answer is refused, the initial UDP send still reached the upstream
+and recorded its upstream duration): the guest gets SERVFAIL, and
+`gateway.reserved_dns.request.duration_ms` counts the lookup with `reason`
+`upstream_rate_limited`, logged at debug rather than as a
+`reserved DNS request failed` warning. A query waits for one of the gateway's 64
+upstream UDP sockets, or 16 upstream TCP connections, when all are in use,
+inside its timeout. Direct guest UDP or TCP to a listed plain-DNS upstream on
+port 53 is denied as the `reserved-dns-upstream` platform guardrail; other
+ports and other servers follow the policy.
 
 `gateway.reserved_dns.upstream_busy.lookup_in_flight` samples only `Busy` that
 reaches Hickory, not sends on closed connections. A send that races the

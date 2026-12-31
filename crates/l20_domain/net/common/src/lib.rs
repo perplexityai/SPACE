@@ -27,6 +27,10 @@ pub mod condition;
 pub use condition::NetworkPolicyCondition;
 pub mod egress_allow;
 pub use egress_allow::{EgressAllowV1, PortRange};
+pub mod reserved_dns_upstream;
+pub use reserved_dns_upstream::{
+    ReservedDnsUpstreamAddr, ReservedDnsUpstreamError, ReservedDnsUpstreams,
+};
 pub mod tls_interception;
 pub use tls_interception::{TlsInterception, TlsInterceptionParseError};
 #[cfg(feature = "serde")]
