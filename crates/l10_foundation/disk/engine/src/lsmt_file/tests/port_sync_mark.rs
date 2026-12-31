@@ -248,6 +248,36 @@ async fn a_file_without_a_mark_refuses_as_before() {
     }
 }
 
+#[tokio::test]
+async fn an_index_file_without_a_sync_mark_opens_and_reads_the_same() {
+    for layout in APPENDING {
+        let upper = Upper::created(layout, MIB).await;
+        let first = vec![1u8; BLOCK as usize];
+        let second = vec![2u8; BLOCK as usize];
+        let file = upper.open(vec![]).await.unwrap();
+        file.write_at(0, &first).await.unwrap();
+        file.write_at(2 * BLOCK, &second).await.unwrap();
+        drop(file);
+
+        // Take out the mark of `create`, the first record: the two others move up.
+        let index = fs::read(upper.index_path()).unwrap();
+        let (header, record) = (BLOCK as usize, RECORD as usize);
+        assert_eq!(index.len(), header + 3 * record, "{layout:?}");
+        let without = [&index[..header], &index[header + record..]].concat();
+        fs::write(upper.index_path(), &without).unwrap();
+
+        let file = upper.open(vec![]).await.unwrap();
+        for (at, expected) in [(0, &first), (2 * BLOCK, &second)] {
+            let got = file.read_at(at, expected.len()).await.unwrap();
+            assert!(got[..] == expected[..], "{layout:?}: the block at {at}");
+        }
+        let hole = file.read_at(BLOCK, first.len()).await.unwrap();
+        assert!(hole.iter().all(|byte| *byte == 0), "{layout:?}");
+        drop(file);
+        assert_eq!(fs::read(upper.index_path()).unwrap(), without, "{layout:?}");
+    }
+}
+
 /// The sync is held in the sync of the data file, which it asks for after it has read the
 /// count of records. No mark is there, and the old count holds.
 #[tokio::test]
