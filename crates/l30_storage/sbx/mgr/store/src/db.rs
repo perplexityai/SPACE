@@ -735,7 +735,7 @@ fn is_row_decode_error(error: &rusqlite::Error) -> bool {
 /// It opens its own in-memory connection rather than taking one, so the
 /// replay's per-statement commits never journal or sync a file.
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "test setup: a failure fails the test")]
 fn migrated_in_memory() -> Connection {
     use pplx_space_sbx_mgr_migrations::{COMMON_SCHEMA_MIGRATOR, SANDBOX_MANAGER_MIGRATOR};
     let conn = Connection::from_raw(rusqlite::Connection::open_in_memory().unwrap());
@@ -765,7 +765,7 @@ fn migrated_in_memory() -> Connection {
 /// beside the executable, and later processes of the same run and build read
 /// that copy (see the `test_schema_image_cache` module).
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "test setup: a failure fails the test")]
 fn test_schema_image() -> &'static [u8] {
     static IMAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     IMAGE.get_or_init(|| {
@@ -789,7 +789,7 @@ fn test_schema_image() -> &'static [u8] {
 /// have produced, so the connections the test then opens are ordinary file
 /// connections.
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "test setup: a failure fails the test")]
 pub fn create_test_schema_on_disk(db_path: &std::path::Path) {
     std::fs::write(db_path, test_schema_image()).unwrap();
 }
@@ -803,7 +803,7 @@ pub fn create_test_schema_on_disk(db_path: &std::path::Path) {
 /// and the per-connection settings are the ones `Connection::open_in_memory`
 /// installs, exactly as a replay would leave them.
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "test setup: a failure fails the test")]
 pub fn test_conn() -> Connection {
     let image = test_schema_image();
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -820,7 +820,7 @@ pub fn test_conn() -> Connection {
 /// as it actually exists. A rename is a loud failure here, not a silent
 /// reinstatement of a superseded vocabulary in one test's database.
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "test setup: a failure fails the test")]
 pub fn seed_historical_lifecycle_rows<T>(
     conn: &Connection,
     seed: impl FnOnce(&Connection) -> T,
@@ -857,7 +857,11 @@ pub fn seed_historical_lifecycle_rows<T>(
 /// What tests outside the store need for raw SQL fixtures and tripwires,
 /// besides the statement methods of [`Connection`].
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test fixtures: a failure fails the test"
+)]
 pub mod fixture {
     /// The combined status label a row's `state` and `cleanup_state` name:
     /// `cleanup_required` or `cleanup_failed` for a cleanup-owned row,
@@ -933,7 +937,8 @@ pub mod fixture {
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
-    clippy::panic
+    clippy::panic,
+    reason = "test fixtures: a failure fails the test"
 )]
 pub mod test_fixtures;
 #[cfg(any(test, feature = "test-support"))]

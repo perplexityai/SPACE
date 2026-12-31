@@ -97,3 +97,329 @@ pplx-space-node-runtime-core = "crates/l40_api/node/runtime/core"
 # primary-key lookup by node and runtime.
 "crates/l30_storage/node/registration/store/src/direct/placement_candidates.rs" = 2
 "crates/l30_storage/sandbox/store/src/direct/restore_candidates.rs" = 3
+
+[lint_suppressions]
+"crates/l10_foundation/btrfs/src/send_stream.rs" = [
+  "impl SendStreamFraming::new: expect(clippy::new_without_default)",
+  "impl ValidatingCommandFilter::new: expect(clippy::new_without_default)",
+]
+"crates/l10_foundation/disk/device/end/src/program.rs" = [
+  "run_helper: expect(unused_variables)",
+]
+"crates/l10_foundation/disk/fetch/src/work.rs" = [
+  "fetch_one: expect(clippy::too_many_arguments)",
+]
+"crates/l10_foundation/host/linux/src/disk.rs" = [
+  "impl DiskUsage::bytes_over_target::let: expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)",
+]
+"crates/l10_foundation/lru/reaper/src/lib.rs" = [
+  "headroom_target_bytes::let: expect(clippy::cast_sign_loss)",
+]
+"crates/l10_foundation/observability/src/sink/mod.rs" = [
+  "METRICS_NAMESPACE: expect(dead_code)",
+  "Metric: expect(dead_code)",
+  "MetricValue: expect(dead_code)",
+]
+"crates/l10_foundation/oci/registry/src/lib.rs" = [
+  "repositories_env: expect(unused_variables)",
+]
+"crates/l10_foundation/ublk/transport/src/end_device.rs" = [
+  "end_device: expect(clippy::too_many_arguments)",
+  "give_up_device: expect(clippy::too_many_arguments)",
+]
+"crates/l10_foundation/ublk/uapi/src/lib.rs" = [
+  "#!: allow(non_camel_case_types)",
+]
+"crates/l10_foundation/upload/writer/src/lib.rs" = [
+  "impl UploadBufferPool::new: expect(clippy::new_without_default)",
+]
+"crates/l20_domain/accounts/src/auth.rs" = [
+  "impl SandboxOwner::new_static: expect(clippy::indexing_slicing)",
+]
+"crates/l30_storage/cluster/pool/src/lib.rs" = [
+  "#!: allow(unused)",
+]
+"crates/l30_storage/sandbox/store/src/k8s_executions/materialize.rs" = [
+  "record_pod_metadata_if_pod_uid: allow(clippy::too_many_arguments)",
+  "record_pod_metadata_on_node: allow(clippy::too_many_arguments)",
+]
+"crates/l30_storage/sandbox/store/src/k8s_executions/retire.rs" = [
+  "finish_missing_pod_generation_pod_uid: allow(clippy::too_many_arguments)",
+]
+"crates/l30_storage/sandbox/store/src/test_support.rs" = [
+  "STORED_LIFECYCLES: allow(clippy::indexing_slicing)",
+]
+"crates/l30_storage/sbx/mgr/store/src/db/local_artifacts.rs" = [
+  "insert_local_artifact_at: allow(clippy::too_many_arguments)",
+]
+"crates/l30_storage/sbx/mgr/store/src/db/network_policy.rs" = [
+  "update_network_policy_override: allow(clippy::too_many_arguments)",
+]
+"crates/l30_storage/snapshot/test/fixtures/src/lib.rs" = [
+  "impl DbTime::fractional_secs_before_now::let: allow(clippy::cast_precision_loss)",
+]
+"crates/l30_storage/volume/store/src/contract.rs" = [
+  "VolumeSteps::record_saved_state: expect(clippy::too_many_arguments)",
+  "VolumeSteps::save_layer: expect(clippy::too_many_arguments)",
+]
+"crates/l30_storage/volume/store/src/memory/steps.rs" = [
+  "impl State::save: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/api/src/routes/admin/nodes/drain_v2.rs" = [
+  "drain_v2_write: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/api/src/routes/admin/rate_limits.rs" = [
+  "ReplaceRateLimitsRequest: expect(dead_code)",
+]
+"crates/l40_api/api/src/test_support.rs" = [
+  "#!: expect(dead_code)",
+]
+"crates/l40_api/cluster/controller/server/src/node_drain/v2/cleanup.rs" = [
+  "terminated_or_dispatch: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/cluster/controller/server/src/orphaned_sandboxes.rs" = [
+  "impl P PodPresence S OrphanActionSink Reconciler P S::give_up_lost: expect(clippy::too_many_arguments)",
+  "impl P PodPresence S OrphanActionSink Reconciler P S::record_live_outcome: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/cluster/controller/server/src/reconcilers.rs" = [
+  "run_reconcilers: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/cluster/reconciler/src/trigger_fanout.rs" = [
+  "TriggerEndpointResolver: allow(async_fn_in_trait)",
+]
+"crates/l40_api/control/plane/src/controllers/sandbox/lifecycle.rs" = [
+  "impl super lifecycle_controller LifecycleController::action: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/controllers/sandbox/lifecycle_delegates.rs" = [
+  "impl SandboxController::action: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/controllers/sandbox/memory_drop/restore.rs" = [
+  "impl MemoryDrop::commit_restore_drop: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/controllers/sandbox/queries.rs" = [
+  "impl SandboxController::create_with_admitted_pool_claim: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/controllers/sandbox/spaced/runtime_grant.rs" = [
+  "spaced_runtime_grant: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/controllers/test_fixtures.rs" = [
+  "ResolverWorld: allow(dead_code)",
+]
+"crates/l40_api/control/plane/src/routes/e2b/lifecycle/connect.rs" = [
+  "connect_sandbox_inner: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/routes/e2b/template_build/handlers.rs" = [
+  "BuildStatusQuery: allow(dead_code)",
+]
+"crates/l40_api/control/plane/src/routes/mod.rs" = [
+  "impl AppState::from_pools_with_lifecycle_and_feature_flags: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/routes/public/fork.rs" = [
+  "fork_sandbox: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/routes/public/sandboxes.rs" = [
+  "create_native_sandbox_operation: expect(clippy::too_many_arguments)",
+  "enqueue_lifecycle_operation: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/routes/public/volumes.rs" = [
+  "postgres: expect(dead_code)",
+]
+"crates/l40_api/node/api/server/src/restart_handoff.rs" = [
+  "retry_restart_handoff: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/node/ctl/server/src/facets/network_policy.rs" = [
+  "PolicyManagers::apply_sandbox: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/node/disk/admission/src/lib.rs" = [
+  "impl CacheDiskAdmissionConfig::fraction_floor_bytes: expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)",
+]
+"crates/l40_api/node/mgr/client/src/execution_fence.rs" = [
+  "use: allow(deprecated)",
+]
+"crates/l40_api/node/mgr/server/src/service/cleanup_inspect.rs" = [
+  "impl NodeManagerService::inspect_sandbox::response: allow(deprecated)",
+]
+"crates/l40_api/public/operation/engine/src/fork_operations.rs" = [
+  "begin_fork_operation_admission_for_path: expect(clippy::too_many_arguments)",
+  "begin_native_fork_operation_admission: expect(clippy::too_many_arguments)",
+  "prepare_fork_operation_inner: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/sandbox/lifecycle/src/substrate.rs" = [
+  "impl Substrate::live_sandboxes_for_client: expect(unused_variables)",
+]
+"crates/l40_api/sandbox/lifecycle/src/user_admission.rs" = [
+  "admit_user_lifecycle: expect(unused_variables)",
+]
+"crates/l40_api/sbx/mgr/server/src/btrfs_via_nodemgr.rs" = [
+  "AttemptDiskState: allow(dead_code)",
+  "discard_attempt_disk: allow(dead_code)",
+  "impl AttemptDiskState::from_wire: allow(dead_code)",
+  "inspect_attempt_disk: allow(dead_code)",
+]
+"crates/l40_api/sbx/mgr/server/src/metrics/sandbox/worker/inventory.rs" = [
+  "AttemptDiskSweepOutcome: allow(dead_code)",
+  "AttemptDiskSweepReason: allow(dead_code)",
+  "attempt_disk_sweep: allow(dead_code)",
+  "attempt_disk_sweep_queue_overflow: allow(dead_code)",
+  "attempt_disk_sweep_stuck: allow(dead_code)",
+]
+"crates/l40_api/sbx/mgr/server/src/run.rs" = [
+  "impl ActiveResponseStreams::register: allow(clippy::expect_used)",
+  "impl ActiveResponseStreams::snapshot: allow(clippy::expect_used)",
+  "impl B Body for HandoffStreamCancellationBody B where B Body::poll_frame::let: allow(clippy::expect_used)",
+  "impl Drop for ActiveResponseStreamLease::drop: allow(clippy::expect_used)",
+  "run_with::let: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cache_cleanup/attempt_disk_client.rs" = [
+  "attempt_disk_node_client: allow(dead_code)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cache_cleanup/attempt_disk_sweep.rs" = [
+  "AttemptDiskNodeClient: allow(dead_code)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cache_cleanup/attempt_disk_sweep/queue.rs" = [
+  "AttemptDiskSweepClock: allow(dead_code)",
+  "AttemptDiskSweepQueue: allow(dead_code)",
+  "DrainLease: allow(dead_code)",
+  "DrainLeaseId: allow(dead_code)",
+  "EnqueueOutcome: allow(dead_code)",
+  "FailureOutcome: allow(dead_code)",
+  "MonotonicClock: allow(dead_code)",
+  "impl AttemptDiskSweepQueue: allow(dead_code)",
+  "impl DrainLease: allow(dead_code)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cleanup.rs" = [
+  "impl SandboxManagerService::cleanup_lock: allow(clippy::expect_used)",
+  "impl SandboxManagerService::prune_cleanup_lock: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cleanup_executor.rs" = [
+  "impl AwaitingSubmitter::register::let: allow(clippy::expect_used)",
+  "impl Drop for AwaitingSubmitter::drop::self: allow(clippy::expect_used)",
+  "impl Drop for CompletionSubscription::drop::let: allow(clippy::expect_used)",
+  "impl SandboxManagerService::cleanup_attempt_span::let: allow(clippy::expect_used)",
+  "impl SandboxManagerService::run_cleanup_executor::let: allow(clippy::expect_used)",
+  "impl SandboxManagerService::wait_cleanup_job_with_policy::let: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cold_boot_restore_intent.rs" = [
+  "#!: expect(dead_code)",
+  "default_dm_mapper_present: expect(dead_code)",
+  "impl DurableCopyEvidence::is_satisfied_for: expect(dead_code)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/drain.rs" = [
+  "impl SandboxManagerService::active_state_transition_count: allow(clippy::expect_used)",
+  "impl SandboxManagerService::active_state_transition_methods: allow(clippy::expect_used)",
+  "release_state_writer: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/grpc_lifecycle/pause_resume.rs" = [
+  "pause_with_reconciliation: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/network_policy.rs" = [
+  "impl NetworkPolicyReconcileQueue::state: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/start/restore_upgrade_failure.rs" = [
+  "#!: expect(dead_code)",
+  "resolve_failed_restore_upgrade: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/sbx/mgr/server/src/snapshot_restore.rs" = [
+  "restore_pull_metadata_from_source_for_identity::let: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/snapshot_restore/btrfs_staging.rs" = [
+  "ensure_stream_parent_template: expect(clippy::too_many_arguments)",
+  "stage_btrfs_send_restore: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/sbx/mgr/server/src/snapshot_scheduler/retention.rs" = [
+  "prune_and_capture: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/sbx/mgr/server/src/watchdog.rs" = [
+  "composed_health_loop: expect(clippy::too_many_arguments)",
+  "fill_sidecar_restart_slots: expect(clippy::too_many_arguments)",
+  "impl SandboxWatchdog::new: expect(clippy::too_many_arguments)",
+  "relaunch_netgtw: allow(clippy::too_many_arguments)",
+  "sidecar_loop: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/spaced/guest/execution/src/filesystem/compat.rs" = [
+  "#!: allow(deprecated)",
+]
+"crates/l40_api/spaced/guest/execution/src/filesystem/router.rs" = [
+  "impl FilesystemHandle::guest_cgroups: expect(unused_variables)",
+  "impl FilesystemHandle::identity_policy: expect(unused_variables)",
+  "impl FilesystemHandle::worker_executable: expect(unused_variables)",
+]
+"crates/l40_api/spaced/guest/execution/src/placement.rs" = [
+  "ExecutionCgroups::filesystem_procs: expect(dead_code)",
+]
+"crates/l40_api/spaced/guest/server/src/platform/unix/cgroup.rs" = [
+  "SetupReport::unit_properties: expect(dead_code)",
+]
+"crates/l40_api/spaced/guest/server/src/platform/windows/filesystem.rs" = [
+  "impl filesystem_server Filesystem for Filesystem: allow(deprecated)",
+]
+"crates/l40_api/spaced/host/client/src/lib.rs" = [
+  "use: allow(unused_imports)",
+  "use: allow(unused_imports) #2",
+]
+"crates/l40_api/spaced/host/server/src/compat.rs" = [
+  "#!: allow(deprecated)",
+]
+"crates/l40_api/substrate/core/src/lib.rs" = [
+  "SubstrateAdapter: allow(async_fn_in_trait)",
+]
+"crates/l40_api/substrate/core/src/runtime_rpc.rs" = [
+  "RuntimeCall: allow(async_fn_in_trait)",
+]
+"crates/l40_api/substrate/core/src/wake_trace.rs" = [
+  "impl WakeTrace::new: expect(clippy::new_without_default)",
+]
+"crates/l40_api/substrate/kubernetes/src/execution.rs" = [
+  "impl KubernetesSubstrate::redrive_started_recovery_with_live: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/per_sandbox_setup.rs" = [
+  "impl PerSandboxSetup::resolve: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/pod_ops/ensure_pod.rs" = [
+  "impl KubernetesSubstrate::ensure_pod_inner: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/pod_ops/redrive.rs" = [
+  "impl KubernetesSubstrate::redrive_unschedulable_restore_cross_node: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/pod_reflector.rs" = [
+  "wait_for_pod_absence: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/runtime_upgrade.rs" = [
+  "impl KubernetesSubstrate::cleanup_pre_pod_restore_failure: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/store/activation_fence.rs" = [
+  "AssignmentGuard::StoppedLeftBy: allow(dead_code)",
+  "impl K8sStore::take_over_stopped_runtime_upgrade: allow(dead_code)",
+]
+"crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs" = [
+  "impl K8sStore::write_tracked_pod_in: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs" = [
+  "impl K8sStore::finish_execution_and_clear_pod_tracking_if_generation: allow(clippy::too_many_arguments)",
+  "impl K8sStore::retire_stopped_upgrade_execution: allow(dead_code)",
+]
+"crates/l40_api/substrate/kubernetes/src/store/restore_source.rs" = [
+  "impl K8sStore::disk_pin_node_name: allow(dead_code)",
+]
+"crates/l40_api/substrate/kubernetes/src/store/runtime_upgrade.rs" = [
+  "impl K8sStore::published_stopped_under: allow(dead_code)",
+]
+"crates/l40_api/substrate/kubernetes/src/test_fixtures.rs" = [
+  "pooled_adoption::impl PooledInputs::new: allow(clippy::new_without_default)",
+]
+"crates/l40_api/template/mgr/server/src/eviction.rs" = [
+  "gc_tick: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/volmgr/server/src/artifact.rs" = [
+  "impl ArtifactId::new: allow(clippy::new_without_default)",
+]
+"crates/l40_api/volmgr/server/src/btrfs_receive.rs" = [
+  "run_supervised_pull_btrfs_receive: expect(clippy::too_many_arguments)",
+]
+"crates/l50_app/admin/cli/src/runtime/upgrade/rollback.rs" = [
+  "plan: allow(dead_code)",
+  "report: allow(dead_code)",
+]
+"crates/l50_app/admin/cli/src/runtime/upgrade/state.rs" = [
+  "impl UpgradeStateStore::load_locked: allow(dead_code)",
+]

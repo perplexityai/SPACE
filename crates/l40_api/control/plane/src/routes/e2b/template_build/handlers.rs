@@ -409,7 +409,7 @@ pub async fn start_build(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "accepted for E2B compatibility and never read")]
 pub(crate) struct BuildStatusQuery {
     logs_offset: Option<u64>,
     limit: Option<u64>,

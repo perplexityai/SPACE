@@ -106,6 +106,7 @@ def _register_crate_sources():
                 [
                     "**/*.rs",
                     "**/*.sql",
+                    "BUILD.bazel",
                 ],
                 allow_empty = True,
             ),

@@ -93,6 +93,9 @@ fn context(baseline: Baseline, files: &[(&str, &str)]) -> Context {
         crates: Vec::new(),
         catalogs: Vec::new(),
         sql_files: Vec::new(),
+        sources: Vec::new(),
+        manifests: Vec::new(),
+        build_files: Vec::new(),
     }
 }
 

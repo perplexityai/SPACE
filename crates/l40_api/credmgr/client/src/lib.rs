@@ -1,4 +1,8 @@
 pub mod proto {
+    #![allow(
+        clippy::allow_attributes_without_reason,
+        reason = "tonic and prost emit bare allows"
+    )]
     tonic::include_proto!("space.credential.manager.v1");
 
     macro_rules! redacted_debug {

@@ -8,11 +8,19 @@
 
 pub mod proto {
     pub mod host {
+        #![allow(
+            clippy::allow_attributes_without_reason,
+            reason = "tonic and prost emit bare allows"
+        )]
         tonic::include_proto!("space.spaced.host.v1");
         pub use pplx_space_spaced_guest_protocol::proto::operations::*;
     }
 
     pub mod guest {
+        #![allow(
+            clippy::allow_attributes_without_reason,
+            reason = "tonic and prost emit bare allows"
+        )]
         tonic::include_proto!("space.spaced.guest.v1");
         pub use super::activity::*;
     }
@@ -22,7 +30,11 @@ pub mod proto {
     }
 
     pub mod bridge_host {
-        #![allow(clippy::large_enum_variant)]
+        #![allow(
+            clippy::allow_attributes_without_reason,
+            reason = "tonic and prost emit bare allows"
+        )]
+        #![allow(clippy::large_enum_variant, reason = "prost generates the enum layout")]
 
         tonic::include_proto!("space.spaced.bridge.host.v1");
 
@@ -36,6 +48,10 @@ pub mod proto {
     }
 
     pub mod host_control {
+        #![allow(
+            clippy::allow_attributes_without_reason,
+            reason = "tonic and prost emit bare allows"
+        )]
         tonic::include_proto!("space.spaced.host.control.v1");
 
         pub use super::activity::{

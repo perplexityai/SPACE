@@ -170,9 +170,15 @@ mod meta;
 mod networking;
 mod process;
 
-#[allow(unused_imports)]
+#[allow(
+    unused_imports,
+    reason = "re-exported for the platforms and features that use it"
+)]
 use filesystem::*;
-#[allow(unused_imports)]
+#[allow(
+    unused_imports,
+    reason = "re-exported for the platforms and features that use it"
+)]
 use process::*;
 
 impl SpacedHostClient {

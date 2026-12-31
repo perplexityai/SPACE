@@ -499,7 +499,10 @@ async fn defer_send() -> bool {
 }
 
 /// State reported by node-manager's `InspectAttemptDisk` RPC.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttemptDiskState {
     Absent,
@@ -510,7 +513,10 @@ pub(crate) enum AttemptDiskState {
 }
 
 impl AttemptDiskState {
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "only tests reach it until the leftover attempt-disk sweep runs"
+    )]
     fn from_wire(raw: i32) -> Self {
         match WireAttemptDiskState::try_from(raw) {
             Ok(WireAttemptDiskState::Absent) => Self::Absent,
@@ -523,7 +529,10 @@ impl AttemptDiskState {
 
 /// Ask node-manager whether an attempt disk snapshot is absent, pending, or
 /// already committed into `instance/`.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 pub(crate) async fn inspect_attempt_disk(
     sandbox_id: &str,
     attempt_id: &str,
@@ -549,7 +558,10 @@ pub(crate) async fn inspect_attempt_disk(
 
 /// Atomically discard a `Pending` attempt disk via node-manager's fenced
 /// `DiscardAttemptDisk` RPC. Returns `was_present`.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 pub(crate) async fn discard_attempt_disk(
     sandbox_id: &str,
     attempt_id: &str,

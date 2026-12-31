@@ -22,7 +22,13 @@ use crate::routes::admin::support::require_managing_org_admin;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 // Only a `kubernetes` build reads the fields; elsewhere the route answers 404.
-#[cfg_attr(not(feature = "kubernetes"), expect(dead_code))]
+#[cfg_attr(
+    not(feature = "kubernetes"),
+    expect(
+        dead_code,
+        reason = "only a `kubernetes` build reads the fields; elsewhere the route answers 404"
+    )
+)]
 pub(super) struct ReplaceRateLimitsRequest {
     /// The limits document, as JSON text: `{"default": <rps>, "<METHOD
     /// /route>": <rps>}`.

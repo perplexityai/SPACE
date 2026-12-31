@@ -29,13 +29,22 @@ pub mod openshell {
 
     pub mod sandbox {
         pub mod v1 {
+            #![allow(
+                clippy::allow_attributes_without_reason,
+                reason = "tonic and prost emit bare allows"
+            )]
             tonic::include_proto!("openshell.sandbox.v1");
         }
     }
 
     pub mod compute {
         // Upstream comments and prost's generated oneof layout are not hand-edited.
-        #[allow(clippy::doc_lazy_continuation, clippy::large_enum_variant)]
+        #[allow(
+            clippy::doc_lazy_continuation,
+            clippy::large_enum_variant,
+            clippy::allow_attributes_without_reason,
+            reason = "upstream comments, prost's oneof layout and the bare allows prost emits are not hand-edited"
+        )]
         pub mod v1 {
             tonic::include_proto!("openshell.compute.v1");
         }

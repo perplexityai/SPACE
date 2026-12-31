@@ -2,7 +2,10 @@
 //! conversions when no older guest can run, launch, or restore. Keep the
 //! canonical calls. Unimplemented is the only fallback condition; a transport
 //! failure never changes the operation's protocol or repeats a started stream.
-#![allow(deprecated)]
+#![allow(
+    deprecated,
+    reason = "old hosts still call Stat and List, and only these adapters emit their encodings"
+)]
 
 use super::*;
 use crate::bridge::BridgeGuestOperationBudget;

@@ -38,7 +38,10 @@ async fn bridge_guest_stat_returns_file_metadata() {
 
     // SPACED_COMPAT_REMOVE_WHEN_MIN_GUEST_0_1_4: this block also needs MIN_HOST
     // 0.1.4; prove old clients still receive the old shape from the new guest.
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "proves old clients still receive the old response shape"
+    )]
     let legacy = client
         .stat(StatRequest {
             path: file_path.display().to_string(),
@@ -56,7 +59,10 @@ async fn bridge_guest_stat_returns_file_metadata() {
         (stat.owner_uid, stat.owner_gid)
     );
 
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "proves old clients still receive the old response shape"
+    )]
     let mut legacy_list = client
         .list(ListRequest {
             path: temp_dir.path().display().to_string(),

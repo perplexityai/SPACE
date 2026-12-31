@@ -57,7 +57,10 @@ async fn insert_disk_snapshot(
 /// As [`insert_disk_snapshot`], with the `snapshots.id` chosen by the caller.
 /// Only the tiebreak assertion needs that: it seeds two rows at one timestamp
 /// and has to know which id is the larger.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a test helper takes one argument per column it sets"
+)]
 async fn insert_disk_snapshot_with_id(
     pool: &PgPool,
     sandbox_id: SandboxId,

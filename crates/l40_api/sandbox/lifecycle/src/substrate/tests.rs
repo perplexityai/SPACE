@@ -692,7 +692,10 @@ async fn node_drain_capability_matches_set_node_schedulability() {
         .acquire_timeout(std::time::Duration::from_millis(1))
         .connect_lazy("postgres://postgres@127.0.0.1:1/postgres")
         .expect("lazy pool should parse");
-    #[cfg_attr(not(feature = "kubernetes"), allow(unused_mut))]
+    #[cfg_attr(
+        not(feature = "kubernetes"),
+        allow(unused_mut, reason = "only a `kubernetes` build changes the binding")
+    )]
     let mut substrates = vec![Substrate::from_direct(direct::DirectSubstrate::new(
         pool.clone(),
     ))];
@@ -734,7 +737,10 @@ async fn node_addressing_names_the_field_endpoint_resolution_reads() {
         .expect("lazy pool should parse");
     let stored_endpoint = "192.0.2.10:50051";
     let k8s_node_name = "node-a";
-    #[cfg_attr(not(feature = "kubernetes"), allow(unused_mut))]
+    #[cfg_attr(
+        not(feature = "kubernetes"),
+        allow(unused_mut, reason = "only a `kubernetes` build changes the binding")
+    )]
     let mut cases = vec![(
         Substrate::from_direct(direct::DirectSubstrate::new(pool.clone())),
         NodeManagedBy::Space,

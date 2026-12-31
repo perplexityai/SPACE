@@ -745,10 +745,30 @@ async fn sweep_respects_limit_across_expired_and_ended_branches() -> TestResult 
     // Excluding expired_candidates from ended_candidates ensures limit 3
     // deletes 3 distinct rows rather than returning a short 2-row batch.
     let rows = [
-        ("proc_00000000-0000-7000-8000-000000000021", "revoked", true, 4_i64),
-        ("proc_00000000-0000-7000-8000-000000000022", "revoked", true, 3_i64),
-        ("proc_00000000-0000-7000-8000-000000000023", "revoked", false, 2_i64),
-        ("proc_00000000-0000-7000-8000-000000000024", "revoked", false, 1_i64),
+        (
+            "proc_00000000-0000-7000-8000-000000000021",
+            "revoked",
+            true,
+            4_i64,
+        ),
+        (
+            "proc_00000000-0000-7000-8000-000000000022",
+            "revoked",
+            true,
+            3_i64,
+        ),
+        (
+            "proc_00000000-0000-7000-8000-000000000023",
+            "revoked",
+            false,
+            2_i64,
+        ),
+        (
+            "proc_00000000-0000-7000-8000-000000000024",
+            "revoked",
+            false,
+            1_i64,
+        ),
     ];
     for (session_id, state, expired, updated_hours_ago) in rows {
         sqlx::query(sql!(

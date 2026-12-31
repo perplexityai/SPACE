@@ -1071,6 +1071,17 @@ so a new table is declared by its owner before its migration lands (see
   member paths of `[crate_names]` baseline entries. `scripts/move_crates.py`
   does this, and rewrites every other reference, from a reviewed mapping.
 
+## Lint suppressions
+
+`lint_suppressions` keeps every `allow` and `expect` explained, and keeps production code from gaining new ones.
+
+- `reason`: each suppression in a member's Rust files has a non-empty `reason`, including in tests, macro bodies, `cfg_attr` and code no build compiles, which `clippy::allow_attributes_without_reason` cannot see.
+- `no_crossing`, `no_new_entries`, `stale_entries`: a suppression in production code needs an entry in `[lint_suppressions]` of `architecture-baseline.toml` naming its file, item and lints; a second identical one is `#2`. The list only shrinks: `--write-baseline=lint_suppressions` drops stale entries and adds none. The owner and expiry date of the listed exceptions are in `ARCHITECTURE.toml`; nothing fails when the date passes.
+- `lints_opt_in`: each member manifest has `lints.workspace = true`, and no member `BUILD.bazel` declares a target with a plain `rules_rust` rule.
+
+Test files, `#[cfg(test)]` items, items behind a `test-*` feature, `test_support` packages and the wrappers of generated code need only the reason.
+A test-only module declared in another file (`#[cfg(test)] mod test_support;`) is read as production code unless its path is a test path.
+
 ## Test features
 
 `test_features` keeps test-only features out of release binaries. Running

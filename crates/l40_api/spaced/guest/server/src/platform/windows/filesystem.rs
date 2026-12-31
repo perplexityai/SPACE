@@ -309,7 +309,7 @@ fn write_file(path: &Path, data: &[u8], append: bool) -> io::Result<()> {
     result
 }
 #[tonic::async_trait]
-#[allow(deprecated)]
+#[allow(deprecated, reason = "old hosts still call the deprecated List")]
 impl filesystem_server::Filesystem for Filesystem {
     type ListStream = Stream<LegacyDirEntry>;
     type ListInfoStream = Stream<FileInfo>;

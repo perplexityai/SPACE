@@ -45,7 +45,10 @@ impl ArtifactId {
     /// then supplies to Volume Manager. No `Default`: a randomly-minted
     /// id is not a meaningful zero value, matching the `OrgId`/`SandboxId`
     /// newtype convention.
-    #[allow(clippy::new_without_default)]
+    #[allow(
+        clippy::new_without_default,
+        reason = "each call mints a new id, so there is no default value"
+    )]
     pub fn new() -> Self {
         Self(Uuid::now_v7())
     }

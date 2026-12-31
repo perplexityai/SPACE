@@ -486,7 +486,10 @@ impl KubernetesSubstrate {
     /// through here so the counter sees every attempt, including the ones
     /// that return before any placement sample is emitted.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per fact the redrive is fenced on"
+    )]
     pub(crate) async fn redrive_unschedulable_restore_cross_node_recorded(
         &self,
         path: crate::metrics::sandbox::restore::RedrivePath,
@@ -765,7 +768,10 @@ impl KubernetesSubstrate {
     ///
     /// If a concurrent re-drive wins the same-name re-POST with 409,
     /// `resolve_redrive_409` steps aside and retains the winner's pod.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per fact the redrive is fenced on"
+    )]
     async fn redrive_unschedulable_restore_cross_node(
         &self,
         sandbox: &Sandbox,

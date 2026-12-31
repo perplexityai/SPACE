@@ -173,7 +173,10 @@ pub(super) fn retention_candidate(
 /// The capture's locks admit it as a producer
 /// ([`Producer::ScheduledDiskSnapshot`]): on a sealed node, a sandbox that no
 /// longer has a VM is refused, and the tick fails with nothing captured.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per collaborator of the scheduler tick"
+)]
 pub(super) async fn prune_and_capture<T>(
     node_client: &mut NodeManagerGrpcClient,
     ctx: &CheckpointContext,

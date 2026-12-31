@@ -1399,7 +1399,10 @@ impl ExecutionRoutabilityCheck {
 
 /// Each substrate and this trait follow the contract in
 /// `crates/l40_api/api/src/controllers/substrate/AGENTS.md`.
-#[allow(async_fn_in_trait)]
+#[allow(
+    async_fn_in_trait,
+    reason = "implementors and callers are in this workspace, and none needs a bound on the future"
+)]
 pub trait SubstrateAdapter: Send + Sync {
     /// Stable label written to control-plane metadata for this substrate.
     ///

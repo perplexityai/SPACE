@@ -741,7 +741,10 @@ impl NodeManagerService {
                         sandbox_id,
                         ..Default::default()
                     });
-                    #[allow(deprecated)]
+                    #[allow(
+                        deprecated,
+                        reason = "older peers still read the deprecated capability"
+                    )]
                     response.metadata_mut().insert(
                         pplx_space_node_mgr_client::execution_fence::EXECUTION_AUTHORITY_CAPABILITY,
                         tonic::metadata::MetadataValue::from_static("1"),

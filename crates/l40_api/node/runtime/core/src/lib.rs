@@ -36,6 +36,10 @@ pub mod volume_file;
 pub mod volume_slot;
 
 pub mod proto {
+    #![allow(
+        clippy::allow_attributes_without_reason,
+        reason = "tonic and prost emit bare allows"
+    )]
     tonic::include_proto!("space.node.runtime.v1");
 }
 

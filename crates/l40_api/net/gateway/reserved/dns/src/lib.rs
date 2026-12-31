@@ -825,7 +825,10 @@ fn response_message(request: &GuestRequest, code: ResponseCode) -> Message {
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::unwrap_used)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "a test fake: a poisoned lock or bad fixture fails the test"
+)]
 pub mod test_support;
 #[cfg(test)]
 mod tests;

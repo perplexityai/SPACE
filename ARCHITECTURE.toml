@@ -1107,3 +1107,25 @@ mode = "required"
 # (Test features).
 [rules.test_features.normal_edges]    # no test-only feature on a normal or build dependency
 mode = "required"
+
+# Every #[allow] and #[expect] says why, and production code gains none. A
+# listed suppression is an exception: fix it and remove its entry.
+[rules.lint_suppressions]
+test_support = ["crates/test_support/**"]
+owner = "SPACE maintainers"
+expires = "2027-03-31"
+
+[rules.lint_suppressions.reason]
+mode = "required"
+
+[rules.lint_suppressions.lints_opt_in]
+mode = "required"
+
+[rules.lint_suppressions.no_crossing]
+mode = "required"
+
+[rules.lint_suppressions.no_new_entries]
+mode = "required"
+
+[rules.lint_suppressions.stale_entries]
+mode = "required"

@@ -47,12 +47,18 @@ pub(super) const STUCK_FAILURE_THRESHOLD: u32 = 10;
 
 /// Injectable monotonic clock so backoff and stuck-alert behavior can be
 /// tested deterministically without real sleeps.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 pub(super) trait AttemptDiskSweepClock: Send + Sync {
     fn now(&self) -> Instant;
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 #[derive(Debug, Default)]
 pub(super) struct MonotonicClock;
 
@@ -63,7 +69,10 @@ impl AttemptDiskSweepClock for MonotonicClock {
 }
 
 /// Outcome of [`AttemptDiskSweepQueue::enqueue`].
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum EnqueueOutcome {
     Enqueued,
@@ -72,7 +81,10 @@ pub(super) enum EnqueueOutcome {
 }
 
 /// Outcome of [`AttemptDiskSweepQueue::record_failure`].
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FailureOutcome {
     /// Failure recorded for a tracked sandbox. `entered_stuck` is `true` only
@@ -95,7 +107,10 @@ pub(super) enum FailureOutcome {
 ///
 /// Generation ids are queue-local and valid only for the
 /// [`AttemptDiskSweepQueue`] instance that issued them.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct DrainLeaseId(u64);
 
@@ -124,7 +139,10 @@ struct ActiveBatch {
 /// The caller must bound batch processing time and drop this lease on
 /// cancellation. There is intentionally no timeout-based release: a forgotten
 /// or leaked lease starves subsequent drains until it is dropped.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 #[derive(Debug)]
 pub(super) struct DrainLease {
     id: DrainLeaseId,
@@ -132,7 +150,10 @@ pub(super) struct DrainLease {
     active_batch: Option<Arc<Mutex<ActiveBatch>>>,
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 impl DrainLease {
     fn empty() -> Self {
         Self {
@@ -191,7 +212,10 @@ pub(super) fn backoff_for_failures(consecutive_failures: u32) -> Duration {
 ///
 /// Invariant: `order` and `entries` contain the exact same set of `SandboxId`s
 /// with no duplicates in `order`.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 #[derive(Debug)]
 pub(super) struct AttemptDiskSweepQueue {
     capacity: usize,
@@ -207,7 +231,10 @@ impl Default for AttemptDiskSweepQueue {
     }
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 impl AttemptDiskSweepQueue {
     pub(super) fn new() -> Self {
         Self::with_limits(QUEUE_CAPACITY, DRAIN_CAP_PER_TICK)

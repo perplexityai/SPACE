@@ -53,6 +53,25 @@ pub struct RulesConfig {
     /// `[rules.test_features]`; the rule checks nothing when absent.
     #[serde(default)]
     pub test_features: Option<TestFeaturesConfig>,
+    /// `[rules.lint_suppressions]`; the rule checks nothing when absent.
+    #[serde(default)]
+    pub lint_suppressions: Option<LintSuppressionsConfig>,
+}
+
+/// `[rules.lint_suppressions]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LintSuppressionsConfig {
+    /// Packages that only tests build.
+    pub test_support: PathGlobs,
+    /// Who answers for the listed exceptions, and until when.
+    pub owner: String,
+    pub expires: String,
+    pub reason: BehaviourConfig,
+    pub lints_opt_in: BehaviourConfig,
+    pub no_crossing: BehaviourConfig,
+    pub no_new_entries: BehaviourConfig,
+    pub stale_entries: BehaviourConfig,
 }
 
 /// One named instance of `pattern_ratchet`.
@@ -348,6 +367,8 @@ pub struct BasePolicies {
     pub layers: BasePolicy<LayersPolicy>,
     /// The instances `[rules.pattern_ratchet]` configures, by name.
     pub pattern_ratchet: BasePolicy<BTreeSet<String>>,
+    /// The rules that list violations by identity which the copy configures.
+    pub identity_rules: BasePolicy<BTreeSet<String>>,
 }
 
 /// One rule's table of the base branch's copy: `Ok(None)` when the copy has
@@ -370,6 +391,7 @@ impl BaseArchitecture {
             crate_names: CrateNamesPolicy::parse(&text).map_err(unusable),
             layers: LayersPolicy::parse(&text).map_err(unusable),
             pattern_ratchet: pattern_ratchet_instances(&text).map_err(unusable),
+            identity_rules: configured_rules(&text).map_err(unusable),
         })))
     }
 }
@@ -391,6 +413,15 @@ fn pattern_ratchet_instances(text: &str) -> Result<Option<BTreeSet<String>>, tom
         .rules
         .pattern_ratchet
         .map(|instances| instances.into_keys().collect()))
+}
+
+/// The names of the `[rules.<name>]` tables of `text`.
+fn configured_rules(text: &str) -> Result<Option<BTreeSet<String>>, toml::de::Error> {
+    let file: toml::Table = toml::from_str(text)?;
+    Ok(file
+        .get("rules")
+        .and_then(toml::Value::as_table)
+        .map(|rules| rules.keys().cloned().collect()))
 }
 
 /// `flatten` and `untagged` would lose the spans, so each behaviour is a

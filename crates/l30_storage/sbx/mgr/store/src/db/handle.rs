@@ -147,7 +147,10 @@ impl Connection {
 
     /// An empty in-memory database, without the schema.
     #[cfg(any(test, feature = "test-support"))]
-    #[allow(clippy::expect_used)]
+    #[allow(
+        clippy::expect_used,
+        reason = "an in-memory database that does not open is a broken test setup"
+    )]
     pub fn open_in_memory() -> Self {
         Self(rusqlite::Connection::open_in_memory().expect("open an in-memory SQLite database"))
     }

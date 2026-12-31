@@ -41,7 +41,10 @@ async fn node_registry_delete_follows_the_running_substrate() -> TestResult {
     let direct = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     assert_eq!(direct.sandbox_controller.managed_by(), "space");
 
-    #[cfg_attr(not(feature = "kubernetes"), allow(unused_mut))]
+    #[cfg_attr(
+        not(feature = "kubernetes"),
+        allow(unused_mut, reason = "only a `kubernetes` build changes the binding")
+    )]
     let mut cases = vec![(direct, StatusCode::NOT_FOUND, "Node not found")];
     #[cfg(feature = "kubernetes")]
     {

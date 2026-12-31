@@ -79,5 +79,8 @@ impl NodeManagerConnector {
 }
 
 #[cfg(feature = "test-support")]
-#[allow(clippy::unwrap_used)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "a test fake: a poisoned lock or bad fixture fails the test"
+)]
 pub mod fake;

@@ -196,7 +196,10 @@ async fn relay(
     if fault == Fault::Reset {
         // Dropping the client's socket resets it rather than closing it. A
         // zero linger discards unsent data on drop, so it never blocks.
-        #[allow(deprecated)]
+        #[allow(
+            deprecated,
+            reason = "zero linger discards unsent data on drop, so it never blocks"
+        )]
         client.set_linger(Some(Duration::ZERO)).unwrap();
     }
     let faulty = || number < faulty_below.load(Ordering::SeqCst);

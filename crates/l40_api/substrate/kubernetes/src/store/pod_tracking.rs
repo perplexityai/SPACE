@@ -1120,7 +1120,10 @@ impl K8sStore {
             .ok_or(C::ExecutionChanged))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per fact the update is fenced on"
+    )]
     async fn finish_execution_and_clear_pod_tracking_if_generation(
         &self,
         sandbox_id: SandboxId,

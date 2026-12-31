@@ -70,9 +70,21 @@ fn config() -> ArchitectureConfig {
     .map(|behaviour| format!("[rules.layers.{behaviour}]\nmode = \"advisory\"\n"))
     .chain(["[rules.layers.storage]\ndrivers = [\"sqlx\"]\n".to_owned()])
     .collect();
+    let suppressions: String = [
+        "reason",
+        "lints_opt_in",
+        "no_crossing",
+        "no_new_entries",
+        "stale_entries",
+    ]
+    .iter()
+    .map(|behaviour| format!("[rules.lint_suppressions.{behaviour}]\nmode = \"advisory\"\n"))
+    .collect();
     let text = format!(
         "{}{}\
-         [rules.crate_names]\nbanned_tokens = [\"common\"]\nallow = []\n{crate_names}{layers}",
+         [rules.crate_names]\nbanned_tokens = [\"common\"]\nallow = []\n{crate_names}{layers}\
+         [rules.lint_suppressions]\ntest_support = []\nowner = \"o\"\nexpires = \"2027-03-31\"\n\
+         {suppressions}",
         instance("alpha"),
         instance("beta"),
     );
@@ -100,6 +112,9 @@ fn every_configured_table_is_read_from_a_base_copy() {
         .enumerate()
         .map(|(cap, table)| match layers_check(table) {
             Some(_) => format!("[{table}]\nfrom = [\"{table}\"]\n"),
+            None if table == LintSuppressions::NAME => {
+                format!("[{table}]\n\"{table}.rs\" = [\"{table}\"]\n")
+            }
             None => format!("[{table}]\n\"{table}.rs\" = {cap}\n"),
         })
         .collect();
@@ -122,6 +137,11 @@ fn every_configured_table_is_read_from_a_base_copy() {
                 _ => None,
             };
             assert_eq!(found, Some(&edges), "{table}");
+            continue;
+        }
+        if table == LintSuppressions::NAME {
+            let listed = BTreeMap::from([(format!("{table}.rs"), BTreeSet::from([table.clone()]))]);
+            assert_eq!(base.identities(table).ok(), Some(Some(&listed)), "{table}");
             continue;
         }
         let entries = base.table(table).ok();

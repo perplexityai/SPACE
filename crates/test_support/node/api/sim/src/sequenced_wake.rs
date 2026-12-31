@@ -5,7 +5,10 @@
 //! fail with one status instead.
 
 // Test double: a poisoned lock means a test already panicked.
-#![allow(clippy::unwrap_used)]
+#![allow(
+    clippy::unwrap_used,
+    reason = "a test double: a poisoned lock means a test already panicked"
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
