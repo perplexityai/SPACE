@@ -647,14 +647,34 @@ impl UdpDatagramRoute {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UdpDatagramDecision {
+    Allow,
+    Deny,
+    /// The policy admitted it, but the upstream proxy carries only TCP, so it
+    /// was dropped. Kept apart from `deny` so a proxy-only uplink that breaks
+    /// guest UDP is visible without debug logs.
+    UpstreamProxyRefused,
+}
+
+impl UdpDatagramDecision {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::UpstreamProxyRefused => "upstream_proxy_refused",
+        }
+    }
+}
+
 /// One UDP datagram evaluated against a ready network policy.
-pub fn udp_datagram(route: UdpDatagramRoute, admitted: bool) {
+pub fn udp_datagram(route: UdpDatagramRoute, decision: UdpDatagramDecision) {
     counter(
         "gateway.udp.datagram",
         1,
         &[
             tag("route", route.as_str()),
-            tag("decision", if admitted { "allow" } else { "deny" }),
+            tag("decision", decision.as_str()),
         ],
     );
 }

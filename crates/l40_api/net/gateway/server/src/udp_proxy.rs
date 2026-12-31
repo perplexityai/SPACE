@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::metrics::{DnsAttributionCacheObservationSource, UdpDatagramRoute};
+use crate::metrics::{DnsAttributionCacheObservationSource, UdpDatagramDecision, UdpDatagramRoute};
 use lru::LruCache;
 use pplx_space_net_common::{EgressDecision, NetworkPolicyV1};
 use pplx_space_net_gateway_client::OUTBOUND_MARK;
@@ -697,7 +697,16 @@ impl UdpProxy {
         let refused_by_upstream_proxy = decision.is_allowed()
             && reserved.is_none()
             && UpstreamProxy::refuses_udp(self.upstream_proxy, flow.orig_dst);
-        crate::metrics::udp_datagram(route, decision.is_allowed() && !refused_by_upstream_proxy);
+        crate::metrics::udp_datagram(
+            route,
+            if refused_by_upstream_proxy {
+                UdpDatagramDecision::UpstreamProxyRefused
+            } else if decision.is_allowed() {
+                UdpDatagramDecision::Allow
+            } else {
+                UdpDatagramDecision::Deny
+            },
+        );
         if refused_by_upstream_proxy {
             debug!(
                 sandbox_id = self.sandbox_id,
