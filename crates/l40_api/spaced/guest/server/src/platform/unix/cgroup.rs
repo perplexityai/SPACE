@@ -110,7 +110,10 @@ pub(crate) struct SetupReport {
     /// systemd once telemetry is up (it would reset direct writes on reload).
     #[cfg_attr(
         not(target_os = "linux"),
-        expect(dead_code, reason = "Linux-only persistence")
+        expect(
+            dead_code,
+            reason = "only the Linux guest persists cgroups from `unit_properties`"
+        )
     )]
     unit_properties: Vec<(&'static str, Vec<String>)>,
 }

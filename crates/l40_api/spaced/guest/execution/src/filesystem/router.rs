@@ -637,12 +637,18 @@ impl FilesystemHandle {
         execution: FilesystemExecutionMode,
         #[cfg_attr(
             not(target_os = "linux"),
-            expect(unused_variables, reason = "Linux-only workers")
+            expect(
+                unused_variables,
+                reason = "only the Linux workers read `worker_executable`"
+            )
         )]
         worker_executable: Option<crate::WorkerExecutable>,
         #[cfg_attr(
             not(target_os = "linux"),
-            expect(unused_variables, reason = "Linux-only workers")
+            expect(
+                unused_variables,
+                reason = "only the Linux workers read `identity_policy`"
+            )
         )]
         identity_policy: crate::IdentityPolicy,
         default_user: GuestUserName,
@@ -650,7 +656,10 @@ impl FilesystemHandle {
         cancellation_grace: std::time::Duration,
         #[cfg_attr(
             not(target_os = "linux"),
-            expect(unused_variables, reason = "Linux-only workers")
+            expect(
+                unused_variables,
+                reason = "only the Linux workers read `guest_cgroups`"
+            )
         )]
         guest_cgroups: Option<Arc<crate::ExecutionCgroups>>,
     ) -> Result<Self, crate::CreateExecutionServiceError> {

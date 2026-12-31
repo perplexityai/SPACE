@@ -13,8 +13,6 @@
 //! which are compared with a signed result, have one type. Nothing here talks
 //! to the kernel: the crate holds declarations and one pure function.
 
-#![allow(non_camel_case_types, reason = "the structs keep the C header's names")]
-
 // Control commands as plain opcodes, the older form.
 pub const UBLK_CMD_GET_QUEUE_AFFINITY: u32 = 0x01;
 pub const UBLK_CMD_GET_DEV_INFO: u32 = 0x02;

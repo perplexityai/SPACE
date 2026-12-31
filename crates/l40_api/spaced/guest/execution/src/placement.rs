@@ -17,7 +17,7 @@ pub struct ExecutionCgroups {
     /// The same, for `filesystem/cgroup.procs` (identity workers are Linux-only).
     #[cfg_attr(
         not(target_os = "linux"),
-        expect(dead_code, reason = "Linux-only workers")
+        expect(dead_code, reason = "only the Linux workers read `filesystem_procs`")
     )]
     filesystem_procs: Arc<File>,
 }

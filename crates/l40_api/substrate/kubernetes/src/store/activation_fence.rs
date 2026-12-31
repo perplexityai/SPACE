@@ -410,10 +410,6 @@ impl K8sStore {
     /// lifecycle and the earlier attempt, `left_by`, are checked under the
     /// sandbox's row lock with the assignment, so a start that moved the
     /// sandbox or claimed the execution meanwhile keeps it.
-    #[allow(
-        dead_code,
-        reason = "wired by the stay-stopped runtime upgrade adapter"
-    )]
     pub(crate) async fn take_over_stopped_runtime_upgrade(
         &self,
         sandbox_id: SandboxId,
@@ -1022,9 +1018,5 @@ enum AssignmentGuard {
     /// earlier runtime upgrade left, so a start that moved the sandbox or
     /// claimed the execution meanwhile keeps it, as does an evacuation that
     /// took the execution over. Each refusal is a retryable `Unavailable`.
-    #[allow(
-        dead_code,
-        reason = "wired by the stay-stopped runtime upgrade adapter"
-    )]
     StoppedLeftBy(SandboxActivationAttemptId),
 }

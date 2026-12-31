@@ -1473,7 +1473,7 @@ pub trait VolumeSteps: Send {
     /// attachment, the save is taken.
     #[expect(
         clippy::too_many_arguments,
-        reason = "one argument for each fact of the save"
+        reason = "the writer's node, VM run and claim, the layer built on, the new layer and its optional bucket and merged layers"
     )]
     fn save_layer<'a>(
         &'a mut self,
@@ -1544,7 +1544,7 @@ pub trait VolumeSteps: Send {
     /// [`Refusal::LayerConflict`].
     #[expect(
         clippy::too_many_arguments,
-        reason = "one argument for each fact of the save"
+        reason = "the sandbox, node and VM run that wrote the state, its artifact and origin, the saved volumes and the bucket"
     )]
     fn record_saved_state<'a>(
         &'a mut self,

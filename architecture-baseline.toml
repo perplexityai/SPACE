@@ -127,9 +127,6 @@ pplx-space-node-runtime-core = "crates/l40_api/node/runtime/core"
   "end_device: expect(clippy::too_many_arguments)",
   "give_up_device: expect(clippy::too_many_arguments)",
 ]
-"crates/l10_foundation/ublk/uapi/src/lib.rs" = [
-  "#!: allow(non_camel_case_types)",
-]
 "crates/l10_foundation/upload/writer/src/lib.rs" = [
   "impl UploadBufferPool::new: expect(clippy::new_without_default)",
 ]
@@ -256,13 +253,6 @@ pplx-space-node-runtime-core = "crates/l40_api/node/runtime/core"
   "impl AttemptDiskState::from_wire: allow(dead_code)",
   "inspect_attempt_disk: allow(dead_code)",
 ]
-"crates/l40_api/sbx/mgr/server/src/metrics/sandbox/worker/inventory.rs" = [
-  "AttemptDiskSweepOutcome: allow(dead_code)",
-  "AttemptDiskSweepReason: allow(dead_code)",
-  "attempt_disk_sweep: allow(dead_code)",
-  "attempt_disk_sweep_queue_overflow: allow(dead_code)",
-  "attempt_disk_sweep_stuck: allow(dead_code)",
-]
 "crates/l40_api/sbx/mgr/server/src/run.rs" = [
   "impl ActiveResponseStreams::register: allow(clippy::expect_used)",
   "impl ActiveResponseStreams::snapshot: allow(clippy::expect_used)",
@@ -336,9 +326,6 @@ pplx-space-node-runtime-core = "crates/l40_api/node/runtime/core"
   "relaunch_netgtw: allow(clippy::too_many_arguments)",
   "sidecar_loop: expect(clippy::too_many_arguments)",
 ]
-"crates/l40_api/spaced/guest/execution/src/filesystem/compat.rs" = [
-  "#!: allow(deprecated)",
-]
 "crates/l40_api/spaced/guest/execution/src/filesystem/router.rs" = [
   "impl FilesystemHandle::guest_cgroups: expect(unused_variables)",
   "impl FilesystemHandle::identity_policy: expect(unused_variables)",
@@ -387,22 +374,11 @@ pplx-space-node-runtime-core = "crates/l40_api/node/runtime/core"
 "crates/l40_api/substrate/kubernetes/src/runtime_upgrade.rs" = [
   "impl KubernetesSubstrate::cleanup_pre_pod_restore_failure: expect(clippy::too_many_arguments)",
 ]
-"crates/l40_api/substrate/kubernetes/src/store/activation_fence.rs" = [
-  "AssignmentGuard::StoppedLeftBy: allow(dead_code)",
-  "impl K8sStore::take_over_stopped_runtime_upgrade: allow(dead_code)",
-]
 "crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs" = [
   "impl K8sStore::write_tracked_pod_in: allow(clippy::too_many_arguments)",
 ]
 "crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs" = [
   "impl K8sStore::finish_execution_and_clear_pod_tracking_if_generation: allow(clippy::too_many_arguments)",
-  "impl K8sStore::retire_stopped_upgrade_execution: allow(dead_code)",
-]
-"crates/l40_api/substrate/kubernetes/src/store/restore_source.rs" = [
-  "impl K8sStore::disk_pin_node_name: allow(dead_code)",
-]
-"crates/l40_api/substrate/kubernetes/src/store/runtime_upgrade.rs" = [
-  "impl K8sStore::published_stopped_under: allow(dead_code)",
 ]
 "crates/l40_api/substrate/kubernetes/src/test_fixtures.rs" = [
   "pooled_adoption::impl PooledInputs::new: allow(clippy::new_without_default)",

@@ -172,12 +172,12 @@ mod process;
 
 #[allow(
     unused_imports,
-    reason = "re-exported for the platforms and features that use it"
+    reason = "helper glob for the sibling modules and tests that `use super::*`; a build that names none of them would warn"
 )]
 use filesystem::*;
 #[allow(
     unused_imports,
-    reason = "re-exported for the platforms and features that use it"
+    reason = "helper glob for the sibling modules and tests that `use super::*`; a build that names none of them would warn"
 )]
 use process::*;
 

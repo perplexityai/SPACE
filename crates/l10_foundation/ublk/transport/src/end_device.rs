@@ -175,7 +175,7 @@ const PAUSE: Duration = Duration::from_millis(20);
 /// until the machine restarts, unless it is dead.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each one is another fact of the caller"
+    reason = "the ring, the device's write file, claim directory, id, owner and server, the hook run before the stop, and the time limit"
 )]
 pub async fn end_device<R: UringCmdRing>(
     ring: R,
@@ -257,7 +257,7 @@ pub async fn end_device_after_stop<R: UringCmdRing>(
 /// [`end_device`], [`DeviceEnd::Stuck`] too.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each one is another fact of the caller"
+    reason = "the same inputs as end_device: the ring, the device's identity, the hook run before the stop, and the time limit"
 )]
 pub async fn give_up_device<R: UringCmdRing>(
     ring: R,

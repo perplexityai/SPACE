@@ -203,10 +203,6 @@ impl K8sStore {
     /// The Kubernetes node registered for the node the placement record says
     /// holds the stopped sandbox's disk, with no fallback to execution history
     /// ([`restore_source::disk_pin_node_name`]).
-    #[allow(
-        dead_code,
-        reason = "wired by the stay-stopped runtime upgrade adapter"
-    )]
     pub(crate) async fn disk_pin_node_name(
         &self,
         sandbox_id: SandboxId,

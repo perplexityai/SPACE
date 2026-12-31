@@ -115,10 +115,6 @@ impl K8sStore {
     /// `environment`: a stopped sandbox's runtime upgrade to it has finished
     /// and its result is recorded. A boot publishes the sandbox started, and
     /// a rollback keeps the environment it left.
-    #[allow(
-        dead_code,
-        reason = "wired by the stay-stopped runtime upgrade adapter"
-    )]
     pub(crate) async fn published_stopped_under(
         &self,
         sandbox_id: SandboxId,
