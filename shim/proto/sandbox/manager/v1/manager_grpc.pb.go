@@ -256,11 +256,16 @@ type SandboxManagerClient interface {
 	// and after each lock they wait on, with the node execution of the row the
 	// Wake decided from, and so do the resume write and the claim of a start or
 	// restore. The Wake also compares the row again after it adopts the route,
-	// or when that adoption is refused for a reason other than the pod. When one
-	// of these finds the row moving, the Wake waits again. When it finds the row
-	// settled in a state other than the one expected, or on another node
-	// execution, nothing is claimed and the Wake decides again from that row; a
-	// non-blocking call answers WAKE_TRANSITION_WAIT in both cases. The resume
+	// or when a transition or cleanup that owns the row refuses that adoption;
+	// an adoption refused for any other reason is answered as it is. On a
+	// STARTED sandbox these compare the state and the pod_uid, not the node
+	// execution. When one of these finds the row moving, the Wake waits again.
+	// When it finds the row settled in a state other than the one expected, or
+	// on another node execution where that is compared, nothing is claimed and
+	// the Wake decides again from that row; a non-blocking call answers
+	// WAKE_TRANSITION_WAIT in both cases. Before a start or restore claims the
+	// row, the route's generation and open claim are checked again, and so is
+	// the wake policy of a blocking call with implicit_wake_source. The resume
 	// write, the network policy record before a resume, the activity timer write
 	// and the adoption write each compare the pod_uid again in their own
 	// transaction or under the same database guard, and route adoption compares
@@ -1569,11 +1574,16 @@ type SandboxManagerServer interface {
 	// and after each lock they wait on, with the node execution of the row the
 	// Wake decided from, and so do the resume write and the claim of a start or
 	// restore. The Wake also compares the row again after it adopts the route,
-	// or when that adoption is refused for a reason other than the pod. When one
-	// of these finds the row moving, the Wake waits again. When it finds the row
-	// settled in a state other than the one expected, or on another node
-	// execution, nothing is claimed and the Wake decides again from that row; a
-	// non-blocking call answers WAKE_TRANSITION_WAIT in both cases. The resume
+	// or when a transition or cleanup that owns the row refuses that adoption;
+	// an adoption refused for any other reason is answered as it is. On a
+	// STARTED sandbox these compare the state and the pod_uid, not the node
+	// execution. When one of these finds the row moving, the Wake waits again.
+	// When it finds the row settled in a state other than the one expected, or
+	// on another node execution where that is compared, nothing is claimed and
+	// the Wake decides again from that row; a non-blocking call answers
+	// WAKE_TRANSITION_WAIT in both cases. Before a start or restore claims the
+	// row, the route's generation and open claim are checked again, and so is
+	// the wake policy of a blocking call with implicit_wake_source. The resume
 	// write, the network policy record before a resume, the activity timer write
 	// and the adoption write each compare the pod_uid again in their own
 	// transaction or under the same database guard, and route adoption compares

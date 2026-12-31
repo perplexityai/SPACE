@@ -862,7 +862,12 @@ impl SandboxManagerService {
         )
         .await?;
         if let Some(guarded_pod) = guarded_pod {
-            guarded_pod.recheck(self, id)?;
+            guarded_pod.recheck_before_claim(
+                self,
+                id,
+                &space_api_route_identity,
+                activation_auto_lifecycle,
+            )?;
         }
         // An in-place restore already asked before staging, so this ask
         // catches a retirement that landed during staging. A warm start asks

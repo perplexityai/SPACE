@@ -154,6 +154,8 @@ pub(super) struct GuardedStartPod {
     pod_uid: pplx_space_k8s_ids::PodUid,
     decided_from: SandboxState,
     node_execution: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    /// The activity of a Wake with `implicit_wake_source`.
+    implicit_activity: Option<super::activation_support::GuestActivityKind>,
     row_changed: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -167,8 +169,19 @@ impl GuardedStartPod {
             pod_uid,
             decided_from,
             node_execution,
+            implicit_activity: None,
             row_changed: Arc::default(),
         }
+    }
+
+    /// Sets the activity whose implicit wake [`Self::recheck_before_claim`]
+    /// compares with the sandbox's wake policy; `None` for an explicit Wake.
+    pub(super) fn for_implicit_wake(
+        mut self,
+        activity: Option<super::activation_support::GuestActivityKind>,
+    ) -> Self {
+        self.implicit_activity = activity;
+        self
     }
 
     pub(super) fn pod_uid(&self) -> &pplx_space_k8s_ids::PodUid {
@@ -261,6 +274,39 @@ impl GuardedStartPod {
                 )))
             }
         }
+    }
+
+    /// [`Self::recheck`] under the activation lock, before a Start or a
+    /// restore claims the row. A start that failed before it reached the node
+    /// leaves the row on the node execution it had, with the route claim and
+    /// the policy that start stored. So the wake policy of an implicit Wake
+    /// and the generation and open claim of `route` are checked again here, as
+    /// the Wake and its Start checked them before the lock, with the same
+    /// answers.
+    pub(super) fn recheck_before_claim(
+        &self,
+        service: &SandboxManagerService,
+        sandbox_id: &str,
+        route: &pplx_space_sandbox_model::SpaceApiRouteIdentity,
+        activation_auto_lifecycle: Option<&pplx_space_auto_lifecycle::AutoLifecyclePolicy>,
+    ) -> Result<(), Status> {
+        let row = self.recheck(service, sandbox_id)?;
+        if self.implicit_activity.is_some()
+            && let Some(refusal) = super::activation::implicit_wake_refusal(
+                &row,
+                activation_auto_lifecycle,
+                self.implicit_activity,
+            )
+        {
+            return Err(refusal);
+        }
+        service
+            .resolve_runtime_activation_identity(
+                &row.id,
+                route.clone(),
+                row.pool_template.is_some(),
+            )
+            .map(drop)
     }
 
     /// Refuses `row` with `Unavailable`, and sets
@@ -2450,6 +2496,11 @@ impl SandboxManagerService {
             start_ctx.route_identity_provenance,
             start_ctx.open_activation_claim_eligible,
         );
+        #[cfg(test)]
+        if let Ok(barrier) = super::activation::CLAIM_BARRIER.try_with(Arc::clone) {
+            barrier.entered.notify_one();
+            let _permit = barrier.release.acquire().await.unwrap();
+        }
         // Serialize the whole activation boundary with cleanup. A cleanup
         // admitted for the previous execution must either finish before this
         // start claims the row, or observe the attached replacement generation
@@ -2463,7 +2514,12 @@ impl SandboxManagerService {
         let activation_fence =
             wait_for_activation_admission(id, activation_lock_owner.lock()).await?;
         if let Err(error) = match &start_ctx.guarded_pod {
-            Some(guarded_pod) => guarded_pod.recheck(self, id).map(drop),
+            Some(guarded_pod) => guarded_pod.recheck_before_claim(
+                self,
+                id,
+                &start_ctx.space_api_route_identity,
+                start_ctx.activation_auto_lifecycle.as_ref(),
+            ),
             None => Ok(()),
         } {
             activation_admission_permit.finish(AdmissionPermitOutcome::Failed);
