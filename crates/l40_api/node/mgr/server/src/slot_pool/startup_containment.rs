@@ -93,6 +93,14 @@ pub(super) fn contain_namespace(namespace: &str) -> Result<bool, PoolOpenError> 
         tracing::error!(%failure, "cannot constrain existing direct inbound reply path");
         error.get_or_insert(failure);
     }
+    if let Err(source) = firewall::ensure_untracked_guest_drop(namespace) {
+        let failure = PoolOpenError::UntrackedGuestDrop {
+            namespace: namespace.into(),
+            source,
+        };
+        tracing::error!(%failure, "cannot add the untracked guest drop");
+        error.get_or_insert(failure);
+    }
     match error {
         Some(error) => Err(error),
         None => Ok(true),

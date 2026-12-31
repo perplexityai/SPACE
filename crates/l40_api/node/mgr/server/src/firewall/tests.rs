@@ -889,6 +889,21 @@ fn udp443_validation_fixture() -> (serde_json::Value, Vec<serde_json::Value>) {
     (chain, packaged)
 }
 
+// Catches an idle namespace from an earlier release taking a new lease without
+// the drop.
+#[test]
+fn reusable_namespace_requires_untracked_guest_drop() {
+    let (mut chain, packaged) = udp443_validation_fixture();
+    validate_untracked_guest_drop(Some(&chain)).unwrap();
+    chain["nftables"].as_array_mut().unwrap().retain(|entry| {
+        entry["rule"]["comment"] != "platform-egress-pre-tproxy-guardrail-ct-invalid-untracked"
+    });
+    validate_untracked_guest_drop(Some(&chain)).unwrap_err();
+    validate_untracked_guest_drop(None).unwrap_err();
+    // The check for a live lease does not require the drop.
+    validate_pre_tproxy_guardrails_chain(&chain, "169.254.0.21", &packaged).unwrap();
+}
+
 #[test]
 fn udp443_guardrail_accepts_live_counters_and_equivalent_ct_state() {
     let (mut chain, packaged) = udp443_validation_fixture();
