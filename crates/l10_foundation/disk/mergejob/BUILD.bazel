@@ -20,7 +20,6 @@ space_rust_library(
     deps = [
         "//crates/l10_foundation/disk/merge:lib",
         "//crates/l10_foundation/metrics/emit:lib",
-        "//crates/l10_foundation/must/finish:lib",
         "@crates//:nix-0.31.3",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
@@ -53,7 +52,6 @@ space_rust_test(
         "//crates/l10_foundation/disk/engine:lib",
         "//crates/l10_foundation/disk/merge:lib",
         "//crates/l10_foundation/metrics/emit:lib",
-        "//crates/l10_foundation/must/finish:lib",
         "@crates//:nix-0.31.3",
         "@crates//:sha2-0.11.0",
         "@crates//:tempfile-3.27.0",
