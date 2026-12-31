@@ -65,8 +65,8 @@ async fn a_silent_first_server_leaves_time_for_the_next() {
 }
 
 // A server that truncates its UDP answer and then does not answer over TCP
-// must leave time for the next server: its UDP and TCP exchanges together
-// stay within its share of the pool's single attempt deadline.
+// must leave time for the next server within the pool's single attempt
+// deadline.
 #[tokio::test]
 async fn a_server_that_stalls_after_truncating_leaves_time_for_the_next() {
     let stalling = StallingTcpUpstream::start().await;
@@ -79,7 +79,7 @@ async fn a_server_that_stalls_after_truncating_leaves_time_for_the_next() {
         vec![TCP_ANSWER]
     );
     let elapsed = started.elapsed();
-    assert!(elapsed < ATTEMPT_TIMEOUT / 2, "answered after {elapsed:?}");
+    assert!(elapsed < ATTEMPT_TIMEOUT, "answered after {elapsed:?}");
     assert_eq!(stalling.tcp_connections.load(Ordering::SeqCst), 1);
 }
 
@@ -184,6 +184,48 @@ async fn plain_dns_queries_stay_within_the_query_rate() {
     assert!(codes.contains(&ResponseCode::ServFail));
 }
 
+// Hickory dials TCP for each truncated lookup that finds no pooled
+// connection, so a cold burst dials many at once, and a rate refusal makes
+// Hickory give up its connection. Neither may leave the upstream TCP
+// connections held while the server keeps them open, or TCP fallback stays
+// broken for the whole gateway. A refused query reports its reason.
+#[tokio::test]
+async fn truncated_bursts_with_rate_refusals_keep_tcp_fallback_working() {
+    let upstream = PlainDnsUpstream::start().await;
+    let core = plain_dns_core(&[upstream.addr]);
+    let burst = |wave: &'static str, lookups: usize| {
+        join_all((0..lookups).map(|index| {
+            let resolver = if index % 2 == 0 {
+                ReservedResolver::Cloudflare
+            } else {
+                ReservedResolver::Google
+            };
+            response_code(&core, resolver, format!("large-{wave}-{index}.example."))
+        }))
+    };
+
+    let capture = pplx_space_metrics_emit::test_capture::capture_values_guard();
+    let codes = burst("cold", 2 * MAX_CONCURRENT_LOOKUPS).await;
+    let samples = capture.finish();
+    assert!(codes.contains(&ResponseCode::ServFail));
+    assert!(samples.iter().any(|sample| {
+        sample.name == "gateway.reserved_dns.request.duration_ms"
+            && sample
+                .tags
+                .contains(&"reason:upstream_rate_limited".to_owned())
+    }));
+
+    // Each lookup costs two queries, and the rate has refilled.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let codes = burst("warm", 32).await;
+    assert!(
+        codes.iter().all(|code| *code == ResponseCode::NoError),
+        "{codes:?}"
+    );
+    // One connection for each reserved resolver.
+    assert_eq!(upstream.tcp_connections.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn the_query_rate_refills_at_its_rate_up_to_its_burst() {
     let start = Instant::now();
@@ -193,6 +235,21 @@ fn the_query_rate_refills_at_its_rate_up_to_its_burst() {
     assert_eq!(acquired(start), 4);
     assert_eq!(acquired(start + Duration::from_millis(500)), 2);
     assert_eq!(acquired(start + Duration::from_secs(60)), 4);
+}
+
+// Callers read the clock before they take the bucket's lock, so a caller can
+// bring an earlier time than the last refill. It must not credit again.
+#[test]
+fn the_query_rate_does_not_credit_a_time_twice() {
+    let start = Instant::now();
+    let rate = QueryRate::new(4, start);
+    let acquired = |at| (0..8).filter(|_| rate.try_acquire_at(at)).count();
+    let later = start + Duration::from_millis(500);
+
+    assert_eq!(acquired(start), 4);
+    assert_eq!(acquired(later), 2);
+    assert_eq!(acquired(start), 0);
+    assert_eq!(acquired(later), 0);
 }
 
 /// A core whose two reserved resolvers ask `servers` over plain DNS, built as
@@ -331,11 +388,13 @@ impl StallingTcpUpstream {
 }
 
 /// A resolver on one loopback port that answers over UDP, except that it
-/// truncates [`TRUNCATED_ON_UDP`], and answers every question over TCP.
+/// truncates [`TRUNCATED_ON_UDP`] and other names that start with `large`,
+/// and answers every question over TCP. It never closes a TCP connection.
 struct PlainDnsUpstream {
     addr: SocketAddr,
     udp_queries: Arc<AtomicUsize>,
     tcp_queries: Arc<parking_lot::Mutex<Vec<String>>>,
+    tcp_connections: Arc<AtomicUsize>,
 }
 
 impl PlainDnsUpstream {
@@ -354,7 +413,7 @@ impl PlainDnsUpstream {
                 let mut response = Message::from_vec(&buffer[..length])
                     .unwrap()
                     .into_response();
-                if response.queries[0].name.to_ascii() == TRUNCATED_ON_UDP {
+                if response.queries[0].name.to_ascii().starts_with("large") {
                     response.metadata.truncation = true;
                 } else {
                     answer(&mut response, UDP_ANSWER);
@@ -365,9 +424,12 @@ impl PlainDnsUpstream {
             }
         });
         let queries = Arc::clone(&tcp_queries);
+        let tcp_connections = Arc::<AtomicUsize>::default();
+        let accepted = tcp_connections.clone();
         tokio::spawn(async move {
             loop {
                 let mut stream = tcp.accept().await.unwrap().0;
+                accepted.fetch_add(1, Ordering::SeqCst);
                 let queries = Arc::clone(&queries);
                 tokio::spawn(async move {
                     while let Ok(length) = stream.read_u16().await {
@@ -388,6 +450,7 @@ impl PlainDnsUpstream {
             addr,
             udp_queries,
             tcp_queries,
+            tcp_connections,
         }
     }
 }

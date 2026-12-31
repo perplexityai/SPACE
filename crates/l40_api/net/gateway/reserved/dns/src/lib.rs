@@ -55,11 +55,11 @@ pub const MAX_CONCURRENT_LOOKUPS: usize = 64;
 /// counts these (`resource_budget::MAX_RESERVED_DNS_UPSTREAM_UDP_SOCKETS`).
 pub const MAX_UPSTREAM_UDP_SOCKETS: usize = 64;
 /// TCP connections that one gateway holds open to plain-DNS upstreams at
-/// once, for both reserved resolvers together. Hickory keeps one pooled
-/// connection for each server and dials again only after a failure, so the
-/// cap is usually not reached. A dial waits for a free connection within its
-/// connect timeout. These stay in the gateway's descriptor headroom
-/// (`resource_budget::MAX_RESERVED_DNS_UPSTREAM_TCP_CONNECTIONS`).
+/// once, for both reserved resolvers together. Each resolver shares one
+/// connection, or one dial, for each server, so at most 8 are live; the rest
+/// cover failed connections until they close. A dial waits for a free
+/// connection within its connect timeout. Like DNS-over-TLS connections, these
+/// stay in the gateway's descriptor headroom.
 pub const MAX_UPSTREAM_TCP_CONNECTIONS: usize = 16;
 /// The platform guardrail that denies direct guest traffic to a configured
 /// plain-DNS upstream on its DNS port. Guests must use the reserved resolver
@@ -764,7 +764,9 @@ impl QueryRate {
         *tokens = (*tokens
             + now.saturating_duration_since(*refilled_at).as_secs_f64() * self.per_second)
             .min(self.per_second);
-        *refilled_at = now;
+        // A caller reads the clock before it takes the lock, so `now` can be
+        // earlier than the last refill.
+        *refilled_at = (*refilled_at).max(now);
         if *tokens >= 1.0 {
             *tokens -= 1.0;
             true

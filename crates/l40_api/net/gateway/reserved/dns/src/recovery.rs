@@ -30,17 +30,8 @@ impl RecoveringResolver {
         runtime: GatewayRuntimeProvider,
         resolver: ReservedResolver,
     ) -> Result<Self, BuildReservedDnsCoreError> {
-        // A plain-DNS server can use both of its connections in one lookup:
-        // a truncated UDP answer is asked again over TCP.
-        let exchanges = config
-            .name_servers()
-            .iter()
-            .map(|server| server.connections.len())
-            .sum::<usize>()
-            .max(1);
-        let exchanges = u32::try_from(exchanges).unwrap_or(u32::MAX);
-        let provider =
-            LoggingConnectionProvider::new(runtime, resolver, options.timeout / exchanges);
+        let servers = u32::try_from(config.name_servers().len().max(1)).unwrap_or(u32::MAX);
+        let provider = LoggingConnectionProvider::new(runtime, resolver, options.timeout / servers);
         let builder =
             Resolver::builder_with_config(config.clone(), provider.clone()).with_options(options);
         let resolver = crate::metrics::with_reserved_dns_hickory_metrics(|| builder.build())

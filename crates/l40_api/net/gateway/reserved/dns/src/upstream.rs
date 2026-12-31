@@ -37,10 +37,9 @@ use super::{
 pub(super) struct LoggingConnectionProvider {
     runtime: GatewayRuntimeProvider,
     resolver: ReservedResolver,
-    /// The longest exchange on one connection: its part of Hickory's pool
+    /// The longest exchange with one server: its part of Hickory's pool
     /// deadline (`ResolverOpts::timeout`). The pool stops at its deadline, so
     /// a server that takes the whole deadline leaves no time for the next.
-    /// A server's UDP and TCP exchanges together stay within its share.
     exchange_timeout: Duration,
     upstreams: Arc<Mutex<HashMap<UpstreamKey, Arc<Upstream>>>>,
 }
@@ -102,6 +101,19 @@ impl ConnectionProvider for LoggingConnectionProvider {
                 })
             })
             .clone();
+        // A plain-DNS TCP connection holds one of a few permits, and Hickory
+        // dials for each truncated lookup that finds no usable connection, so
+        // a cold burst dials many at once. Share the usable connection, or one
+        // dial, which prunes failed connections before it waits for a permit.
+        if upstream.connector.is_plain_dns_tcp() {
+            return Ok(Box::pin(async move {
+                let exchange = upstream.usable_exchange().await.0?;
+                Ok(LoggingDnsHandle(Arc::new(PooledConnection {
+                    upstream,
+                    exchange: Mutex::new(exchange),
+                })))
+            }));
+        }
         // Hickory asks only when no connection it holds is usable, as after a
         // request failed on each. Dial rather than alias a connection Hickory
         // has given up on.
@@ -129,6 +141,10 @@ struct Connector {
 }
 
 impl Connector {
+    fn is_plain_dns_tcp(&self) -> bool {
+        self.runtime.plain_dns.is_some() && matches!(self.config.protocol, ProtocolConfig::Tcp)
+    }
+
     fn connect(&self) -> Result<BoxFuture<'static, Result<Exchange, NetError>>, NetError> {
         let upstream_addr = self.upstream_addr;
         let log_error = move |error: &NetError| {
@@ -409,8 +425,11 @@ impl DnsHandle for LoggingDnsHandle {
             && !limits.queries.try_acquire()
         {
             // Hickory gives up a connection after any error. Without this, the
-            // replacement Hickory dials would not prune it.
-            self.0.exchange.lock().failed.store(true, Ordering::Release);
+            // replacement Hickory dials would not prune it. A TCP connection is
+            // shared again instead (see `new_connection`), and stays usable.
+            if !connector.is_plain_dns_tcp() {
+                self.0.exchange.lock().failed.store(true, Ordering::Release);
+            }
             return stream::iter([Err(NetError::Message(PLAIN_DNS_RATE_LIMITED))]).boxed();
         }
         let upstream_addr = self.0.upstream.connector.upstream_addr;

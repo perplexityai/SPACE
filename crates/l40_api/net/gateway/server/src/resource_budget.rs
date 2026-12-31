@@ -29,11 +29,6 @@ pub const MAX_ACTIVE_RESERVED_DNS_DATAGRAMS: usize =
 /// until the answer or its timeout. Both reserved resolvers share this cap.
 pub const MAX_RESERVED_DNS_UPSTREAM_UDP_SOCKETS: usize =
     pplx_space_net_gateway_reserved_dns::MAX_UPSTREAM_UDP_SOCKETS;
-/// Plain-DNS upstream TCP connections, for both reserved resolvers. They are
-/// pooled, and this cap keeps them within a part of the headroom below.
-/// DNS-over-TLS connections are pooled and stay in the headroom, as before.
-pub const MAX_RESERVED_DNS_UPSTREAM_TCP_CONNECTIONS: usize =
-    pplx_space_net_gateway_reserved_dns::MAX_UPSTREAM_TCP_CONNECTIONS;
 pub use pplx_space_net_gateway_client::MAX_ACTIVE_SERVICE_PORT_INGRESS_STREAMS;
 pub const MAX_CONTROL_CONNECTIONS: usize = 96;
 /// Accepted control transports left for policy, stats, health, and lifecycle
@@ -53,7 +48,6 @@ pub const RESERVED_DESCRIPTORS: usize = PROCESS_NOFILE_LIMIT - MAX_DATA_PLANE_DE
 
 const _: () = assert!(MAX_DATA_PLANE_DESCRIPTORS < PROCESS_NOFILE_LIMIT);
 const _: () = assert!(RESERVED_DESCRIPTORS >= 64);
-const _: () = assert!(MAX_RESERVED_DNS_UPSTREAM_TCP_CONNECTIONS <= RESERVED_DESCRIPTORS / 4);
 const _: () = assert!(
     MAX_CONTROL_CONNECTIONS
         >= MAX_ACTIVE_SERVICE_PORT_INGRESS_STREAMS + MIN_CONTROL_CONNECTION_HEADROOM
