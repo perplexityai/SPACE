@@ -306,7 +306,12 @@ impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
     /// Dropping this future once it has been polled keeps the limit: the
     /// process ends at it. The owner should end the process without that wait.
     pub async fn stop(self) {
-        wait_within(HandOverAndWait(self), STOP_LIMIT).await;
+        self.stop_within(STOP_LIMIT).await;
+    }
+
+    /// [`Self::stop`] with its limit given, so that a test can use a short one.
+    async fn stop_within(self, limit: Duration) {
+        wait_within(HandOverAndWait(self), limit).await;
     }
 }
 

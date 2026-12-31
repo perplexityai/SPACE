@@ -69,10 +69,6 @@ fn in_child(name: &str) -> (Option<i32>, String) {
 }
 
 fn in_child_with(name: &str, value: &str) -> (Option<i32>, String) {
-    in_child_for(name, value, Duration::from_secs(30))
-}
-
-fn in_child_for(name: &str, value: &str, limit: Duration) -> (Option<i32>, String) {
     let mut child = Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", &format!("queue_end::tests::{name}")])
         .arg("--nocapture")
@@ -81,7 +77,7 @@ fn in_child_for(name: &str, value: &str, limit: Duration) -> (Option<i32>, Strin
         .stderr(Stdio::piped())
         .spawn()
         .expect("start the child");
-    let limit = Instant::now() + limit;
+    let limit = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait for the child") {
             break status;

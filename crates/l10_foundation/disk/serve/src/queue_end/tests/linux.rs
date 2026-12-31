@@ -187,20 +187,22 @@ impl AwaitStop for BlockedPoll {
 }
 
 /// The limit of a stop holds also while the look at the queues has not
-/// returned. Takes the whole of `STOP_LIMIT`. The blocked poll stands in for a
-/// blocked subscriber, not for the log call of the real adapter.
+/// returned. It gives `stop_within` a short limit: `stop` is that with
+/// `STOP_LIMIT`. The blocked poll stands in for a blocked subscriber, not for
+/// the log call of the real adapter.
 #[test]
 fn a_stop_whose_first_queue_poll_blocks_ends_the_process_at_the_limit() {
     let name = "linux::a_stop_whose_first_queue_poll_blocks_ends_the_process_at_the_limit";
     if !is_child() {
-        let (code, stderr) = in_child_for(name, "1", STOP_LIMIT + Duration::from_secs(15));
+        let (code, stderr) = in_child(name);
         assert_eq!(code, Some(75), "{stderr}");
         assert!(stderr.contains(POLL_BLOCKS), "{stderr}");
         assert!(stderr.contains("had no end"), "{stderr}");
         return;
     }
     let (device, _ends) = two_queues();
-    run(async { serving(BlockedPoll(device)).await.stop().await });
+    let limit = Duration::from_millis(200);
+    run(async { serving(BlockedPoll(device)).await.stop_within(limit).await });
 }
 
 fn clean_end() -> Result<QueueEnd, QueueWorkError> {
