@@ -23,12 +23,7 @@ const ACK: &str = "SPACE_TEST_ENV_CHILD_ACK";
 /// configurations. Child failure, timeout, or failure to enter this function
 /// fails the parent test as well.
 pub fn enter_test_process(vars: &[(&str, Option<&OsStr>)]) -> bool {
-    let thread = std::thread::current();
-    let name = std::env::var("NEXTEST_TEST_NAME")
-        .ok()
-        .or_else(|| thread.name().map(str::to_owned))
-        .expect("environment subprocess must be entered from a named test thread");
-    assert_ne!(name, "main", "call from a libtest test thread");
+    let name = test_name();
     if std::env::var(CHILD).ok().as_deref() == Some(name.as_str()) {
         std::fs::write(
             std::env::var_os(ACK).expect("child acknowledgement path"),
@@ -39,6 +34,57 @@ pub fn enter_test_process(vars: &[(&str, Option<&OsStr>)]) -> bool {
     }
     run_test(&name, vars);
     false
+}
+
+fn test_name() -> String {
+    let thread = std::thread::current();
+    let name = std::env::var("NEXTEST_TEST_NAME")
+        .ok()
+        .or_else(|| thread.name().map(str::to_owned))
+        .expect("environment subprocess must be entered from a named test thread");
+    assert_ne!(name, "main", "call from a libtest test thread");
+    name
+}
+
+/// Root writes and removes whatever a mode says, so a test of what a mode
+/// refuses runs as another user. As root, runs the calling test again as uid
+/// 65534, fails unless exactly that test ran and passed without a skip, and
+/// returns true: return from the test. Otherwise returns false.
+#[cfg(unix)]
+#[must_use = "return from the test when this returns true"]
+pub fn ran_as_another_user() -> bool {
+    use std::os::unix::process::CommandExt as _;
+
+    if !nix::unistd::geteuid().is_root() {
+        return false;
+    }
+    // Reached through `/proc`, whatever the folders above the binary allow.
+    let mut command = Command::new("/proc/self/exe");
+    // That user may be kept out of the temporary directory of root.
+    command.uid(65534).gid(65534).env("TMPDIR", "/tmp");
+    run_selected(&mut command, &test_name());
+    true
+}
+
+#[cfg(unix)]
+#[allow(
+    clippy::panic,
+    reason = "Child failure must fail the parent libtest case"
+)]
+fn run_selected(command: &mut Command, name: &str) {
+    command.args(["--exact", name, "--nocapture", "--include-ignored"]);
+    let (_, output) = run_command(command, Duration::from_secs(60))
+        .unwrap_or_else(|error| panic!("test child {name}: {error}"));
+    let said = String::from_utf8_lossy(&output.stdout);
+    let complained = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success()
+            && said.contains("test result: ok. 1 passed; 0 failed; 0 ignored;")
+            && !complained.lines().any(|line| line.starts_with("SKIPPED:")),
+        "{name} did not run and pass in the child: {}\n{}",
+        output.status,
+        output_detail(&output.stdout, &output.stderr)
+    );
 }
 
 #[allow(

@@ -154,3 +154,48 @@ fn command_timeout_reports_output_and_terminates_child_group() {
     }
     assert!(terminated(), "descendant survived the command timeout");
 }
+
+/// The child that the tests of `run_selected` select.
+#[cfg(unix)]
+#[test]
+fn selected_child() {
+    match std::env::var("SPACE_TEST_SELECTED_CHILD").as_deref() {
+        Ok("fail") => panic!("made-up failure"),
+        Ok("skip") => eprintln!("SKIPPED: made up"),
+        _ => {}
+    }
+}
+
+#[cfg(unix)]
+fn select(name: &str, told: &str) {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env("SPACE_TEST_SELECTED_CHILD", told);
+    super::run_selected(&mut command, name);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_selected_child_that_passes_is_accepted() {
+    select("tests::selected_child", "pass");
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "did not run and pass in the child")]
+fn a_selected_child_that_fails_fails_the_parent() {
+    select("tests::selected_child", "fail");
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "did not run and pass in the child")]
+fn a_selected_child_that_skips_fails_the_parent() {
+    select("tests::selected_child", "skip");
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "did not run and pass in the child")]
+fn a_child_filter_that_selects_nothing_fails_the_parent() {
+    select("tests::no_such_test", "pass");
+}
