@@ -163,4 +163,19 @@ impl RecoveringResolver {
         );
         result
     }
+
+    #[cfg(test)]
+    pub(super) fn plain_dns_waiter_count(&self, query: &Query) -> usize {
+        self.state.lock().deadlines.waiter_count(query)
+    }
+
+    #[cfg(test)]
+    pub(super) fn plain_dns_active_stages(&self, query: &Query) -> usize {
+        self.state.lock().deadlines.active_stages(query)
+    }
+
+    #[cfg(test)]
+    pub(super) fn was_replaced(&self) -> bool {
+        self.state.lock().last_reset.is_some()
+    }
 }

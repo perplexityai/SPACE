@@ -656,10 +656,30 @@ impl ServerDeadlines {
             !entry.waiters.is_empty() || entry.active_stages > 0
         });
     }
+
+    #[cfg(test)]
+    pub(super) fn waiter_count(&self, query: &Query) -> usize {
+        self.queries
+            .lock()
+            .get(query)
+            .map_or(0, |entry| entry.waiters.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_stages(&self, query: &Query) -> usize {
+        self.queries
+            .lock()
+            .get(query)
+            .map_or(0, |entry| entry.active_stages)
+    }
 }
 
-/// Extract the follow-up query Hickory's `CachingClient` will issue when a
-/// response answers with a CNAME indirection rather than the requested type.
+/// Extract the CNAME target Hickory's `CachingClient` may query next. With
+/// `preserve_intermediates` enabled, Hickory still queries the target even when
+/// `reply` bundles a matching record for it if an earlier hop populated
+/// `preserved_records`. If Hickory finishes without querying `target`, the
+/// lookup completes with `Ok` and `release_lookup` immediately cleans up the
+/// tentative waiter link.
 fn cname_target(query: &Query, reply: &DnsResponse) -> Option<Query> {
     if reply.response_code != ResponseCode::NoError
         || query.query_type.is_any()
@@ -677,13 +697,7 @@ fn cname_target(query: &Query, reply: &DnsResponse) -> Option<Query> {
             followed = true;
         }
     }
-    if !followed
-        || reply.all_sections().any(|r| {
-            r.dns_class == query.query_class
-                && r.record_type() == query.query_type
-                && (&r.name == target || &r.name == query.name())
-        })
-    {
+    if !followed || target == query.name() {
         return None;
     }
     let mut next = query.clone();

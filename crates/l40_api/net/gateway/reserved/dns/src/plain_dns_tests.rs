@@ -983,46 +983,51 @@ async fn shared_cname_followers_both_see_upstream_servfail() {
     )
     .await;
     let server2 = SharedCnameServFailUpstream::start(false, None, None).await;
-    let core = plain_dns_core(&[server1.addr, server2.addr]);
+    let resolvers = plain_dns_resolver_set(&[server1.addr, server2.addr]);
 
-    let mut waiter_a = Box::pin(core.resolver.lookup(
+    let shared_query = Query::query(Name::from_ascii("shared.example.").unwrap(), RecordType::A);
+    let mut waiter_a = Box::pin(resolvers.lookup(
         ReservedResolver::Cloudflare,
         Query::query(Name::from_ascii("a.example.").unwrap(), RecordType::A),
     ));
-    let mut waiter_b = Box::pin(core.resolver.lookup(
+    let mut waiter_b = Box::pin(resolvers.lookup(
         ReservedResolver::Cloudflare,
         Query::query(Name::from_ascii("b.example.").unwrap(), RecordType::A),
     ));
 
     // Waiter A resolves a.example. -> shared.example. and parks on server 1.
-    let notified = server1_shared_received.notified();
-    tokio::pin!(notified);
-    while server1.shared_queries.load(Ordering::SeqCst) == 0 {
-        assert!(poll_once(&mut waiter_a).await.is_none());
+    tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            _ = &mut notified => break,
-            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            _ = server1_shared_received.notified() => {}
+            _ = &mut waiter_a => panic!("waiter A finished before server 1 received shared query"),
         }
-    }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server1.shared_queries.load(Ordering::SeqCst), 1);
 
     // Waiter B resolves b.example. -> shared.example. and attaches to A's
     // in-flight shared query without sending a second datagram.
-    while server1.b_queries.load(Ordering::SeqCst) == 0 {
-        assert!(poll_once(&mut waiter_b).await.is_none());
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-        assert!(poll_once(&mut waiter_b).await.is_none());
-    }
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        drive_until(&mut waiter_b, || {
+            resolvers
+                .get(ReservedResolver::Cloudflare)
+                .plain_dns_waiter_count(&shared_query)
+                == 2
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server1.b_queries.load(Ordering::SeqCst), 1);
     assert_eq!(server1.shared_queries.load(Ordering::SeqCst), 1);
 
     // An unrelated query hitting a transport I/O error (UDP truncation into a
-    // refused TCP port) must not poison the shared CNAME query's SERVFAIL
+    // closed TCP connection) must not poison the shared CNAME query's SERVFAIL
     // classification for waiter B.
     let unrelated_io = tokio::time::timeout(
         Duration::from_secs(5),
-        core.resolver.lookup(
+        resolvers.lookup(
             ReservedResolver::Cloudflare,
             Query::query(Name::from_ascii("io-fail.example.").unwrap(), RecordType::A),
         ),
@@ -1051,7 +1056,91 @@ async fn shared_cname_followers_both_see_upstream_servfail() {
         Err(other) => panic!("waiter B expected Upstream(ServFail), got {other:?}"),
         Ok(_) => panic!("waiter B got unexpected answer"),
     }
+    assert!(!resolvers.get(ReservedResolver::Cloudflare).was_replaced());
     assert_eq!(server2.shared_queries.load(Ordering::SeqCst), 1);
+}
+
+// With `preserve_intermediates` enabled, Hickory still queries a CNAME target
+// even when an intermediate hop bundles an address for that target, because the
+// earlier hop populated `preserved_records`. Followers joining the shared
+// intermediate lookup must still see Upstream(ServFail) without triggering a
+// resolver rebuild.
+#[tokio::test]
+async fn bundled_cname_target_follow_up_preserves_upstream_servfail() {
+    let release_servfail = Arc::new(tokio::sync::Notify::new());
+    let server1_target_received = Arc::new(tokio::sync::Notify::new());
+    let server1 = BundledCnameTargetServFailUpstream::start(
+        true,
+        Some(Arc::clone(&server1_target_received)),
+        Some(Arc::clone(&release_servfail)),
+    )
+    .await;
+    let server2 = BundledCnameTargetServFailUpstream::start(false, None, None).await;
+    let resolvers = plain_dns_resolver_set(&[server1.addr, server2.addr]);
+
+    let mid_query = Query::query(Name::from_ascii("mid.example.").unwrap(), RecordType::A);
+    let mut waiter_a = Box::pin(resolvers.lookup(
+        ReservedResolver::Cloudflare,
+        Query::query(Name::from_ascii("a.example.").unwrap(), RecordType::A),
+    ));
+    let mut waiter_b = Box::pin(resolvers.lookup(
+        ReservedResolver::Cloudflare,
+        Query::query(Name::from_ascii("b.example.").unwrap(), RecordType::A),
+    ));
+
+    // Waiter A resolves a.example. -> mid.example. (CNAME-only), then
+    // mid.example. -> CNAME target.example. + A(target.example.), then parks on
+    // server 1's withheld SERVFAIL for target.example.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = server1_target_received.notified() => {}
+            _ = &mut waiter_a => panic!("waiter A finished before server 1 received target query"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server1.target_queries.load(Ordering::SeqCst), 1);
+
+    // Waiter B resolves b.example. -> mid.example., receives the bundled
+    // CNAME target.example. + A(target.example.) reply, and attaches to waiter
+    // A's in-flight shared target.example. lookup without sending a second
+    // target query.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        drive_until(&mut waiter_b, || {
+            server1.mid_queries.load(Ordering::SeqCst) == 2
+                && resolvers
+                    .get(ReservedResolver::Cloudflare)
+                    .plain_dns_active_stages(&mid_query)
+                    == 0
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server1.mid_queries.load(Ordering::SeqCst), 2);
+    assert_eq!(server1.target_queries.load(Ordering::SeqCst), 1);
+
+    release_servfail.notify_one();
+    let result_a = tokio::time::timeout(Duration::from_secs(5), waiter_a)
+        .await
+        .unwrap();
+    let result_b = tokio::time::timeout(Duration::from_secs(5), waiter_b)
+        .await
+        .unwrap();
+
+    match result_a {
+        Err(ResolverFailure::Upstream(ResponseCode::ServFail)) => {}
+        Err(other) => panic!("waiter A expected Upstream(ServFail), got {other:?}"),
+        Ok(_) => panic!("waiter A got unexpected answer"),
+    }
+    match result_b {
+        Err(ResolverFailure::Upstream(ResponseCode::ServFail)) => {}
+        Err(other) => panic!("waiter B expected Upstream(ServFail), got {other:?}"),
+        Ok(_) => panic!("waiter B got unexpected answer"),
+    }
+    assert!(!resolvers.get(ReservedResolver::Cloudflare).was_replaced());
+    assert_eq!(server1.target_queries.load(Ordering::SeqCst), 1);
+    assert_eq!(server2.target_queries.load(Ordering::SeqCst), 1);
 }
 
 // A real Busy -> NoConnections wedge on one query must still trigger
@@ -1319,6 +1408,24 @@ async fn timeout_then_terminal_servfail_reports_upstream_servfail() {
         failure.err()
     );
     assert_eq!(servfail.queries.load(Ordering::SeqCst), 2);
+}
+
+fn plain_dns_resolver_set(servers: &[SocketAddr]) -> Arc<HickoryResolverSet> {
+    let limits = Arc::new(PlainDnsLimits::new());
+    Arc::new(
+        HickoryResolverSet::new(
+            &ResolverSlots::new(MAX_CONCURRENT_LOOKUPS),
+            |_| plain_dns_servers(servers.iter().copied()),
+            |lookup_slots| GatewayRuntimeProvider {
+                handle: TokioHandle::default(),
+                outbound_mark: None,
+                lookup_slots,
+                plain_dns: Some(limits.clone()),
+            },
+            ATTEMPT_TIMEOUT,
+        )
+        .unwrap(),
+    )
 }
 
 /// A core whose two reserved resolvers ask `servers` over plain DNS, built as
@@ -1601,8 +1708,15 @@ impl SharedCnameServFailUpstream {
         on_shared: Option<Arc<tokio::sync::Notify>>,
         release: Option<Arc<tokio::sync::Notify>>,
     ) -> Self {
-        let udp = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
-        let addr = udp.local_addr().unwrap();
+        let (udp, tcp, addr) = bind_udp_and_tcp().await;
+        let udp = Arc::new(udp);
+        // Own the matching TCP port so truncated-UDP fallback fails cleanly
+        // against this fixture instead of dialing an unrelated port.
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = tcp.accept().await {
+                drop(stream);
+            }
+        });
         let b_queries = Arc::<AtomicUsize>::default();
         let shared_queries = Arc::<AtomicUsize>::default();
         let b_count = b_queries.clone();
@@ -1660,6 +1774,93 @@ impl SharedCnameServFailUpstream {
             addr,
             b_queries,
             shared_queries,
+        }
+    }
+}
+
+/// Answers `a.example.` and `b.example.` with `CNAME mid.example.`, answers
+/// `mid.example.` with both `CNAME target.example.` and `A target.example.`,
+/// and answers `target.example.` with `SERVFAIL` (optionally waiting on
+/// `release`).
+struct BundledCnameTargetServFailUpstream {
+    addr: SocketAddr,
+    mid_queries: Arc<AtomicUsize>,
+    target_queries: Arc<AtomicUsize>,
+}
+
+impl BundledCnameTargetServFailUpstream {
+    async fn start(
+        answer_cnames: bool,
+        on_target: Option<Arc<tokio::sync::Notify>>,
+        release: Option<Arc<tokio::sync::Notify>>,
+    ) -> Self {
+        let udp = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let addr = udp.local_addr().unwrap();
+        let mid_queries = Arc::<AtomicUsize>::default();
+        let target_queries = Arc::<AtomicUsize>::default();
+        let mid_count = mid_queries.clone();
+        let target_count = target_queries.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                let mut response = Message::from_vec(&buffer[..length])
+                    .unwrap()
+                    .into_response();
+                let name = response.queries[0].name.clone();
+                match name.to_ascii().as_str() {
+                    "a.example." | "b.example." if answer_cnames => {
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            60,
+                            RData::CNAME(CNAME(Name::from_ascii("mid.example.").unwrap())),
+                        ));
+                        udp.send_to(&response.to_vec().unwrap(), peer)
+                            .await
+                            .unwrap();
+                    }
+                    "mid.example." if answer_cnames => {
+                        mid_count.fetch_add(1, Ordering::SeqCst);
+                        let target = Name::from_ascii("target.example.").unwrap();
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            60,
+                            RData::CNAME(CNAME(target.clone())),
+                        ));
+                        response.answers.push(Record::from_rdata(
+                            target,
+                            60,
+                            RData::A(A(Ipv4Addr::new(198, 51, 100, 7))),
+                        ));
+                        udp.send_to(&response.to_vec().unwrap(), peer)
+                            .await
+                            .unwrap();
+                    }
+                    "target.example." => {
+                        target_count.fetch_add(1, Ordering::SeqCst);
+                        if let Some(notify) = &on_target {
+                            notify.notify_one();
+                        }
+                        let udp = Arc::clone(&udp);
+                        let release = release.clone();
+                        tokio::spawn(async move {
+                            if let Some(release) = release {
+                                release.notified().await;
+                            }
+                            response.metadata.response_code = ResponseCode::ServFail;
+                            udp.send_to(&response.to_vec().unwrap(), peer)
+                                .await
+                                .unwrap();
+                        });
+                    }
+                    other => panic!("unexpected query: {other}"),
+                }
+            }
+        });
+        Self {
+            addr,
+            mid_queries,
+            target_queries,
         }
     }
 }
@@ -2017,6 +2218,26 @@ async fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
         Poll::Pending => Poll::Ready(None),
     })
     .await
+}
+
+/// Polls `future` whenever its waker fires until `done()` returns true,
+/// failing if `future` completes early.
+async fn drive_until<F: Future>(future: &mut Pin<Box<F>>, mut done: impl FnMut() -> bool) {
+    poll_fn(|cx| {
+        if done() {
+            return Poll::Ready(());
+        }
+        assert!(
+            future.as_mut().poll(cx).is_pending(),
+            "future finished before expected state"
+        );
+        if done() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 async fn poll_until<F: Future>(future: &mut Pin<Box<F>>, condition: impl Fn() -> bool) {
