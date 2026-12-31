@@ -188,7 +188,7 @@ fn holds_path(folder: &Folder, merged: Uuid) -> PathBuf {
 fn since(folder: &Folder, merged: Uuid) -> Option<u64> {
     read::<Holds>(&holds_path(folder, merged))
         .unwrap()
-        .map(|holds| holds.since)
+        .map(|holds| holds.since.as_secs())
 }
 
 /// Notes that differ from `note()` in one part of which adopt it is.
@@ -252,6 +252,14 @@ fn a_hold_is_too_long_from_held_after_the_first_ask_on() {
     assert!(held(first + HELD_AFTER + second));
     // Looking does not take the ask away.
     assert_eq!(since(&folder, merged), Some(1_000_000));
+
+    // A first ask late in a second is not counted from the start of it.
+    let first = at(1_000) + Duration::from_millis(999);
+    folder.remove_holds(merged).unwrap();
+    folder.keep_holds(&note, first).unwrap();
+    assert!(!held(at(1_000) + HELD_AFTER));
+    assert!(!held(first + HELD_AFTER - Duration::from_nanos(1)));
+    assert!(held(first + HELD_AFTER));
 }
 
 #[test]

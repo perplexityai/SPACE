@@ -71,8 +71,8 @@ pub struct Holds {
     pub attachment_id: Uuid,
     pub fencing_token: u64,
     pub run_layer_ids: Vec<Uuid>,
-    /// Seconds since the Unix epoch.
-    pub since: u64,
+    /// Since the Unix epoch, to the nanosecond.
+    pub since: Duration,
 }
 
 impl Holds {
@@ -277,7 +277,7 @@ impl Folder {
             attachment_id: note.attachment_id,
             fencing_token: note.fencing_token,
             run_layer_ids: note.run_layer_ids.clone(),
-            since: now.duration_since(UNIX_EPOCH).map_or(0, |at| at.as_secs()),
+            since: now.duration_since(UNIX_EPOCH).unwrap_or_default(),
         };
         self.write(&path, &holds)
     }
@@ -288,7 +288,7 @@ impl Folder {
         match read::<Holds>(&self.name(note.merged_layer_id, HOLDS)) {
             Ok(None) => Ok(false),
             Ok(Some(holds)) if holds.is_of(note) => {
-                let since = UNIX_EPOCH.checked_add(Duration::from_secs(holds.since));
+                let since = UNIX_EPOCH.checked_add(holds.since);
                 let age = since.and_then(|since| now.duration_since(since).ok());
                 Ok(age.is_some_and(|age| age >= HELD_AFTER))
             }
