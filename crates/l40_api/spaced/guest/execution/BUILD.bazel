@@ -124,6 +124,7 @@ space_rust_test(
         "src/attached.rs",
         "src/attached/tests.rs",
         "src/confinement.rs",
+        "src/confinement/tests.rs",
         "src/execution.rs",
         "src/execution/tests.rs",
         "src/filesystem.rs",

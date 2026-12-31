@@ -105,11 +105,25 @@ impl PathPolicy {
     }
 
     pub fn evaluate(&self, action: Action, path: impl AsRef<Path>) -> Decision {
+        self.matching_decision(action, path)
+            .ok()
+            .flatten()
+            .unwrap_or(Decision::Deny)
+    }
+
+    /// Only Ok(None) is a permission gap. Neither invalid input nor an
+    /// explicit denial can be filled by a separate source of authority.
+    pub fn matching_decision(
+        &self,
+        action: Action,
+        path: impl AsRef<Path>,
+    ) -> Result<Option<Decision>, InvalidRule> {
         let path = path.as_ref();
         if !valid_path(path) {
-            return Decision::Deny;
+            return Err(InvalidRule::InvalidPath);
         }
-        self.rules
+        Ok(self
+            .rules
             .iter()
             .filter(|rule| {
                 rule.action == action
@@ -126,8 +140,7 @@ impl PathPolicy {
                     }
             })
             .map(|rule| rule.decision)
-            .reduce(Decision::intersect)
-            .unwrap_or(Decision::Deny)
+            .reduce(Decision::intersect))
     }
 
     /// Additional restrictions never mutate the base. An empty overlay
