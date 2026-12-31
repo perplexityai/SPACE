@@ -97,6 +97,7 @@ pub async fn serve(args: GatewayArgs) -> anyhow::Result<()> {
         reserved_dns: reserved_dns.clone(),
         known_egress_state: known_egress_state.clone(),
         debug_state: GatewayDebugState::default(),
+        upstream_proxy: None,
         shutdown_token: shutdown.child_token(),
     }));
     let udp = tokio::spawn(Box::pin(udp_proxy::run(udp_proxy::UdpProxyConfig {
@@ -106,6 +107,7 @@ pub async fn serve(args: GatewayArgs) -> anyhow::Result<()> {
         network_state,
         known_egress_state,
         reserved_dns,
+        upstream_proxy: None,
         shutdown_token: shutdown.child_token(),
     })));
 
