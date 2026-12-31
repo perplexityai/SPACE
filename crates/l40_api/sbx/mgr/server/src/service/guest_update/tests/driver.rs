@@ -577,3 +577,56 @@ fn an_update_a_silent_guest_interrupts_completes_after_a_restart() {
         );
     });
 }
+
+#[test]
+fn an_observer_keeps_its_subscription_while_the_guest_is_unreachable() {
+    if !pplx_space_test_env::root_or_skip(PRIVILEGE) {
+        return;
+    }
+    in_private_root(|| async {
+        let node = Node::start(crate::db::test_conn(), stable_guest());
+        for _ in 0..8 {
+            node.guest
+                .script("GetStatus", Reply::Fail(tonic::Code::Unavailable));
+        }
+        let observer = AbortOnDropHandle::new(tokio::spawn({
+            let service = node.service.clone();
+            let (id, execution) = (node.id.clone(), node.execution);
+            async move { service.observe_guest_configuration(&id, execution).await }
+        }));
+        node.guest.received("Subscribe").await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let count = |method| {
+            let calls = node.guest.calls();
+            calls.iter().filter(|(called, _)| *called == method).count()
+        };
+        assert_eq!(
+            count("Subscribe"),
+            1,
+            "failed status reads keep the subscription"
+        );
+        assert_eq!(count("GetStatus"), 4, "reads at 5, 15, 35 and 75 s");
+        // The guest restarted; spaced-host latches the new incarnation's hold
+        // and relays its first status.
+        node.guest.update(|status| {
+            status.incarnation = Uuid::now_v7().to_string();
+            status.customer_admission_held = true;
+        });
+        node.guest.publish().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while node.mutations() != "Hold Configure Release" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the returning guest was not configured: {}",
+                node.mutations()
+            )
+        });
+        assert!(!node.guest.status().customer_admission_held);
+        assert_eq!(count("Subscribe"), 1);
+        drop(observer);
+    });
+}
