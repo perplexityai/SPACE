@@ -16,11 +16,12 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use futures_util::stream::{self, BoxStream};
 use futures_util::{StreamExt, TryStreamExt};
 use hickory_resolver::config::{ConnectionConfig, ProtocolConfig};
-use hickory_resolver::net::NetError;
+use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::runtime::{RuntimeProvider, Spawn};
 use hickory_resolver::net::udp::UdpClientStream;
 use hickory_resolver::net::xfer::{DnsExchange, DnsHandle, Protocol};
-use hickory_resolver::proto::op::{DnsRequest, DnsResponse, Query};
+use hickory_resolver::net::{DnsError, NetError};
+use hickory_resolver::proto::op::{DnsRequest, DnsResponse, Query, ResponseCode};
 use hickory_resolver::proto::rr::RecordType;
 use hickory_resolver::{ConnectionProvider, PoolContext, TlsConfig};
 use parking_lot::Mutex;
@@ -29,6 +30,18 @@ use tokio::sync::{Semaphore, oneshot};
 use super::{
     GatewayRuntimeProvider, MAX_CONCURRENT_LOOKUPS, PLAIN_DNS_RATE_LIMITED, ReservedResolver,
 };
+
+/// A plain-DNS server's SERVFAIL, carried as an I/O error so Hickory's server
+/// pool asks the next server: the pool treats an answer with any other error
+/// code as final. SERVFAIL says this server could not answer, which another
+/// server may still do; REFUSED is the server's policy and stays final.
+#[derive(Debug, thiserror::Error)]
+#[error("plain-DNS upstream answered SERVFAIL")]
+struct ServerFailure;
+
+fn server_failure() -> NetError {
+    NetError::from(io::Error::other(ServerFailure))
+}
 
 /// Log before Hickory's server pool can replace I/O or Busy with NoConnections,
 /// and move sends off connections the upstream closed while they sat idle or
@@ -364,6 +377,8 @@ struct PlainDnsLookupScope {
     id: u64,
     deadlines: Arc<ServerDeadlines>,
     active_query: Option<Query>,
+    /// A server answered SERVFAIL, which went to the next server.
+    server_failed: bool,
 }
 
 tokio::task_local! {
@@ -378,10 +393,17 @@ tokio::task_local! {
 
 /// Run one resolver lookup with one deadline per server across all stages
 /// (UDP answer, TCP connect, and TCP answer).
-pub(super) async fn with_server_deadlines<F: Future>(
+///
+/// When no server answered and one answered SERVFAIL, Hickory's pool reports
+/// `NoConnections`, which would rebuild the resolver as for closed
+/// connections. Report the server's SERVFAIL instead, as before failover.
+pub(super) async fn with_server_deadlines<F>(
     deadlines: Arc<ServerDeadlines>,
     lookup: F,
-) -> F::Output {
+) -> Result<Lookup, NetError>
+where
+    F: Future<Output = Result<Lookup, NetError>>,
+{
     let id = deadlines.next_lookup_id();
     // Declared before `lookup` so `lookup` (and any stage guard it owns) drops
     // before releasing this waiter from `deadlines`.
@@ -394,10 +416,27 @@ pub(super) async fn with_server_deadlines<F: Future>(
                 id,
                 deadlines,
                 active_query: None,
+                server_failed: false,
             }),
-            lookup,
+            async {
+                let result = lookup.await;
+                let server_failed =
+                    ACTIVE_PLAIN_DNS_LOOKUP.with(|scope| scope.borrow().server_failed);
+                match result {
+                    Err(NetError::NoConnections) if server_failed => Err(NetError::Dns(
+                        DnsError::ResponseCode(ResponseCode::ServFail),
+                    )),
+                    result => result,
+                }
+            },
         )
         .await
+}
+
+fn record_server_failure() {
+    let _ = ACTIVE_PLAIN_DNS_LOOKUP.try_with(|scope| {
+        scope.borrow_mut().server_failed = true;
+    });
 }
 
 fn current_plain_dns_lookup() -> Option<(u64, Arc<ServerDeadlines>)> {
@@ -808,8 +847,25 @@ impl DnsHandle for LoggingDnsHandle {
                 .boxed()
             }
         };
+        let plain_dns = connector.runtime.plain_dns.is_some();
+        let connection = self.0.clone();
         stream::poll_fn(move |cx| {
-            let response = ready!(responses.poll_next_unpin(cx));
+            let mut response = ready!(responses.poll_next_unpin(cx));
+            let server_failed = plain_dns
+                && matches!(&response, Some(Ok(response))
+                    if !response.truncation && response.response_code == ResponseCode::ServFail);
+            if server_failed {
+                // As for a rate-limited query: Hickory gives up this
+                // connection, and its replacement prunes only failed ones.
+                if protocol == Protocol::Udp {
+                    connection.exchange.lock().mark_failed();
+                }
+                record_server_failure();
+                response = Some(Err(Failed {
+                    error: server_failure(),
+                    path: SendPath::Exchange { reused: false },
+                }));
+            }
             match &response {
                 Some(Ok(response)) if response.truncation && protocol == Protocol::Udp => {
                     if let Some(guard) = &mut deadline_guard {
@@ -841,6 +897,7 @@ impl DnsHandle for LoggingDnsHandle {
             }
             timing.record(match &response {
                 Some(Ok(_)) => ResponseOutcome::Answered,
+                Some(Err(_)) if server_failed => ResponseOutcome::Answered,
                 Some(Err(Failed {
                     error: NetError::Timeout,
                     ..

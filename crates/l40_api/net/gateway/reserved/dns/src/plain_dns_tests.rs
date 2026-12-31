@@ -816,6 +816,65 @@ fn the_query_rate_does_not_credit_a_time_twice() {
     assert_eq!(acquired(later), 0);
 }
 
+// SERVFAIL says one server could not answer, which the next may still do;
+// Hickory's pool would return it as final. REFUSED is the server's policy and
+// stays final, so the next server is not asked. Repeated questions also check
+// that a SERVFAIL does not leave a UDP connection the pool keeps reusing.
+#[tokio::test]
+async fn servfail_goes_to_the_next_server_and_refused_does_not() {
+    for (code, expected) in [
+        (ResponseCode::ServFail, ResponseCode::NoError),
+        (ResponseCode::Refused, ResponseCode::ServFail),
+    ] {
+        let failing = ResponseCodeUpstream::start(code).await;
+        let healthy = PlainDnsUpstream::start().await;
+        let core = plain_dns_core(&[failing.addr, healthy.addr]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for query in 0..3 {
+                let name = format!("q{query}.example.");
+                assert_eq!(
+                    response_code(&core, ReservedResolver::Cloudflare, name).await,
+                    expected,
+                    "{code:?} query {query}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(failing.queries.load(Ordering::SeqCst), 3, "{code:?}");
+        let healthy_queries = healthy.udp_queries.load(Ordering::SeqCst);
+        if code == ResponseCode::ServFail {
+            assert_eq!(healthy_queries, 3);
+        } else {
+            assert_eq!(healthy_queries, 0, "REFUSED must stay final");
+        }
+    }
+}
+
+// When every server answers SERVFAIL, the guest and the upstream response-code
+// metric see the servers' SERVFAIL, not a transport failure.
+#[tokio::test]
+async fn servfail_from_every_server_is_reported_as_the_upstream_answer() {
+    let first = ResponseCodeUpstream::start(ResponseCode::ServFail).await;
+    let second = ResponseCodeUpstream::start(ResponseCode::ServFail).await;
+    let core = plain_dns_core(&[first.addr, second.addr]);
+    let lookup = tokio::time::timeout(
+        Duration::from_secs(5),
+        core.resolver.lookup(
+            ReservedResolver::Cloudflare,
+            Query::query(Name::from_ascii("both.example.").unwrap(), RecordType::A),
+        ),
+    )
+    .await
+    .unwrap();
+    match lookup {
+        Err(ResolverFailure::Upstream(ResponseCode::ServFail)) => {}
+        Err(failure) => panic!("unexpected failure {failure:?}"),
+        Ok(_) => panic!("unexpected answer"),
+    }
+    assert_eq!(second.queries.load(Ordering::SeqCst), 1);
+}
+
 /// A core whose two reserved resolvers ask `servers` over plain DNS, built as
 /// [`ReservedDnsCore::new`] builds it except for the outbound mark.
 fn plain_dns_core(servers: &[SocketAddr]) -> ReservedDnsCore {
@@ -984,6 +1043,36 @@ impl SilentUpstream {
             .wait_for(|received| *received >= expected)
             .await
             .unwrap();
+    }
+}
+
+/// A UDP resolver that answers every question with `code` and no records.
+struct ResponseCodeUpstream {
+    addr: SocketAddr,
+    queries: Arc<AtomicUsize>,
+}
+
+impl ResponseCodeUpstream {
+    async fn start(code: ResponseCode) -> Self {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let queries = Arc::<AtomicUsize>::default();
+        let count = queries.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut response = Message::from_vec(&buffer[..length])
+                    .unwrap()
+                    .into_response();
+                response.metadata.response_code = code;
+                udp.send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        Self { addr, queries }
     }
 }
 
