@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 use tokio::task::coop;
 
+use crate::witness::check_with;
+
 use super::{Deadline, ENDING, EndedQueue, QueueEnds, STOP_LIMIT, ServingDevice, exit_on_panic};
 
 #[cfg(target_os = "linux")]
@@ -663,6 +665,24 @@ fn a_witness_check_that_ends_while_a_panic_is_reported_does_not_return() {
     let file = std::fs::File::open(std::env::current_exe().expect("test binary")).expect("open");
     panic_and_hold_its_report();
     let _verdict = crate::check_witness(&file, None, Duration::from_secs(10));
+    // SAFETY: `_exit` takes any status and does not return.
+    unsafe { libc::_exit(0) }
+}
+
+/// The hook of a process that serves a device holds for the thread of the syncs
+/// too: its panic ends the process, and the check gives no verdict.
+#[test]
+fn a_panic_of_the_thread_of_the_syncs_ends_the_process() {
+    let name = "a_panic_of_the_thread_of_the_syncs_ends_the_process";
+    if !is_child() {
+        return assert_ended_for(name, "the sync panics");
+    }
+    let (device, _ends) = two_queues();
+    let _device = run(serving(device));
+    let file = std::fs::File::open(std::env::current_exe().expect("test binary")).expect("open");
+    let limit = Duration::from_secs(10);
+    let verdict = check_with(&file, None, limit, |_| panic!("the sync panics"));
+    writeln!(std::io::stderr(), "{verdict:?}").expect("say the verdict");
     // SAFETY: `_exit` takes any status and does not return.
     unsafe { libc::_exit(0) }
 }

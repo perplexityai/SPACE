@@ -62,7 +62,7 @@ pub fn check_witness(data: &File, index: Option<&File>, limit: Duration) -> Witn
     verdict
 }
 
-fn check_with(
+pub(crate) fn check_with(
     data: &File,
     index: Option<&File>,
     limit: Duration,

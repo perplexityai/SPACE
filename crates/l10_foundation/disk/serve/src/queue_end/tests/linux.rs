@@ -13,7 +13,9 @@ use pplx_space_ublk_transport::{
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use tokio::sync::{oneshot, watch};
 
-use super::super::{AwaitStop, DeviceCall, clean_stop, end_process_if_device_stands, wait_within};
+use super::super::{
+    AwaitStop, DeviceCall, Limit, clean_stop, end_process_if_device_stands, wait_within,
+};
 use super::*;
 
 /// Two queues that do not end and a delete of the test's choosing.
@@ -324,6 +326,57 @@ fn clean_end() -> Result<QueueEnd, QueueWorkError> {
         failed: Vec::new(),
         panicked: 0,
     })
+}
+
+/// A panic ends the process and its line is still being written when the limit
+/// of a wait passes, the wait ends late and a failure is found. None of them
+/// writes a second line, and none returns.
+#[test]
+fn a_limit_and_a_failure_while_a_panic_is_reported_add_no_line_and_do_not_return() {
+    const RETURNED: &str = "a call returned";
+    fn write_slowly(line: &str) {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+    fn returned() -> ! {
+        let _ = writeln!(std::io::stderr(), "{RETURNED}");
+        // SAFETY: `_exit` takes any status and does not return.
+        unsafe { libc::_exit(0) }
+    }
+    if !is_child() {
+        let (code, stderr) = in_child(
+            "linux::a_limit_and_a_failure_while_a_panic_is_reported_add_no_line_and_do_not_return",
+        );
+        assert_eq!(code, Some(75), "{stderr}");
+        assert_eq!(stderr.matches(ENDED).count(), 1, "{stderr}");
+        assert!(stderr.contains(QUEUE_PANIC), "{stderr}");
+        assert!(!stderr.contains(RETURNED), "{stderr}");
+        return;
+    }
+    let (device, _ends) = two_queues();
+    let told = device.1.clone();
+    let device = run(serving(device));
+    exit_on_panic(write_slowly);
+    let within = Duration::from_millis(100);
+    let limit = Limit::set("stop", within);
+    std::thread::spawn(|| panic!("{QUEUE_PANIC}"));
+    while !ENDING.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+    told.send_replace(Some(FAILURE));
+    // The thread of the limit ends the process too, from here on.
+    std::thread::sleep(within);
+    std::thread::spawn(move || {
+        limit.met();
+        returned();
+    });
+    std::thread::spawn(move || {
+        drop(run(device.into_stopping()));
+        returned();
+    });
+    // The process ends while this waits.
+    std::thread::sleep(Duration::from_secs(2));
+    returned();
 }
 
 /// The wait of the transport looks for a failure before it looks at the ends.
