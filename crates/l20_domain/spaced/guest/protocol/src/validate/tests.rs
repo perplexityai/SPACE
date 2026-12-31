@@ -349,6 +349,44 @@ fn a_bad_entry_is_refused_wherever_it_stands() {
     }
 }
 
+/// The kernel takes a path of 4,095 bytes as the name of a mount and no
+/// longer one. A path of 4,096 bytes is inside the bound of a guest path, so
+/// the mount and the check refuse it themselves, with the words of every
+/// other invalid path.
+#[test]
+fn a_mount_path_is_at_most_4095_bytes() {
+    // Sixteen names of 254 bytes and one short name, so that no name is
+    // over what a file system takes.
+    let path_of = |bytes: usize| {
+        let names = format!("/{}", "a".repeat(254)).repeat(16);
+        format!("{names}/{}", "a".repeat(bytes - names.len() - 1))
+    };
+    let longest = path_of(4095);
+    assert_eq!(longest.len(), 4095);
+
+    let mount = validate_mount_volume(mount_of(vec![entry(&longest)])).unwrap();
+    assert_eq!(mount.places()[0].path().expose(), longest);
+    let check = validate_check_volume_mount(check_of(vec![entry(&longest)])).unwrap();
+    assert_eq!(check.places()[0].path().expose(), longest);
+
+    let one_more = path_of(4096);
+    let (_, relative) = mount_refusal(mount_of(vec![entry("data")]));
+    for entries in [
+        vec![entry(&one_more)],
+        vec![entry("/data"), entry(&one_more)],
+    ] {
+        let (failure, status) = mount_refusal(mount_of(entries.clone()));
+        assert_eq!(failure, Some(VolumeFailure::PathInvalid));
+        assert_eq!(status.message(), relative.message());
+        let check = validate_check_volume_mount(check_of(entries)).unwrap_err();
+        assert_eq!(
+            VolumeFailure::from_status(&check),
+            Some(VolumeFailure::PathInvalid)
+        );
+        assert_eq!(check.message(), relative.message());
+    }
+}
+
 #[test]
 fn mount_request_refusals_name_one_stable_reason() {
     use VolumeFailure::*;

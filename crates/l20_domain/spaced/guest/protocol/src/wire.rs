@@ -150,8 +150,10 @@ pub enum VolumeFailure {
     /// call names, or nothing. Nothing changed in the guest.
     SlotMismatch,
     /// The host holds the volume and the counter of the call in the slot and
-    /// says that the volume is leaving, so the guest does not mount it.
-    /// Nothing changed in the guest.
+    /// says that the volume is leaving, so the guest does not mount it. Or
+    /// the guest itself answered "done" to an unmount of that volume and
+    /// counter, and a mount after it needs a new counter value. Nothing
+    /// changed in the guest.
     SlotLeaving,
     /// The mount path, or a part of it, exists and is not a directory.
     PathNotDirectory,

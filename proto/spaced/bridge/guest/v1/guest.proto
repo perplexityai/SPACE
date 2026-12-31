@@ -77,8 +77,11 @@ service Filesystem {
   rpc GetModifiedFiles(space.spaced.operations.v1.GetModifiedFilesRequest) returns (space.spaced.operations.v1.GetModifiedFilesResponse);
 }
 
-// Requires GUEST_OPERATION_VOLUME_MOUNT; a guest that does not advertise it
-// has no such service.
+// Requires GUEST_OPERATION_VOLUME_MOUNT. A caller reads the operations that
+// the guest advertises and calls this service only when that one is among
+// them. That the service answers does not say that the guest mounts volumes:
+// a guest that does not advertise the operation may serve it and refuse each
+// call.
 service Volumes {
   // Changes nothing in the guest.
   rpc CheckMount(space.spaced.volumes.v1.CheckVolumeMountRequest) returns (space.spaced.volumes.v1.CheckVolumeMountResponse);
