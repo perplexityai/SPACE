@@ -392,10 +392,7 @@ impl<Q: QueueEnds> ServingDevice<Q> {
             if let Poll::Ready(why) = failed.as_mut().poll(cx) {
                 return Poll::Ready(why);
             }
-            ended.as_mut().poll(cx).map(|ended| match ended {
-                Some(ended) => format!("queue {} ended: {}", ended.qid, ended.how),
-                None => "no queue is running".to_owned(),
-            })
+            ended.as_mut().poll(cx).map(ended_because)
         })
         .await;
         end_process(&why)
@@ -415,10 +412,18 @@ impl<Q: QueueEnds> ServingDevice<Q> {
         };
         // After the look: a queue tells its failure before its end.
         self.end_process_if_failed();
-        if let Poll::Ready(Some(ended)) = ended {
-            end_process(&format!("queue {} ended: {}", ended.qid, ended.how));
+        if let Poll::Ready(ended) = ended {
+            end_process(&ended_because(ended));
         }
         self.device
+    }
+}
+
+/// Why an end of a queue, or no queue left to end, ends the process.
+fn ended_because(ended: Option<EndedQueue>) -> String {
+    match ended {
+        Some(ended) => format!("queue {} ended: {}", ended.qid, ended.how),
+        None => "no queue is running".to_owned(),
     }
 }
 

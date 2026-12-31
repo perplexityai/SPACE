@@ -265,6 +265,20 @@ fn with_every_queue_running_the_device_is_given_for_the_stop() {
     });
 }
 
+#[test]
+fn a_device_with_no_queue_left_is_not_given_for_the_stop() {
+    if !is_child() {
+        return assert_ended_for(
+            "a_device_with_no_queue_left_is_not_given_for_the_stop",
+            "no queue is running",
+        );
+    }
+    let device = TwoQueues([None, None], watch::Sender::new(None));
+    run(async {
+        drop(serving(device).await.into_stopping().await);
+    });
+}
+
 const FAILURE: &str = "a target panicked";
 
 #[test]
