@@ -12962,6 +12962,114 @@ mod kubernetes_tests {
         Ok(())
     }
 
+    /// When a node stops publishing the forward-rules label while an admitted
+    /// slot lookup awaits placement, a policy with forward rules invalidates
+    /// the slot instead of returning `Adoptable`. Without forward rules the
+    /// lookup still returns `Adoptable`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_label_withdrawn_during_admitted_lookup_does_not_return_adoptable()
+    -> Result<(), BoxError> {
+        use kube::runtime::{reflector, watcher::Event};
+        use pplx_space_substrate::AdmittedPoolClaimLookup;
+        for forward_rules in [true, false] {
+            let label = forward_rules_node_label();
+            let mut fixture = pool_claim_fixture_with_node_labels(
+                PooledSlotPod {
+                    phase: "Running",
+                    node_name: Some("first-worker"),
+                    nodes: &[("first-worker", Some("workers"))],
+                },
+                &label,
+                &[],
+            )
+            .await?;
+            let admitted = admit_fixture_slot(&fixture, forward_rules).await?;
+            if forward_rules {
+                fixture.network_policy =
+                    super::egress_forward_rules_placement::forward_rules_policy()?;
+            }
+            let warm = fixture.substrate.k8s.caches.clone();
+            let (nodes, mut node_writer) = reflector::store::<Node>();
+            node_writer.apply_watcher_event(&Event::Init);
+            for node in warm.nodes.state() {
+                node_writer.apply_watcher_event(&Event::InitApply((*node).clone()));
+            }
+            node_writer.apply_watcher_event(&Event::InitDone);
+            fixture.substrate.k8s.caches = Arc::new(crate::caches::K8sCaches::for_test(
+                warm.node_api_pods.clone(),
+                nodes,
+                true,
+            ));
+            let first_worker = (*node_with_node_group(
+                "first-worker",
+                &SandboxPodConfigValues::default(),
+                Some("workers"),
+            ))
+            .clone();
+
+            // Hold `node_groups` so the admitted lookup passes its initial
+            // node-label check and pauses while awaiting placement resolution.
+            let mut lock = fixture.db.pool.begin().await?;
+            sqlx::query(sql!("LOCK TABLE node_groups IN ACCESS EXCLUSIVE MODE"))
+                .execute(&mut *lock)
+                .await?;
+            let request = fixture.request();
+            let withdraw = async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(sql!(
+                        "SELECT EXISTS (
+                            SELECT 1
+                            FROM pg_locks
+                            WHERE relation = 'node_groups'::regclass
+                              AND NOT granted
+                        )"
+                    ))
+                    .fetch_one(&mut *lock)
+                    .await?;
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                node_writer.apply_watcher_event(&Event::Apply(first_worker));
+                lock.rollback().await?;
+                Ok::<_, BoxError>(())
+            };
+            let (lookup, withdrawn) = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                futures_util::future::join(
+                    fixture.substrate.lookup_admitted_pooled_execution(
+                        &request,
+                        admitted.claim,
+                        admitted.sandbox_id,
+                    ),
+                    withdraw,
+                ),
+            )
+            .await?;
+            withdrawn?;
+            let lookup = lookup?;
+
+            if forward_rules {
+                assert!(
+                    matches!(lookup, AdmittedPoolClaimLookup::ReleasePending),
+                    "a withdrawn label during lookup must not return Adoptable"
+                );
+                assert_eq!(
+                    fixture.slot_disposition().await?,
+                    ("claimed".to_string(), None),
+                    "the admitted slot leaves the inventory"
+                );
+            } else {
+                assert!(
+                    matches!(lookup, AdmittedPoolClaimLookup::Adoptable { .. }),
+                    "without forward rules the lookup still adopts"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// With a cold Node cache no node is known to publish the label, so a
     /// claim with forward rules takes no slot and leaves the pool as it is.
     #[tokio::test(flavor = "current_thread")]
