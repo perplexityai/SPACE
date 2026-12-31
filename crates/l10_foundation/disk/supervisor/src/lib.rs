@@ -3,6 +3,10 @@
 //! One ublk-mgr program serves one volume as a block device. [`control`] has
 //! the call to that program, [`control::SocketControl`], and the serving side
 //! of the same protocol.
+//!
+//! The crate is for Linux: elsewhere it is empty.
+
+#![cfg(target_os = "linux")]
 
 use std::pin::pin;
 use std::task::Poll;
