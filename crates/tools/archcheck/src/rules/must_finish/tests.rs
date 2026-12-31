@@ -91,7 +91,6 @@ impl Device {
     pub fn boxed(self) -> BoxFuture<'static, ()> {}
     pub fn dynamic(self) -> Pin<Box<dyn Future<Output = ()>>> {}
     pub fn named(self) -> Result<Bare, ()> {}
-    pub async fn made() -> Result<Self, ()> {}
 
     pub fn guarded(self) -> Guarded<impl Future<Output = ()>, Held> {}
     pub fn guarded_start() -> Result<Guarded<Bare, Held>, ()> {}
@@ -128,7 +127,6 @@ drop_sweep! { policy: Held, test: held, dropped_exit: 1, case: |cancel| {} }
         "Device::asynchronous",
         "Device::boxed",
         "Device::dynamic",
-        "Device::made",
         "Device::named",
         "Device::opaque",
         "Stop::declared",
@@ -235,6 +233,32 @@ drop_sweep! { policy: Held, test: held, dropped_exit: 1, case: |cancel| {} }
     // A directory is not a name's prefix.
     assert_eq!(judged("\"\", \"ab\""), Vec::<String>::new());
     assert_eq!(judged(""), Vec::<String>::new());
+}
+
+#[test]
+fn a_call_that_only_returns_self_is_judged_only_in_the_listed_directories() {
+    let source = r#"
+pub struct Device;
+impl Device {
+    pub async fn connect() -> Result<Self, ()> {}
+    pub async fn close(self) {}
+}
+pub trait Open {
+    fn open() -> impl Future<Output = Self>;
+}
+"#;
+    let judged = |dirs: &str| {
+        let table = TABLE.replacen('\n', &format!("\nfree_calls_in = [{dirs}]\n"), 1);
+        let dir = workspace(source, &[("ARCHITECTURE.toml", table.as_str())]);
+        found(&load(&dir))
+    };
+    assert_eq!(judged(""), ["guarded_calls Device::close"]);
+    let inside = [
+        "guarded_calls Device::close",
+        "guarded_calls Device::connect",
+        "guarded_calls Open::open",
+    ];
+    assert_eq!(judged("\"a\""), inside);
 }
 
 #[test]

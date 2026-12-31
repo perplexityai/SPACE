@@ -1147,9 +1147,9 @@ return can stop a call partway. `must_finish` asks for the guard of
 future a call returns. It reads the sources of every workspace member.
 
 It judges each `pub` method of an inherent impl, and each method of a `pub`
-trait, that takes `self` by value or returns `Self`. In the directories of
-`free_calls_in` in [`ARCHITECTURE.toml`](../../../ARCHITECTURE.toml) it also
-judges each `pub` free function. `guarded_calls` fails one of these that is an
+trait, that takes `self` by value. In the directories of `free_calls_in` in
+[`ARCHITECTURE.toml`](../../../ARCHITECTURE.toml) it also judges each such
+method that returns `Self`, and each `pub` free function. `guarded_calls` fails one of these that is an
 `async fn`, or that returns `impl Future`, `dyn Future`,
 `BoxFuture` or a future of the crate with no `MustFinish` field. Return
 `Guarded<_, Policy>`, or such a future with the field, from a plain `fn`: a
@@ -1172,9 +1172,11 @@ function, not on the line; the date is not enforced.
   `free_calls_in` that no listed one covers. A crate moved out of them needs
   its new directory listed.
 
-The rule does not judge `&self` or `&mut self` methods, free functions outside
-`free_calls_in`, `pub(crate)` calls, calls a macro writes, a future behind a type alias, or
-a call that takes what it owns as an argument and does not return `Self`. It
+Outside `free_calls_in` the rule does not judge a free function, or a method
+that does not take `self` by value, even one that returns `Self`. In those
+directories it does not judge a method that neither takes `self` by value nor
+returns `Self`. Anywhere, it does not judge `pub(crate)` calls, calls a macro
+writes, or a future behind a type alias. It
 does not check that a sweep is compiled, or that a call does not let its guard
 go early. `scripts/move_crates.py` does not rewrite the list.
 

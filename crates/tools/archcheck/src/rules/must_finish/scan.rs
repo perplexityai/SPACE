@@ -180,7 +180,8 @@ fn collect_types(items: &[Item], types: &mut Types) {
 struct Walk<'a> {
     file: &'a str,
     types: &'a Types,
-    /// Whether `pub` free functions are judged.
+    /// Whether the crate is in `free_calls_in`: `pub` free functions, and
+    /// calls that only return `Self`, are judged.
     free_calls: bool,
     scanned: &'a mut Scanned,
 }
@@ -259,7 +260,12 @@ impl Walk<'_> {
             ReturnType::Default => None,
             ReturnType::Type(_, ty) => Some(&**ty),
         };
-        let makes = output.is_some_and(|ty| mentions(ty, "Self") || mentions(ty, owner));
+        // Returning `Self` alone does not show that a drop loses anything, and
+        // judging it everywhere fails ordinary constructors, which the list
+        // cannot take. Outside `free_calls_in`, such a call is not judged here
+        // or, unless listed or `Guarded`, at its callers.
+        let makes =
+            self.free_calls && output.is_some_and(|ty| mentions(ty, "Self") || mentions(ty, owner));
         if !by_value && !makes {
             return;
         }

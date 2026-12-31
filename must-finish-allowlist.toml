@@ -12,24 +12,6 @@
 
 [[allow]]
 file = "crates/l10_foundation/common/grpc/transport/src/internal_transport.rs"
-function = "ClientTransport::from_env"
-line = 146
-crate = "pplx-space-common-grpc"
-resource = "client connection being set up"
-owner = "crates/l10_foundation/common"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l10_foundation/common/grpc/transport/src/internal_transport.rs"
-function = "ClientTransport::from_environment"
-line = 149
-crate = "pplx-space-common-grpc"
-resource = "client connection being set up"
-owner = "crates/l10_foundation/common"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l10_foundation/common/grpc/transport/src/internal_transport.rs"
 function = "ConnectEndpoint::connect"
 line = 283
 crate = "pplx-space-common-grpc"
@@ -90,24 +72,6 @@ crate = "pplx-space-common-grpc"
 resource = "request permit"
 owner = "crates/l10_foundation/common"
 fix_by = "2027-02-15"
-
-[[allow]]
-file = "crates/l10_foundation/common/grpc/transport/src/rotate.rs"
-function = "RotatingChannel::connect"
-line = 107
-crate = "pplx-space-common-grpc"
-resource = "client connection being set up"
-owner = "crates/l10_foundation/common"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l10_foundation/common/grpc/transport/src/test_support.rs"
-function = "Blackhole::bind"
-line = 18
-crate = "pplx-space-common-grpc"
-resource = "test listener socket"
-owner = "crates/l10_foundation/common"
-fix_by = "2027-03-31"
 
 [[allow]]
 file = "crates/l10_foundation/common/grpc/transport/src/upload_body.rs"
@@ -551,15 +515,6 @@ owner = "crates/l10_foundation/disk"
 fix_by = "2027-01-15"
 
 [[allow]]
-file = "crates/l10_foundation/grpc/lb/src/kubernetes.rs"
-function = "KubernetesEndpoints::connect"
-line = 54
-crate = "pplx-space-grpc-lb"
-resource = "client connection being set up"
-owner = "crates/l10_foundation/grpc"
-fix_by = "2027-03-31"
-
-[[allow]]
 file = "crates/l10_foundation/keyed/lock/src/lib.rs"
 function = "OwnedKeyedLockGate::lock"
 line = 149
@@ -596,15 +551,6 @@ owner = "crates/l10_foundation/kube"
 fix_by = "2027-01-15"
 
 [[allow]]
-file = "crates/l10_foundation/object/store/src/lib.rs"
-function = "ObjectCredentials::from_default_chain"
-line = 82
-crate = "pplx-space-object-store"
-resource = "credential snapshot being resolved"
-owner = "crates/l10_foundation/object"
-fix_by = "2027-03-31"
-
-[[allow]]
 file = "crates/l10_foundation/observability/src/lib.rs"
 function = "TelemetryGuard::shutdown_async"
 line = 694
@@ -612,15 +558,6 @@ crate = "pplx-space-observability"
 resource = "telemetry not yet drained"
 owner = "crates/l10_foundation/observability"
 fix_by = "2027-02-15"
-
-[[allow]]
-file = "crates/l10_foundation/service/mutex/src/lib.rs"
-function = "ServiceMutex::acquire"
-line = 83
-crate = "pplx-space-service-mutex"
-resource = "file lock on a blocking thread"
-owner = "crates/l10_foundation/service"
-fix_by = "2027-01-15"
 
 [[allow]]
 file = "crates/l10_foundation/ublk/transport/src/dev.rs"
@@ -704,15 +641,6 @@ owner = "crates/l10_foundation/upload"
 fix_by = "2027-02-15"
 
 [[allow]]
-file = "crates/l10_foundation/upload/writer/src/lib.rs"
-function = "UploadWriter::new"
-line = 249
-crate = "pplx-space-upload-writer"
-resource = "file handle conversion"
-owner = "crates/l10_foundation/upload"
-fix_by = "2027-03-31"
-
-[[allow]]
 file = "crates/l10_foundation/windows/vsock/src/listener.rs"
 function = "Listener::close"
 line = 305
@@ -772,15 +700,6 @@ function = "Tx::rollback"
 line = 244
 crate = "pplx-space-postgres-pool"
 resource = "database transaction outcome"
-owner = "crates/l30_storage/postgres"
-fix_by = "2027-01-15"
-
-[[allow]]
-file = "crates/l30_storage/postgres/pool/src/db.rs"
-function = "Tx::savepoint"
-line = 270
-crate = "pplx-space-postgres-pool"
-resource = "database savepoint or transaction being opened"
 owner = "crates/l30_storage/postgres"
 fix_by = "2027-01-15"
 
@@ -1434,28 +1353,10 @@ fix_by = "2027-03-31"
 
 [[allow]]
 file = "crates/l40_api/build/mgr/client/src/lib.rs"
-function = "BlobUploadSender::begin"
-line = 48
-crate = "pplx-space-build-mgr-client"
-resource = "blob upload stream being opened"
-owner = "crates/l40_api/build"
-fix_by = "2027-02-15"
-
-[[allow]]
-file = "crates/l40_api/build/mgr/client/src/lib.rs"
 function = "BlobUploadSender::commit"
 line = 62
 crate = "pplx-space-build-mgr-client"
 resource = "blob upload commit"
-owner = "crates/l40_api/build"
-fix_by = "2027-01-15"
-
-[[allow]]
-file = "crates/l40_api/build/mgr/engine/src/runtime.rs"
-function = "RuntimeBuild::prepare"
-line = 23
-crate = "pplx-space-build-mgr"
-resource = "guest build state being prepared"
 owner = "crates/l40_api/build"
 fix_by = "2027-01-15"
 
@@ -1505,69 +1406,6 @@ owner = "crates/l40_api/build"
 fix_by = "2027-02-15"
 
 [[allow]]
-file = "crates/l40_api/control/plane/src/public_template_operations.rs"
-function = "TemplateInUse::check"
-line = 213
-crate = "pplx-space-control-plane"
-resource = "read-only template usage check"
-owner = "crates/l40_api/control"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/control/plane/src/public_template_operations.rs"
-function = "TemplateInUse::check_on"
-line = 223
-crate = "pplx-space-control-plane"
-resource = "read-only template usage check"
-owner = "crates/l40_api/control"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/control/plane/src/routes/mod.rs"
-function = "AppState::from_pools_with_lifecycle"
-line = 257
-crate = "pplx-space-control-plane"
-resource = "server state being constructed"
-owner = "crates/l40_api/control"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/control/plane/src/routes/mod.rs"
-function = "AppState::from_pools_with_lifecycle_and_feature_flags"
-line = 287
-crate = "pplx-space-control-plane"
-resource = "server state being constructed"
-owner = "crates/l40_api/control"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/control/plane/src/routes/mod.rs"
-function = "AppState::from_shared_credentials_pool"
-line = 238
-crate = "pplx-space-control-plane"
-resource = "server state being constructed"
-owner = "crates/l40_api/control"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/control/plane/src/routes/rate_limit.rs"
-function = "RateLimitSettings::from_env"
-line = 264
-crate = "pplx-space-control-plane"
-resource = "configuration being loaded"
-owner = "crates/l40_api/control"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/control/plane/src/routes/rate_limit.rs"
-function = "RateLimitSettings::from_env"
-line = 275
-crate = "pplx-space-control-plane"
-resource = "configuration being loaded"
-owner = "crates/l40_api/control"
-fix_by = "2027-03-31"
-
-[[allow]]
 file = "crates/l40_api/credmgr/server/src/credential_provider.rs"
 function = "CredentialFetch::fetch"
 line = 48
@@ -1586,24 +1424,6 @@ owner = "crates/l40_api/credmgr"
 fix_by = "2027-02-15"
 
 [[allow]]
-file = "crates/l40_api/credmgr/server/src/tcp_auth.rs"
-function = "CredmgrTcpAuthLayer::projected_token"
-line = 113
-crate = "pplx-space-credmgr"
-resource = "auth layer and its background tasks being constructed"
-owner = "crates/l40_api/credmgr"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/internal/api/server/src/lib.rs"
-function = "ClusterApiService::from_env_with_security_state"
-line = 709
-crate = "pplx-space-internal-api-server"
-resource = "server state being constructed"
-owner = "crates/l40_api/internal"
-fix_by = "2027-03-31"
-
-[[allow]]
 file = "crates/l40_api/local/health/src/lib.rs"
 function = "LocalHealthServer::join"
 line = 414
@@ -1611,69 +1431,6 @@ crate = "pplx-space-local-health"
 resource = "health server thread exit"
 owner = "crates/l40_api/local"
 fix_by = "2027-02-15"
-
-[[allow]]
-file = "crates/l40_api/node/api/client/src/activation.rs"
-function = "RemoteIngressActivation::from_env"
-line = 62
-crate = "pplx-space-node-api-client"
-resource = "configuration being loaded"
-owner = "crates/l40_api/node"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/node/api/server/src/clients.rs"
-function = "BackendClients::connect"
-line = 84
-crate = "pplx-space-node-api-server"
-resource = "server state being constructed"
-owner = "crates/l40_api/node"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/node/ctl/kubernetes/src/lib.rs"
-function = "Controller::from_env"
-line = 63
-crate = "pplx-space-node-ctl-kubernetes"
-resource = "server state being constructed"
-owner = "crates/l40_api/node"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/node/mgr/server/src/disk_admission.rs"
-function = "DiskAdmission::from_env"
-line = 79
-crate = "pplx-space-node-mgr"
-resource = "configuration being loaded"
-owner = "crates/l40_api/node"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/node/mgr/server/src/disk_admission.rs"
-function = "DiskAdmission::new"
-line = 62
-crate = "pplx-space-node-mgr"
-resource = "cache disk admission state and its refresh"
-owner = "crates/l40_api/node"
-fix_by = "2027-02-15"
-
-[[allow]]
-file = "crates/l40_api/node/mgr/server/src/disk_admission/cache_handle.rs"
-function = "CacheDiskAdmissionHandle::with_initial_refresh"
-line = 28
-crate = "pplx-space-node-mgr"
-resource = "cache disk admission state and its refresh"
-owner = "crates/l40_api/node"
-fix_by = "2027-02-15"
-
-[[allow]]
-file = "crates/l40_api/node/runtime/core/src/volume_slot/record.rs"
-function = "RecordFile::lock_async"
-line = 197
-crate = "pplx-space-node-runtime-core"
-resource = "file lock on a blocking thread"
-owner = "crates/l40_api/node"
-fix_by = "2027-01-15"
 
 [[allow]]
 file = "crates/l40_api/oci/image/mount/src/lib.rs"
@@ -1764,51 +1521,6 @@ crate = "pplx-space-public-operation-engine"
 resource = "public response and idempotency record transaction"
 owner = "crates/l40_api/public"
 fix_by = "2027-01-15"
-
-[[allow]]
-file = "crates/l40_api/request/rate/limits/configmap/src/store.rs"
-function = "LimitsStore::connect"
-line = 54
-crate = "pplx-space-request-rate-limits-configmap"
-resource = "client connection being set up"
-owner = "crates/l40_api/request"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/rpc/auth/src/build.rs"
-function = "BuildAuthLayer::for_build_manager"
-line = 79
-crate = "pplx-space-rpc-auth"
-resource = "configuration being loaded"
-owner = "crates/l40_api/rpc"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/rpc/auth/src/build.rs"
-function = "BuildAuthLayer::for_node_api"
-line = 83
-crate = "pplx-space-rpc-auth"
-resource = "configuration being loaded"
-owner = "crates/l40_api/rpc"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/rpc/auth/src/build.rs"
-function = "BuildAuthLayer::for_template_publication"
-line = 87
-crate = "pplx-space-rpc-auth"
-resource = "configuration being loaded"
-owner = "crates/l40_api/rpc"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/rpc/auth/src/lib.rs"
-function = "NodeApiAuthLayer::from_config"
-line = 69
-crate = "pplx-space-rpc-auth"
-resource = "configuration being loaded"
-owner = "crates/l40_api/rpc"
-fix_by = "2027-03-31"
 
 [[allow]]
 file = "crates/l40_api/sandbox/lifecycle/src/drain_gate.rs"
@@ -2018,24 +1730,6 @@ owner = "crates/l40_api/sandbox"
 fix_by = "2027-01-15"
 
 [[allow]]
-file = "crates/l40_api/spaced/guest/client/src/lib.rs"
-function = "SpacedGuestClient::new"
-line = 41
-crate = "pplx-space-spaced-guest-client"
-resource = "connection being dialled"
-owner = "crates/l40_api/spaced"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/spaced/guest/client/src/lib.rs"
-function = "SpacedGuestClient::new_with_config"
-line = 45
-crate = "pplx-space-spaced-guest-client"
-resource = "connection being dialled"
-owner = "crates/l40_api/spaced"
-fix_by = "2027-03-31"
-
-[[allow]]
 file = "crates/l40_api/spaced/guest/server/src/platform/unix/mod.rs"
 function = "SpacedGuestService::run"
 line = 585
@@ -2045,24 +1739,6 @@ owner = "crates/l40_api/spaced"
 fix_by = "2027-01-15"
 
 [[allow]]
-file = "crates/l40_api/spaced/host/client/src/lib.rs"
-function = "SpacedHostClient::new_with_config"
-line = 196
-crate = "pplx-space-spaced-host-client"
-resource = "connection being dialled"
-owner = "crates/l40_api/spaced"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/spaced/host/client/src/lib.rs"
-function = "SpacedHostClient::new_with_config_and_expected_peer"
-line = 209
-crate = "pplx-space-spaced-host-client"
-resource = "connection being dialled"
-owner = "crates/l40_api/spaced"
-fix_by = "2027-03-31"
-
-[[allow]]
 file = "crates/l40_api/spaced/host/server/src/bridge.rs"
 function = "SpacedHostService::run"
 line = 964
@@ -2070,24 +1746,6 @@ crate = "pplx-space-spaced-host-server"
 resource = "host server sandboxes and sockets"
 owner = "crates/l40_api/spaced"
 fix_by = "2027-01-15"
-
-[[allow]]
-file = "crates/l40_api/substrate/kubernetes/src/lib.rs"
-function = "KubernetesState::try_from_env"
-line = 538
-crate = "pplx-space-substrate-kubernetes"
-resource = "server state being constructed"
-owner = "crates/l40_api/substrate"
-fix_by = "2027-03-31"
-
-[[allow]]
-file = "crates/l40_api/substrate/kubernetes/src/lib.rs"
-function = "KubernetesSubstrate::try_from_env"
-line = 1125
-crate = "pplx-space-substrate-kubernetes"
-resource = "server state being constructed"
-owner = "crates/l40_api/substrate"
-fix_by = "2027-03-31"
 
 [[allow]]
 file = "crates/l40_api/volmgr/client/src/lib.rs"
@@ -2252,54 +1910,6 @@ owner = "crates/l40_api/sbx"
 fix_by = "2027-03-31"
 
 [[unfinished_caller]]
-file = "crates/l40_api/sbx/mgr/server/src/guest_config.rs"
-function = "probe_spaced_guest_version"
-callee = "SpacedHostClient::new_with_config"
-line = 218
-owner = "crates/l40_api/sbx"
-fix_by = "2027-03-31"
-
-[[unfinished_caller]]
-file = "crates/l40_api/sbx/mgr/server/src/guest_config.rs"
-function = "apply_guest_config_to_spaced"
-callee = "SpacedHostClient::new_with_config"
-line = 247
-owner = "crates/l40_api/sbx"
-fix_by = "2027-03-31"
-
-[[unfinished_caller]]
-file = "crates/l40_api/sbx/mgr/server/src/guest_filesystem_flush.rs"
-function = "flush_guest_root_filesystem_before_stop"
-callee = "SpacedHostClient::new_with_config"
-line = 98
-owner = "crates/l40_api/sbx"
-fix_by = "2027-03-31"
-
-[[unfinished_caller]]
-file = "crates/l40_api/sbx/mgr/server/src/service/activation_support.rs"
-function = "wait_ready_via_spaced_host"
-callee = "SpacedHostClient::new_with_config"
-line = 1023
-owner = "crates/l40_api/sbx"
-fix_by = "2027-03-31"
-
-[[unfinished_caller]]
-file = "crates/l40_api/sbx/mgr/server/src/watchdog.rs"
-function = "read_guest_status_via_spaced_host"
-callee = "SpacedHostClient::new_with_config"
-line = 2733
-owner = "crates/l40_api/sbx"
-fix_by = "2027-03-31"
-
-[[unfinished_caller]]
-file = "crates/l40_api/sbx/mgr/server/src/watchdog.rs"
-function = "probe_spaced_host_health"
-callee = "SpacedHostClient::new_with_config"
-line = 2802
-owner = "crates/l40_api/sbx"
-fix_by = "2027-03-31"
-
-[[unfinished_caller]]
 file = "crates/l40_api/volmgr/server/src/btrfs_receive.rs"
 function = "run_supervised_pull_btrfs_receive"
 callee = "exchange_credentials"
@@ -2394,42 +2004,6 @@ function = "fatal_accept_error_reaches_supervision_without_backoff"
 callee = "AdmittedConnections::supervise"
 line = 147
 owner = "crates/l40_api/net"
-fix_by = "2027-03-31"
-
-# A test that drops it on purpose, or bounds it with a time limit.
-[[unfinished_caller]]
-file = "crates/l40_api/node/runtime/core/src/volume_slot/record/tests.rs"
-function = "a_caller_that_goes_away_while_it_waits_takes_no_lock"
-callee = "RecordFile::lock_async"
-line = 601
-owner = "crates/l40_api/node"
-fix_by = "2027-03-31"
-
-# A test that drops it on purpose, or bounds it with a time limit.
-[[unfinished_caller]]
-file = "crates/l40_api/node/runtime/core/src/volume_slot/record/tests.rs"
-function = "a_caller_that_goes_away_while_it_waits_takes_no_lock"
-callee = "RecordFile::lock_async"
-line = 607
-owner = "crates/l40_api/node"
-fix_by = "2027-03-31"
-
-# A test that drops it on purpose, or bounds it with a time limit.
-[[unfinished_caller]]
-file = "crates/l40_api/node/runtime/core/src/volume_slot/record/tests.rs"
-function = "a_caller_that_goes_away_while_it_waits_keeps_no_thread"
-callee = "RecordFile::lock_async"
-line = 1484
-owner = "crates/l40_api/node"
-fix_by = "2027-03-31"
-
-# A test time limit: a drop fails the test.
-[[unfinished_caller]]
-file = "crates/l40_api/spaced/host/server/tests/support/fixture.rs"
-function = "connect_client"
-callee = "SpacedHostClient::new_with_config"
-line = 101
-owner = "crates/l40_api/spaced"
 fix_by = "2027-03-31"
 
 [[allow]]

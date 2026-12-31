@@ -1,14 +1,13 @@
 //! A call that must not be dropped unfinished returns a guarded future.
 //!
-//! An async `pub` call that takes `self` by value, or returns `Self`, owns
-//! what it was given or what it makes, and a drop of its future stops it
-//! partway. Its future has to hold a `MustFinish` from before the first poll:
+//! An async `pub` call that takes `self` by value owns what it was given, and
+//! a drop of its future stops it partway. Its future has to hold a `MustFinish` from before the first poll:
 //! it returns `Guarded<_, Policy>`, or a future of the crate with such a
 //! field. A guard in `self` does not count, since a call can let it go on its
 //! way, and neither does one made inside an `async fn`, which does not exist
 //! before the first poll. Every crate of the workspace is checked. In the
-//! directories of `free_calls_in`, each `pub` free function that returns a
-//! future needs the same, whatever it takes and returns.
+//! directories of `free_calls_in`, a `pub` method that returns `Self`, and
+//! each `pub` free function that returns a future, needs the same.
 //!
 //! The calls that do not do this yet are listed in [`ALLOWLIST_FILE`], which
 //! only shrinks.
