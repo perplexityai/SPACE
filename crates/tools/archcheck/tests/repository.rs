@@ -283,3 +283,59 @@ fn sbxmgr_sqlite_schema_matches_the_migrators_sandbox_manager_database() {
     );
     assert!(found.is_empty(), "{found:#?}");
 }
+
+/// A new production suppression needs only its reason: under this
+/// repository's modes, the one without is refused and nothing else is.
+#[test]
+fn a_new_production_suppression_is_refused_only_without_a_reason() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let text = std::fs::read_to_string(root.join("ARCHITECTURE.toml"))
+        .expect("read the repository's ARCHITECTURE.toml");
+    let mut config: toml::Table = toml::from_str(&text).expect("ARCHITECTURE.toml is TOML");
+    config
+        .get_mut("rules")
+        .and_then(toml::Value::as_table_mut)
+        .expect("ARCHITECTURE.toml has [rules]")
+        .retain(|name, _| name == "crate_names" || name == "lint_suppressions");
+
+    let dir = tempfile::tempdir().expect("create a temporary workspace");
+    let written = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"sbx\"]\n[workspace.lints]\n".to_owned(),
+        ),
+        (
+            "sbx/Cargo.toml",
+            "[package]\nname = \"sbx\"\n[lib]\npath = \"src/lib.rs\"\n[lints]\nworkspace = true\n"
+                .to_owned(),
+        ),
+        (
+            "ARCHITECTURE.toml",
+            toml::to_string(&config).expect("serialize the configuration"),
+        ),
+        (
+            "architecture-baseline.toml",
+            "[crate_names]\n[lint_suppressions]\n".to_owned(),
+        ),
+        (
+            "sbx/src/lib.rs",
+            "#[allow(dead_code, reason = \"made up\")]\nfn explained() {}\n\
+             #[allow(dead_code)]\nfn unexplained() {}\n"
+                .to_owned(),
+        ),
+    ];
+    for (path, text) in written {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("a parent directory")).expect("create it");
+        std::fs::write(path, text).expect("write a workspace file");
+    }
+    let ctx = Context::load(dir.path()).expect("the workspace loads");
+    let refused: Vec<_> = check(&ctx)
+        .into_iter()
+        .filter(|finding| finding.mode.is_required())
+        .map(|finding| (finding.behaviour, finding.message()))
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert_eq!(refused[0].0, "reason", "{refused:#?}");
+    assert!(refused[0].1.contains("unexplained"), "{refused:#?}");
+}
