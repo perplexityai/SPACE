@@ -1,12 +1,11 @@
-"""Non-empty guest egress exceptions on worker node-manager, judged in a real guest.
+"""Non-empty guest egress exceptions on worker node-manager: rule comments, order, and two guest TCP outcomes.
 
-Operators configure `SPACE_NODEMGR_GUEST_EGRESS_ALLOW_DESTINATIONS` and
-`SPACE_NODEMGR_GUEST_EGRESS_DENY_CIDRS` on node-manager so specific TCP
-destinations bypass the pre-TPROXY RFC1918 and deny-CIDR drops while denied
-CIDRs drop all guest traffic before TPROXY. No Kind chart sets non-empty
-exceptions by default, so this scenario sets both on worker `space-node-manager`
-under its mutation Lease, checks the real `nft -j` chain and live guest traffic
-to a worker-local test address (`198.18.71.1`), and restores the standing env.
+No Kind chart sets `SPACE_NODEMGR_GUEST_EGRESS_ALLOW_DESTINATIONS` or
+`SPACE_NODEMGR_GUEST_EGRESS_DENY_CIDRS` by default. This module rolls both onto
+worker `space-node-manager` under its mutation Lease, checks
+`pre_tproxy_guardrails` rule comments and ordering via `nft -j` alongside guest
+TCP outcomes to two worker-local test ports on `198.18.71.1` (`:18082` succeeds,
+`:18081` times out without connecting), and restores the standing env.
 """
 
 from __future__ import annotations
@@ -66,7 +65,7 @@ def pre_tproxy_rule_comments(readback: FirewallRulesReadback) -> list[str]:
 
 
 class GuestEgressExceptionsAssertions:
-    """Configure non-empty guest egress exceptions on worker node-manager, judge nft and guest traffic, then restore."""
+    """Configure non-empty guest egress exceptions on worker node-manager, check rule comments/order and two TCP outcomes, then restore."""
 
     def __init__(
         self,
@@ -152,7 +151,7 @@ class GuestEgressExceptionsAssertions:
         )
 
     def expect_blocked(self, guest: Ecw, port: int, *, stage: str) -> None:
-        """Every connect to `DESTINATION:port` times out before TPROXY without completing."""
+        """Every TCP connect to `DESTINATION:port` times out without completing (`rc=28`, `time_connect=0`)."""
 
         command = BLOCKED_PROBE.format(
             timeout=PROBE_TIMEOUT_SECONDS,
