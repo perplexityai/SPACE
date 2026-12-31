@@ -614,7 +614,9 @@ pub enum ControlError {
     /// The request could not be sent or the answer could not be read.
     #[error("the call broke: {0}")]
     Io(#[source] io::Error),
-    /// The call took longer than its limit.
+    /// The call took longer than its limit. It is then not known whether the
+    /// program got the request, or did what it asks: a request that was sent
+    /// in time is not taken back.
     #[error("no answer within the limit")]
     TimedOut,
     /// The socket was closed before a whole answer came.

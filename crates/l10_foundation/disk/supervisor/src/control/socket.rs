@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::{UnixListener, UnixSocket, UnixStream};
 use tokio::task::JoinSet;
 
-use crate::{after, within};
+use crate::{after, expired, within};
 
 use super::WritesHeld;
 use super::{
@@ -138,9 +138,14 @@ async fn exchange(
     request: Request,
     limit: Duration,
 ) -> Result<Answer, ControlError> {
+    let deadline = after(limit);
     let exchange = async {
         let mut stream = connect(socket, is_server, must_refuse).await?;
         let line = encode_request(request).map_err(ControlError::Io)?;
+        // The connect and its checks can take all of the limit in one poll.
+        if expired(deadline) {
+            return Err(ControlError::TimedOut);
+        }
         stream.write_all(&line).await.map_err(ControlError::Io)?;
         match read_line(&mut stream).await.map_err(ControlError::Io)? {
             Line::Whole(line) => decode_answer(&line),
@@ -148,7 +153,7 @@ async fn exchange(
             Line::Closed => Err(ControlError::Closed),
         }
     };
-    match within(after(limit), exchange).await {
+    match within(deadline, exchange).await {
         Some(Ok(Answer::Refused(refusal))) => Err(ControlError::Refused(refusal)),
         Some(answer) => answer,
         None => Err(ControlError::TimedOut),
@@ -480,7 +485,8 @@ pub fn bind_control(path: &Path) -> io::Result<UnixListener> {
 /// A peer of another user than [`ServeOptions::allowed_uid`] and
 /// [`ServeOptions::also_allowed_uid`] gets no answer: its connection is
 /// closed. So is a peer that sends no whole line within
-/// [`ServeOptions::request_limit`].
+/// [`ServeOptions::request_limit`]. That limit is also for when the line is
+/// read here: a request that is read after it is not handled.
 pub async fn serve_control(
     listener: UnixListener,
     handler: Arc<dyn ControlHandler>,

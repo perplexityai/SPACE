@@ -27,7 +27,7 @@ use tokio::task::JoinSet;
 
 use super::socket::{self, Line};
 use super::{ControlError, DEFAULT_MAX_PEERS, IsServer, MAX_MESSAGE_BYTES};
-use crate::{after, within};
+use crate::{after, expired, within};
 
 #[cfg(test)]
 mod tests;
@@ -246,7 +246,8 @@ async fn serve_peer(
 }
 
 /// One call with files on a connection of its own; returns the answer's line.
-/// The server at `socket` is checked as for [`super::SocketControl`].
+/// The server at `socket` is checked as for [`super::SocketControl`]. After
+/// [`ControlError::TimedOut`] it is not known whether the server took the call.
 pub async fn call_with_files(
     socket: &Path,
     is_server: Option<&IsServer>,
@@ -254,8 +255,13 @@ pub async fn call_with_files(
     files: &[BorrowedFd<'_>],
     limit: Duration,
 ) -> Result<Vec<u8>, ControlError> {
+    let deadline = after(limit);
     let call = async {
         let mut stream = socket::connect(socket, is_server, false).await?;
+        // The connect and its checks can take all of the limit in one poll.
+        if expired(deadline) {
+            return Err(ControlError::TimedOut);
+        }
         // A refusal can be written while the rest is still being sent, so a
         // send that found the peer gone does not stand in the answer's way.
         // After another failure both sides could wait for each other.
@@ -280,7 +286,7 @@ pub async fn call_with_files(
             (Ok(Line::Closed), Ok(())) => Err(ControlError::Closed),
         }
     };
-    within(after(limit), call)
+    within(deadline, call)
         .await
         .unwrap_or(Err(ControlError::TimedOut))
 }

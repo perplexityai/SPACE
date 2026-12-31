@@ -4,6 +4,8 @@
 //! the call to that program, [`control::SocketControl`], and the serving side
 //! of the same protocol.
 
+use std::pin::pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::time::{Instant, timeout_at};
@@ -16,13 +18,29 @@ pub(crate) fn after(limit: Duration) -> Option<Instant> {
     Instant::now().checked_add(limit)
 }
 
-/// Runs `call` until `deadline`. `None` means that the deadline came first.
+/// Whether `deadline` has come.
+pub(crate) fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Runs `call` until `deadline`. `None` means that the deadline came first:
+/// `call` is not polled from then on, and what it ends with then is dropped.
 pub(crate) async fn within<T>(
     deadline: Option<Instant>,
     call: impl Future<Output = T>,
 ) -> Option<T> {
-    match deadline {
-        Some(deadline) => timeout_at(deadline, call).await.ok(),
-        None => Some(call.await),
-    }
+    let Some(at) = deadline else {
+        return Some(call.await);
+    };
+    let mut call = pin!(call);
+    // `timeout_at` polls the call before it looks at the clock, and a call
+    // that is ready by then would win however late it is.
+    let call = std::future::poll_fn(|context| {
+        if expired(deadline) {
+            return Poll::Pending;
+        }
+        call.as_mut().poll(context)
+    });
+    let done = timeout_at(at, call).await.ok();
+    done.filter(|_| !expired(deadline))
 }

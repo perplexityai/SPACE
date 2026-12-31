@@ -1201,3 +1201,66 @@ fn bind_control_says_that_a_umask_took_a_bit_of_the_mode() {
     let bound = bound.map_err(|error| error.kind());
     assert_eq!(bound, Err(ErrorKind::PermissionDenied));
 }
+
+/// A limit short enough to stall past, and a stall that is past it.
+const SHORT: Duration = Duration::from_millis(50);
+const STALL: Duration = Duration::from_millis(100);
+
+/// The reply and the end of the limit are both there when the caller runs
+/// again: the reply is late.
+#[tokio::test]
+async fn a_reply_that_is_read_after_the_limit_is_not_taken() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("c.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let peer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut reader = BufReader::new(&mut stream);
+        reader.read_until(b'\n', &mut request).await.unwrap();
+        // The whole runtime stands, and the reply is written meanwhile.
+        std::thread::sleep(STALL);
+        let mut stream = stream.into_std().unwrap();
+        std::io::Write::write_all(&mut stream, &encode_answer(&Answer::Stopped).unwrap()).unwrap();
+        stream
+    };
+    let (got, _peer) = tokio::join!(SocketControl.stop(&socket, SHORT), peer);
+    assert!(matches!(got, Err(ControlError::TimedOut)), "{got:?}");
+}
+
+#[tokio::test]
+async fn a_request_that_is_read_after_the_limit_is_not_handled() {
+    let served = serve_with(serving(), |options| options.request_limit = SHORT);
+    let mut peer = std::os::unix::net::UnixStream::connect(&served.socket).unwrap();
+    // The peer is taken and waits for its line.
+    tokio::time::sleep(SHORT / 5).await;
+    std::thread::sleep(STALL);
+    let stop = encode_request(Request::Stop).unwrap();
+    std::io::Write::write_all(&mut peer, &stop).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let mut peer = UnixStream::from_std(peer).unwrap();
+    let mut answer = Vec::new();
+    let _ = peer.read_to_end(&mut answer).await;
+    assert_eq!(String::from_utf8(answer).unwrap(), "");
+    // The stop was not done: the program still serves.
+    assert_eq!(ask(&served.socket).await, serving());
+}
+
+/// The check of the server can use up the limit with no wait in between: the
+/// request, which can change the program, must then stay here.
+#[tokio::test]
+async fn nothing_is_sent_once_the_limit_has_passed() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("c.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let slow = ServerControl::new(Arc::new(|_: &Path, _| {
+        std::thread::sleep(STALL);
+        true
+    }));
+    let got = slow.stop(&socket, SHORT).await;
+    assert!(matches!(got, Err(ControlError::TimedOut)), "{got:?}");
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut sent = Vec::new();
+    stream.read_to_end(&mut sent).await.unwrap();
+    assert_eq!(String::from_utf8(sent).unwrap(), "");
+}

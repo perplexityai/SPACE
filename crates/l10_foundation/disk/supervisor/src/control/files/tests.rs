@@ -303,3 +303,40 @@ async fn a_send_that_fails_between_messages_ends_the_call() {
     }
     panic!("the first message was never sent");
 }
+
+#[tokio::test]
+async fn a_call_that_ends_after_the_limit_reaches_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let limit = Duration::from_millis(50);
+    let (path, taken) = serve(folder.path(), own_uid(), limit);
+    let mut stream = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    // The peer is taken and waits for its line.
+    tokio::time::sleep(limit / 5).await;
+    std::thread::sleep(limit * 2);
+    std::io::Write::write_all(&mut stream, b"{}\n").unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let mut stream = UnixStream::from_std(stream).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer).await;
+    assert!(answer.is_empty(), "{answer:?}");
+    assert_eq!(taken.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn no_file_is_sent_once_the_limit_has_passed() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("hand.sock");
+    let listener = bind_control(&path).unwrap();
+    let limit = Duration::from_millis(50);
+    let slow = move |_: &std::path::Path, _| {
+        std::thread::sleep(limit * 2);
+        true
+    };
+    let got = call_with_files(&path, Some(&slow), b"{}\n", &[], limit).await;
+    assert!(matches!(got, Err(ControlError::TimedOut)), "{got:?}");
+    let (mut server, _) = listener.accept().await.unwrap();
+    let mut sent = Vec::new();
+    server.read_to_end(&mut sent).await.unwrap();
+    assert!(sent.is_empty(), "{sent:?}");
+}
