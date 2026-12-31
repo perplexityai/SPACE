@@ -3,11 +3,13 @@ use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db, try_pg_t
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use super::test_support::{SnapshotSeed, SnapshotStamps, snapshot_stamps, upsert_snapshot};
 use super::{
     EnvironmentRefsWrite, EnvironmentRefusal, LocalBackupReportedAt, NodeStatusPublication,
-    environment_evidence, environment_refusal, reads_twin_metadata, serves_s3_volumes,
+    environment_evidence, environment_refusal, node_in_boot_now, node_seen_in_another_boot_after,
+    node_stored_boot_is, reads_twin_metadata, serves_s3_volumes,
     serves_s3_volumes_on_fresh_snapshot, upsert_from_publish,
 };
 
@@ -599,5 +601,197 @@ async fn snapshot_stamps_reads_what_a_publication_wrote() -> TestResult {
             environment_refs_received_at: None,
         })
     );
+    Ok(())
+}
+
+const BOOT_A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const BOOT_B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+/// A publication of `node` that carries a node-ctl status naming `boot`, or no
+/// node-ctl status at all.
+async fn publish_boot(
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
+    node: NodeId,
+    boot: Option<&str>,
+) -> TestResult {
+    let document = boot.map(|boot| serde_json::json!({ "boot_id": boot }));
+    upsert_from_publish(
+        executor,
+        &NodeStatusPublication {
+            node_ctl: document.as_ref(),
+            ..stamping(
+                node,
+                false,
+                LocalBackupReportedAt::Preserve,
+                EnvironmentRefsWrite::Preserve,
+            )
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// What the three boot predicates answer about `boot` for records made at
+/// `made_at`, in the order stored, now, another boot since.
+async fn boot_answers(
+    pool: &PgPool,
+    node: NodeId,
+    boot: &str,
+    made_at: OffsetDateTime,
+) -> TestResult<(bool, bool, bool)> {
+    let statement = sql!(format!(
+        "SELECT {}, {}, {}
+         FROM (SELECT $1 AS node_id) asked
+         LEFT JOIN node_status_snapshots nss ON nss.node_id = asked.node_id",
+        node_stored_boot_is("nss", "$2::uuid"),
+        node_in_boot_now("nss", "$2::uuid"),
+        node_seen_in_another_boot_after("nss", "$2::uuid", "$3::timestamptz"),
+    ));
+    Ok(
+        sqlx::query_as::<_, (bool, bool, bool)>(sqlx::AssertSqlSafe(statement))
+            .bind(node)
+            .bind(boot)
+            .bind(made_at)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+async fn database_now(pool: &PgPool) -> TestResult<OffsetDateTime> {
+    Ok(sqlx::query_scalar(sql!("SELECT clock_timestamp()"))
+        .fetch_one(pool)
+        .await?)
+}
+
+async fn boot_test_node() -> TestResult<(pplx_space_db_test_fixtures::TestDb, NodeId)> {
+    let db = pg_test_db().await?;
+    let node = NodeId::new();
+    insert_ready_worker_node(&db.pool, node).await?;
+    Ok((db, node))
+}
+
+/// The stored boot id is compared as text: only the same UUID matches, a bad
+/// document is FALSE and no error, and a node without a snapshot is FALSE.
+/// Only "now" asks for freshness.
+#[tokio::test(flavor = "current_thread")]
+async fn the_stored_boot_id_matches_only_the_same_uuid() -> TestResult {
+    let (db, node) = boot_test_node().await?;
+    let long_ago = database_now(&db.pool).await? - time::Duration::hours(1);
+    assert_eq!(
+        boot_answers(&db.pool, node, BOOT_A, long_ago).await?,
+        (false, false, false),
+        "no snapshot"
+    );
+    upsert_snapshot(&db.pool, node, SnapshotSeed::default()).await?;
+    let same = format!(r#"{{"boot_id": "{BOOT_A}"}}"#);
+    let other = format!(r#"{{"boot_id": "{BOOT_B}"}}"#);
+    let upper = format!(r#"{{"boot_id": "{}"}}"#, BOOT_B.to_uppercase());
+    // (document, stored boot is A, another boot than A)
+    for (document, is_a, another) in [
+        (None, false, false),
+        (Some("{}"), false, false),
+        (Some(r#"{"boot_id": null}"#), false, false),
+        (Some(r#"{"boot_id": 7}"#), false, false),
+        (Some(r#"{"boot_id": "not a boot id"}"#), false, false),
+        (Some(upper.as_str()), false, false),
+        (Some(same.as_str()), true, false),
+        (Some(other.as_str()), false, true),
+    ] {
+        for (stale_in_secs, fresh) in [(60.0, true), (-1.0, false)] {
+            sqlx::query(sql!(
+                "UPDATE node_status_snapshots
+                 SET node_ctl = $2::jsonb,
+                     observed_at = clock_timestamp(),
+                     stale_after = clock_timestamp() + make_interval(secs => $3)
+                 WHERE node_id = $1"
+            ))
+            .bind(node)
+            .bind(document)
+            .bind(stale_in_secs)
+            .execute(&db.pool)
+            .await?;
+            assert_eq!(
+                boot_answers(&db.pool, node, BOOT_A, long_ago).await?,
+                (is_a, is_a && fresh, another),
+                "{document:?} fresh={fresh}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// "Another boot since" needs the snapshot to be observed strictly later than
+/// the record was made.
+#[tokio::test(flavor = "current_thread")]
+async fn another_boot_counts_only_when_observed_later() -> TestResult {
+    let (db, node) = boot_test_node().await?;
+    publish_boot(&db.pool, node, Some(BOOT_B)).await?;
+    let observed_at: OffsetDateTime = sqlx::query_scalar(sql!(
+        "SELECT observed_at FROM node_status_snapshots WHERE node_id = $1"
+    ))
+    .bind(node)
+    .fetch_one(&db.pool)
+    .await?;
+    for (made_at, another) in [
+        (observed_at - time::Duration::microseconds(1), true),
+        (observed_at, false),
+        (observed_at + time::Duration::microseconds(1), false),
+    ] {
+        let (_, _, seen) = boot_answers(&db.pool, node, BOOT_A, made_at).await?;
+        assert_eq!(seen, another, "{made_at}");
+    }
+    Ok(())
+}
+
+/// A publication of the old boot that began before a record was made does not
+/// count against it, however late it commits.
+#[tokio::test(flavor = "current_thread")]
+async fn a_publication_begun_before_the_record_does_not_count_when_it_commits_late() -> TestResult {
+    let (db, node) = boot_test_node().await?;
+    publish_boot(&db.pool, node, Some(BOOT_B)).await?;
+    let mut late = db.pool.begin().await?;
+    publish_boot(&mut *late, node, Some(BOOT_A)).await?;
+    let made_at = database_now(&db.pool).await?;
+    late.commit().await?;
+
+    let (_, _, seen) = boot_answers(&db.pool, node, BOOT_B, made_at).await?;
+    assert!(!seen);
+    Ok(())
+}
+
+/// A record is made only while the stored boot id is its own. After that, a
+/// sender that leaves the node-ctl status out, as it could after a reboot,
+/// cannot make the node look rebooted: the stored boot id stays.
+#[tokio::test(flavor = "current_thread")]
+async fn a_publication_without_node_status_never_shows_another_boot_than_the_records() -> TestResult
+{
+    let (db, node) = boot_test_node().await?;
+    publish_boot(&db.pool, node, Some(BOOT_A)).await?;
+    let made_at = database_now(&db.pool).await?;
+    let (may_be_made, _, _) = boot_answers(&db.pool, node, BOOT_A, made_at).await?;
+    assert!(may_be_made);
+    let (from_unseen_boot, _, _) = boot_answers(&db.pool, node, BOOT_B, made_at).await?;
+    assert!(!from_unseen_boot);
+
+    publish_boot(&db.pool, node, None).await?;
+
+    let (stored, _, seen) = boot_answers(&db.pool, node, BOOT_A, made_at).await?;
+    assert!(stored);
+    assert!(!seen);
+    Ok(())
+}
+
+/// A known limit: a late copy of the old boot's publication whose transaction
+/// starts after a record of the new boot was made reads as another boot.
+#[tokio::test(flavor = "current_thread")]
+async fn a_late_copy_of_an_older_boot_is_taken_for_another_boot() -> TestResult {
+    let (db, node) = boot_test_node().await?;
+    publish_boot(&db.pool, node, Some(BOOT_B)).await?;
+    let made_at = database_now(&db.pool).await?;
+
+    publish_boot(&db.pool, node, Some(BOOT_A)).await?;
+
+    let (_, _, seen) = boot_answers(&db.pool, node, BOOT_B, made_at).await?;
+    assert!(seen);
     Ok(())
 }

@@ -492,6 +492,60 @@ pub fn serves_s3_volumes_on_fresh_snapshot(snapshot_alias: &str) -> String {
     )
 }
 
+/// A boolean SQL predicate, TRUE iff the node status snapshot aliased as
+/// `snapshot_alias` holds `boot_expr`, a `uuid` SQL expression, as the node's
+/// boot id (`node_ctl.boot_id`). FALSE, never NULL, when there is no snapshot
+/// or no boot id. The document's text is compared, never cast, so a bad value
+/// is FALSE and not an error.
+///
+/// Says nothing about freshness: it asks which boot was last heard of, which
+/// stays true while node-ctl is down.
+pub fn node_stored_boot_is(snapshot_alias: &str, boot_expr: &str) -> String {
+    format!("COALESCE({snapshot_alias}.node_ctl ->> 'boot_id' = ({boot_expr})::text, FALSE)")
+}
+
+/// [`node_stored_boot_is`] on a snapshot that's fresh, as
+/// [`serves_s3_volumes_on_fresh_snapshot`] takes it: the snapshot is fresh,
+/// and the boot id in it can be older. A failed-create mark also renews
+/// freshness and keeps the boot id.
+pub fn node_in_boot_now(snapshot_alias: &str, boot_expr: &str) -> String {
+    format!(
+        "COALESCE({stored} AND {fresh}, FALSE)",
+        stored = node_stored_boot_is(snapshot_alias, boot_expr),
+        fresh = snapshot_fresh(snapshot_alias, STATEMENT_TIME),
+    )
+}
+
+/// A boolean SQL predicate, TRUE iff the snapshot holds a boot id other than
+/// `boot_expr` and was observed later than `time_expr`, a `timestamptz` SQL
+/// expression. FALSE, never NULL, otherwise, including when the stored value
+/// isn't a lower-case hyphenated UUID. No freshness: a node that rebooted and
+/// then stopped publishing has still rebooted.
+///
+/// `observed_at` is the start of the transaction that wrote the publication,
+/// not its commit and never a time from the node. A publication of an older
+/// boot that was already being written before `time_expr` therefore never
+/// counts, however late it commits. Two limits remain. A late copy of an older
+/// boot's publication whose transaction starts after `time_expr` does count.
+/// And a failed-create mark moves `observed_at` without a publication, so a
+/// stored boot id that already differs then counts.
+///
+/// A caller must not remove anything on one TRUE answer alone. It must see
+/// this hold in two checks that are more than one node-ctl poll interval
+/// apart, which gives a node that is publishing time to replace a late copy.
+pub fn node_seen_in_another_boot_after(
+    snapshot_alias: &str,
+    boot_expr: &str,
+    time_expr: &str,
+) -> String {
+    format!(
+        "COALESCE({snapshot_alias}.node_ctl ->> 'boot_id' \
+             ~ '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$' \
+         AND {snapshot_alias}.node_ctl ->> 'boot_id' <> ({boot_expr})::text \
+         AND {snapshot_alias}.observed_at > ({time_expr}), FALSE)"
+    )
+}
+
 fn inventory_complete(snapshot_alias: &str) -> String {
     format!("{snapshot_alias}.execution_inventory_status = 'complete'")
 }

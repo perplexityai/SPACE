@@ -59,6 +59,7 @@ impl Node {
                 sync_overrides: Vec::new(),
                 reads_twin_metadata: None,
                 serves_s3_volumes: None,
+                boot_id: None,
             }),
             ..Default::default()
         }))
@@ -250,4 +251,59 @@ fn the_s3_volume_ability_is_written_as_reported_or_null() {
         });
         assert_eq!(document.get("serves_s3_volumes"), Some(&written));
     }
+}
+
+/// The stored `node_ctl` document carries a boot id only when the reported text
+/// is a UUID, in the form the store compares; anything else is `null`.
+#[test]
+fn the_boot_id_is_stored_only_as_a_lower_case_uuid() {
+    let boot = serde_json::json!("0f8fad5b-d9cb-469f-a165-70867728950e");
+    for (reported, written) in [
+        (Some("0f8fad5b-d9cb-469f-a165-70867728950e"), boot.clone()),
+        (Some("0F8FAD5B-D9CB-469F-A165-70867728950E"), boot.clone()),
+        (Some("{0f8fad5b-d9cb-469f-a165-70867728950e}"), boot),
+        (Some("not a boot id"), serde_json::Value::Null),
+        (Some(""), serde_json::Value::Null),
+        (None, serde_json::Value::Null),
+    ] {
+        let document = crate::node_ctl_status_json(NodeCtlStatus {
+            boot_id: reported.map(str::to_owned),
+            ..Default::default()
+        });
+        assert_eq!(document.get("boot_id"), Some(&written), "{reported:?}");
+    }
+}
+
+/// The publish call itself stores the boot id in the form the store compares,
+/// and clears it when a later publication's is not one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_publication_stores_its_boot_id_as_a_lower_case_uuid() -> TestResult {
+    let Some(node) = node().await? else {
+        return Ok(());
+    };
+    for (reported, stored) in [
+        (
+            "0F8FAD5B-D9CB-469F-A165-70867728950E",
+            Some("0f8fad5b-d9cb-469f-a165-70867728950e"),
+        ),
+        ("not a boot id", None),
+    ] {
+        node.publish(Some(PublishedNodeStatus {
+            node_ctl: Some(NodeCtlStatus {
+                reachable: true,
+                boot_id: Some(reported.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await?;
+        let boot_id: Option<String> = sqlx::query_scalar(sql!(
+            "SELECT node_ctl ->> 'boot_id' FROM node_status_snapshots WHERE node_id = $1"
+        ))
+        .bind(node.node_id)
+        .fetch_one(&node.db.pool)
+        .await?;
+        assert_eq!(boot_id.as_deref(), stored, "{reported}");
+    }
+    Ok(())
 }

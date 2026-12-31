@@ -226,13 +226,15 @@ fn scheduling_status_label(status: i32) -> &'static str {
 /// The `node_status_snapshots.node_ctl` document. A field a publication
 /// leaves out is written as `null`, so a publication from a node that no
 /// longer reports one clears it. `reads_twin_metadata` and `serves_s3_volumes`
-/// are read by the `pplx_space_node_status_store` predicates of those names.
+/// are read by the `pplx_space_node_status_store` predicates of those names,
+/// and `boot_id` by its boot predicates.
 fn node_ctl_status_json(status: NodeCtlStatus) -> serde_json::Value {
     serde_json::json!({
         "reachable": status.reachable,
         "error": status.error,
         "reads_twin_metadata": status.reads_twin_metadata,
         "serves_s3_volumes": status.serves_s3_volumes,
+        "boot_id": status.boot_id.as_deref().and_then(canonical_boot_id),
         "reconciliations": status
             .reconciliations
             .into_iter()
@@ -254,6 +256,14 @@ fn node_ctl_status_json(status: NodeCtlStatus) -> serde_json::Value {
             })
             .collect::<Vec<_>>(),
     })
+}
+
+/// A reported boot id in the form the store compares: a UUID in its 36
+/// character lower-case form. `None` for anything else.
+fn canonical_boot_id(reported: &str) -> Option<String> {
+    uuid::Uuid::try_parse(reported)
+        .ok()
+        .map(|id| id.to_string())
 }
 
 struct PublishedNodeStatusDb {

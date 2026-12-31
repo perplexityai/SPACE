@@ -49,6 +49,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 use tracing::Instrument as _;
 
+mod boot_id;
 mod cluster_reconcile_trigger;
 mod dirty_state;
 mod facets;
@@ -525,6 +526,9 @@ struct NodeCtlWorker {
     /// process-wide lazy client in production, one of its own in a test.
     template_manager: TemplateManagerGrpcClient,
     orphan_inventory: Box<dyn OrphanInventoryObserver>,
+    /// The boot this node is in ([`boot_id::read`]), as each published status
+    /// carries it.
+    boot_id: Option<String>,
     /// What each published status says about S3-backed volumes comes from.
     volume_parts: Arc<dyn volume_ability_report::VolumePartSources>,
     volume_answer: volume_ability_report::VolumeAnswer,
@@ -817,6 +821,7 @@ pub async fn run(
         node_manager: node_manager.clone(),
         template_manager: pplx_space_template_mgr_client::lazy(),
         orphan_inventory: Box::new(orphan_inventory::Observer::default()),
+        boot_id: boot_id::read(&boot_id::KernelBootId),
         volume_parts: Arc::new(volume_ability_report::NodeProcessVolumeParts {
             calls: volume_ability_report::LocalVolumeCalls {
                 sandbox_manager: pplx_space_sbx_mgr_client::lazy(),
@@ -2149,6 +2154,7 @@ impl NodeCtlWorker {
                     sync_overrides: Vec::new(),
                     reads_twin_metadata,
                     serves_s3_volumes: Some(serves_s3_volumes),
+                    boot_id: self.boot_id.clone(),
                 };
             }
         };
@@ -2163,6 +2169,7 @@ impl NodeCtlWorker {
                     sync_overrides: Vec::new(),
                     reads_twin_metadata,
                     serves_s3_volumes: Some(serves_s3_volumes),
+                    boot_id: self.boot_id.clone(),
                 };
             }
         };
@@ -2173,6 +2180,7 @@ impl NodeCtlWorker {
             sync_overrides,
             reads_twin_metadata,
             serves_s3_volumes: Some(serves_s3_volumes),
+            boot_id: self.boot_id.clone(),
         }
     }
 
