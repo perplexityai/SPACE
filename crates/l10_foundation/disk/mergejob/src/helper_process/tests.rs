@@ -11,8 +11,8 @@ use std::future::Future;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nix::sys::resource::{Resource, setrlimit};
@@ -319,18 +319,18 @@ impl Locked {
 
 /// The process of the helper of `directory`, once it has started its program.
 fn helper_of(directory: &Path) -> Option<i32> {
-    let wanted = [
-        DIRECTORY_ENV.as_bytes(),
-        b"=",
-        directory.as_os_str().as_bytes(),
-    ]
-    .concat();
+    let name = [DIRECTORY_ENV.as_bytes(), b"="].concat();
+    let folder = directory.canonicalize().ok()?;
     fs::read_dir("/proc").unwrap().find_map(|entry| {
         let pid = entry.ok()?.file_name().to_str()?.parse().ok()?;
         let environment = fs::read(format!("/proc/{pid}/environ")).ok()?;
         environment
             .split(|byte| *byte == 0)
-            .any(|variable| variable == wanted)
+            .filter_map(|variable| variable.strip_prefix(name.as_slice()))
+            .any(|path| {
+                let path = Path::new(OsStr::from_bytes(path));
+                path.canonicalize().is_ok_and(|path| path == folder)
+            })
             .then_some(pid)
     })
 }
@@ -1163,4 +1163,182 @@ fn no_helper_starts_while_one_of_a_dropped_build_is_not_reaped() {
     });
     assert_built(&outcome);
     assert!(has_ended(pid));
+}
+
+/// A volume folder behind a link, and a second folder with the same layers and
+/// a temporary file of the same name, which no work of the first may touch.
+struct Linked {
+    locked: Locked,
+    other: tempfile::TempDir,
+    _links: tempfile::TempDir,
+    link: PathBuf,
+}
+
+impl Linked {
+    fn new() -> Self {
+        let mut locked = Locked::new();
+        let other = tempfile::tempdir().unwrap();
+        for layer in ["1.layer", "2.layer"] {
+            let from = locked.directory.path().join(layer);
+            fs::copy(from, other.path().join(layer)).unwrap();
+        }
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("volume");
+        std::os::unix::fs::symlink(locked.directory.path(), &link).unwrap();
+        locked.request.directory.clone_from(&link);
+        let linked = Self {
+            locked,
+            other,
+            _links: links,
+            link,
+        };
+        fs::write(linked.others_temporary(), b"theirs").unwrap();
+        linked
+    }
+
+    fn others_temporary(&self) -> PathBuf {
+        let name = merged_temporary_name(&self.locked.request.file);
+        self.other.path().join(name)
+    }
+
+    fn assert_other_untouched(&self) {
+        assert_eq!(fs::read(self.others_temporary()).unwrap(), b"theirs");
+        assert!(!self.other.path().join(&self.locked.request.file).exists());
+    }
+}
+
+fn retarget(link: &Path, to: &Path) {
+    fs::remove_file(link).unwrap();
+    std::os::unix::fs::symlink(to, link).unwrap();
+}
+
+#[tokio::test]
+async fn a_helper_stays_in_the_folder_it_locked_when_its_link_changes() {
+    let linked = Linked::new();
+    let waiting = helper("child_that_merges");
+    let mut build = Box::pin(waiting.build(&linked.locked.request));
+    let pid = started(&mut build, linked.locked.directory.path()).await;
+    let asked = tokio::time::Instant::now();
+    while !waits_for_a_lock(pid) {
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    retarget(&linked.link, linked.other.path());
+    linked.locked.lock.unlock().unwrap();
+
+    assert_built(&build.await);
+    assert!(linked.locked.merged().exists());
+    linked.assert_other_untouched();
+}
+
+#[tokio::test]
+async fn the_file_of_an_ended_helper_is_removed_from_its_own_folder_when_its_link_changes() {
+    let linked = Linked::new();
+    linked.locked.lock.unlock().unwrap();
+    let held = helper("child_that_never_ends_its_file");
+    let mut build = Box::pin(held.build(&linked.locked.request));
+    let asked = tokio::time::Instant::now();
+    while !linked.locked.temporary().exists() {
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        let early = tokio::time::timeout(Duration::from_millis(20), &mut build).await;
+        assert!(early.is_err(), "{early:?}");
+    }
+
+    retarget(&linked.link, linked.other.path());
+    let both = async { tokio::join!(end_helper(linked.locked.directory.path()), build) };
+    let ((), outcome) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the helper is ended");
+
+    assert!(
+        matches!(outcome, BuildOutcome::Failed { .. }),
+        "{outcome:?}"
+    );
+    assert!(!linked.locked.temporary().exists());
+    linked.assert_other_untouched();
+}
+
+/// A link to change, the folder that it is to name, and the folder whose free
+/// space was asked for.
+static RETARGET: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+static ASKED_ROOM_OF: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Changes the link after the build has resolved it, and before its helper is
+/// let in.
+fn room_and_a_changed_link(directory: &Path) -> std::io::Result<u64> {
+    if let Some((link, to)) = RETARGET
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    {
+        *ASKED_ROOM_OF.lock().unwrap_or_else(PoisonError::into_inner) = Some(directory.to_owned());
+        retarget(&link, &to);
+    }
+    Ok(u64::MAX)
+}
+
+#[tokio::test]
+async fn a_link_that_changes_before_the_helper_is_let_in_moves_no_work() {
+    // An end of either folder that the link names by then holds the build.
+    for end_the_first in [true, false] {
+        let linked = Linked::new();
+        let first = linked.locked.directory.path();
+        let ended = if end_the_first {
+            first
+        } else {
+            linked.other.path()
+        };
+        end_helper(ended).await;
+        let mut starter = absent();
+        starter.free = room_and_a_changed_link;
+        *RETARGET.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((linked.link.clone(), linked.other.path().to_owned()));
+
+        let outcome = starter.build(&linked.locked.request).await;
+
+        let BuildOutcome::Failed { reason } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(reason, ENDED, "the first folder ended: {end_the_first}");
+        assert_eq!(
+            ASKED_ROOM_OF
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+            Some(first.canonicalize().unwrap())
+        );
+        open_helper(ended).await;
+    }
+
+    // With both open, the gate is that of the folder the build works in.
+    let linked = Linked::new();
+    let first = linked.locked.directory.path();
+    let mut waiting = helper("child_that_merges");
+    waiting.free = room_and_a_changed_link;
+    *RETARGET.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some((linked.link.clone(), linked.other.path().to_owned()));
+    let mut build = Box::pin(waiting.build(&linked.locked.request));
+    let pid = started(&mut build, first).await;
+    let both = async { tokio::join!(end_helper(first), build) };
+    let ((), outcome) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the helper is ended");
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    assert!(
+        matches!(outcome, BuildOutcome::Failed { .. }),
+        "{outcome:?}"
+    );
+    linked.assert_other_untouched();
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_resolved_gets_no_helper() {
+    let directory = tempfile::tempdir().unwrap();
+    let request = request(directory.path());
+    let reason = refused_at(request, &directory.path().join("absent")).await;
+    assert!(
+        reason.starts_with("cannot resolve the volume directory: "),
+        "{reason}"
+    );
 }

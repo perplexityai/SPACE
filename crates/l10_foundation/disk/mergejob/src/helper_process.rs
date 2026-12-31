@@ -142,7 +142,8 @@ fn directory_key(directory: &Path) -> PathBuf {
 
 /// Kills every helper of `directory` and returns once each is reaped. None
 /// starts there until [`open_helper`]. The folder is known by what the path
-/// resolves to, and by the path itself where a helper was started with it.
+/// resolves to, and by the same spelling of the path where a helper was started
+/// or ended with it.
 pub async fn end_helper(directory: &Path) {
     let key = directory_key(directory);
     let ends: Vec<_> = {
@@ -191,21 +192,22 @@ pub async fn open_helper(directory: &Path) {
     }
 }
 
-/// Lets a helper of `directory` start, unless it is ended. The helper holds the
-/// receiver until it is reaped.
-fn enter_gate(directory: &Path) -> Option<watch::Receiver<bool>> {
-    let key = directory_key(directory);
+/// Lets a helper start that works in the folder `resolved`, asked for by the
+/// path `spelled`, unless it is ended. The helper holds the receiver until it is
+/// reaped.
+fn enter_gate(spelled: &Path, resolved: &Path) -> Option<watch::Receiver<bool>> {
+    let now = directory_key(spelled);
     let mut gates = gates();
-    // The gate under the path itself too: an end of a folder that was not
-    // there is kept so.
-    let closed = [key.as_path(), directory]
+    // What the path names by now, as a link may have changed; and the path
+    // itself, under which an end of a folder that was not there is kept.
+    let closed = [resolved, now.as_path(), spelled]
         .iter()
         .any(|at| gates.get(*at).is_some_and(|gate| gate.closed));
     if closed {
         return None;
     }
-    let gate = gates.entry(key).or_default();
-    gate.names.insert(directory.to_owned());
+    let gate = gates.entry(resolved.to_owned()).or_default();
+    gate.names.insert(spelled.to_owned());
     Some(gate.end.subscribe())
 }
 
@@ -251,9 +253,11 @@ async fn reaped_the_dropped() {
 /// Builds in a new process: `program args.. merge-layers`, which is to call
 /// [`confine_helper`] before it reads the request. It starts with `env` and
 /// nothing else of this process's environment. Its stderr goes to the log.
-/// Dropping the future, or [`end_helper`], kills it and reaps it. While a
-/// helper of a dropped future is not reaped, no other one starts in this
-/// process.
+/// Dropping the future, or [`end_helper`], kills it and reaps it. A build
+/// that comes to start a helper while one of a dropped future is not reaped
+/// waits for that; a start that is already past this wait is not held. The path
+/// of the folder is resolved once for each build, and the helper and the
+/// cleanup after it use what it resolved to.
 #[derive(Clone)]
 pub struct HelperProcess {
     program: PathBuf,
@@ -351,10 +355,12 @@ impl HelperProcess {
         })
     }
 
-    async fn run(&self, request: &BuildRequest) -> io::Result<BuildOutcome> {
+    /// `request` has the resolved path of the folder that was asked for as
+    /// `spelled`.
+    async fn run(&self, spelled: &Path, request: BuildRequest) -> io::Result<BuildOutcome> {
         let mut input = Vec::new();
         // A request that cannot be written now cannot be on a later try.
-        if let Err(error) = write_request(request, &mut input) {
+        if let Err(error) = write_request(&request, &mut input) {
             return Ok(BuildOutcome::Unmergeable {
                 reason: format!("the request cannot be written: {error}"),
             });
@@ -378,7 +384,7 @@ impl HelperProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         reaped_the_dropped().await;
-        let Some(ends) = enter_gate(&request.directory) else {
+        let Some(ends) = enter_gate(spelled, &request.directory) else {
             return Ok(BuildOutcome::Failed {
                 reason: ENDED.to_owned(),
             });
@@ -386,7 +392,7 @@ impl HelperProcess {
         // A task of its own holds the child, so that it is also reaped when
         // nobody waits for the build any more.
         let (answer, answered) = oneshot::channel();
-        let (helper, request) = (self.clone(), request.clone());
+        let helper = self.clone();
         // Dropped with this future, and so before the act frees its place.
         let waiter = Arc::new(());
         let (reaped, seen) = watch::channel(());
@@ -491,10 +497,24 @@ impl HelperProcess {
 
 impl Helper for HelperProcess {
     async fn build(&self, request: &BuildRequest) -> BuildOutcome {
-        if let Some(refused) = self.refusal(request) {
+        // Resolved once. The lock of the helper, all its work on files and the
+        // cleanup here then stay in one folder, also when a link in the path
+        // changes meanwhile.
+        let resolved = match std::fs::canonicalize(&request.directory) {
+            Ok(directory) => BuildRequest {
+                directory,
+                ..request.clone()
+            },
+            Err(error) => {
+                return BuildOutcome::Failed {
+                    reason: format!("cannot resolve the volume directory: {error}"),
+                };
+            }
+        };
+        if let Some(refused) = self.refusal(&resolved) {
             return refused;
         }
-        self.run(request)
+        self.run(&request.directory, resolved)
             .await
             .unwrap_or_else(|error| BuildOutcome::Failed {
                 reason: format!("cannot run the helper: {error}"),
