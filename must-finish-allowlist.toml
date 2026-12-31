@@ -2428,3 +2428,93 @@ callee = "SpacedHostClient::new_with_config"
 line = 101
 owner = "crates/l40_api/spaced"
 fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/mergejob/src/helper_process.rs"
+function = "end_helper"
+line = 178
+crate = "pplx-space-disk-mergejob"
+resource = "device start, stop or wait"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/mergejob/src/helper_process.rs"
+function = "open_helper"
+line = 219
+crate = "pplx-space-disk-mergejob"
+resource = "device start, stop or wait"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs"
+function = "an_end_does_not_wait_for_a_helper_that_starts_after_an_open"
+callee = "end_helper"
+line = 504
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs"
+function = "an_ended_directory_has_no_helper_left_and_gets_none_until_it_is_opened"
+callee = "open_helper"
+line = 679
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs"
+function = "an_ended_directory_has_no_helper_left_and_gets_none_until_it_is_opened"
+callee = "end_helper"
+line = 683
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs"
+function = "an_end_by_the_path_of_a_helper_ends_it_after_its_link_changed"
+callee = "open_helper"
+line = 1061
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs"
+function = "the_file_of_an_ended_helper_is_removed_from_its_own_folder_when_its_link_changes"
+callee = "end_helper"
+line = 1252
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs"
+function = "a_link_that_changes_before_the_helper_is_let_in_moves_no_work"
+callee = "end_helper"
+line = 1326
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs"
+function = "an_end_of_a_helper_of_a_runtime_that_is_gone_is_lifted"
+callee = "open_helper"
+line = 1473
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs"
+function = "an_open_of_the_new_target_of_an_ended_path_leaves_the_end"
+callee = "end_helper"
+line = 1510
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs"
+function = "a_path_whose_helper_did_not_start_is_not_tied_to_the_folder"
+callee = "end_helper"
+line = 1550
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
