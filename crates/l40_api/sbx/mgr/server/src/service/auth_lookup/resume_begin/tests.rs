@@ -641,34 +641,55 @@ async fn failed_resident_resume_settles_from_the_runtime_state() {
 /// the row returns to `paused` without a state read, even with a host too
 /// slow to answer one, and the caller gets the refusal, still marked and with
 /// its retry hint. The refusal comes only once node-manager's claim wait has
-/// run out, and the resume must not give up before it does.
+/// run out, and the resume must not give up before it does. sandbox-manager
+/// acts on the generic mark, which a node-manager without the artifact-only
+/// reason and one with it both send, so the refusal arrives in both forms.
 #[tokio::test(start_paused = true)]
 async fn resume_refused_before_start_returns_to_paused_without_a_state_read() {
     const HINT: Duration = Duration::from_secs(1);
-    let node_manager = FakeNodeManager::default()
-        .unary_async("ResumeSandbox", |_: ResumeSandboxRequest| async {
-            tokio::time::sleep(pplx_space_node_mgr_client::SANDBOX_CLAIM_WAIT_LIMIT).await;
-            Err::<ResumeSandboxResponse, _>(pplx_space_common_grpc::refused_before_start(
+    for (form, refusal) in [
+        (
+            "generic mark only",
+            pplx_space_common_grpc::refused_before_start(
                 Status::unavailable("synthetic claim wait ran out"),
                 HINT,
-            ))
-        })
-        .unary("GetVmState", |_: GetVmStateRequest| {
-            Err::<GetVmStateResponse, _>(Status::deadline_exceeded("synthetic slow host"))
-        })
-        .serve();
+            ),
+        ),
+        (
+            "generic mark and artifact-only reason",
+            pplx_space_node_mgr_client::ResumeRefusedBehindArtifactWork
+                .into_status("synthetic claim wait ran out", HINT),
+        ),
+    ] {
+        let node_manager = FakeNodeManager::default()
+            .unary_async("ResumeSandbox", move |_: ResumeSandboxRequest| {
+                let refusal = refusal.clone();
+                async move {
+                    tokio::time::sleep(pplx_space_node_mgr_client::SANDBOX_CLAIM_WAIT_LIMIT).await;
+                    Err::<ResumeSandboxResponse, _>(refusal)
+                }
+            })
+            .unary("GetVmState", |_: GetVmStateRequest| {
+                Err::<GetVmStateResponse, _>(Status::deadline_exceeded("synthetic slow host"))
+            })
+            .serve();
 
-    let (result, settled) = resume_and_settle(&node_manager).await;
+        let (result, settled) = resume_and_settle(&node_manager).await;
 
-    let error = result.expect_err("a refused resume fails");
-    assert_eq!(settled, Settled::Paused, "{error:?}");
-    assert_eq!(vm_state_reads(&node_manager), 0);
-    assert_eq!(error.code(), Code::Unavailable, "{error:?}");
-    assert!(
-        pplx_space_common_grpc::is_refused_before_start(&error),
-        "{error:?}"
-    );
-    assert_eq!(pplx_space_common_grpc::retry_after(&error), Some(HINT));
+        let error = result.expect_err(form);
+        assert_eq!(settled, Settled::Paused, "{form}: {error:?}");
+        assert_eq!(vm_state_reads(&node_manager), 0, "{form}");
+        assert_eq!(error.code(), Code::Unavailable, "{form}: {error:?}");
+        assert!(
+            pplx_space_common_grpc::is_refused_before_start(&error),
+            "{form}: {error:?}"
+        );
+        assert_eq!(
+            pplx_space_common_grpc::retry_after(&error),
+            Some(HINT),
+            "{form}"
+        );
+    }
 }
 
 /// Guest setup fails after the VM resumed and the rollback pause is refused

@@ -207,3 +207,80 @@ fn resource_status_reader_reuses_recent_success_after_missing_cache_disk_payload
         Some(&NodeResourceStatusReadError::MissingCacheDisk)
     );
 }
+
+/// The refusal's wire form: literals, so renaming a constant cannot change
+/// what older and newer binaries exchange with every test still passing.
+#[test]
+fn resume_refused_behind_artifact_work_keeps_its_wire_form() {
+    let refusal =
+        ResumeRefusedBehindArtifactWork.into_status("synthetic refusal", Duration::from_secs(1));
+    let entry = |key: &str| {
+        refusal
+            .metadata()
+            .get(key)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    assert_eq!(refusal.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        entry("space-error-reason").as_deref(),
+        Some("request-refused")
+    );
+    assert_eq!(
+        entry("space-node-mgr-error").as_deref(),
+        Some("resume_refused_behind_artifact_work")
+    );
+}
+
+/// Only an `UNAVAILABLE` carrying both the generic mark and the reason is the
+/// refusal that lets a resume's caller skip the VM state read.
+#[test]
+fn resume_refused_behind_artifact_work_needs_unavailable_the_mark_and_the_reason() {
+    let refusal =
+        ResumeRefusedBehindArtifactWork.into_status("synthetic refusal", Duration::from_secs(1));
+    let marked = || {
+        pplx_space_common_grpc::refused_before_start(
+            tonic::Status::unavailable("synthetic refusal"),
+            Duration::from_secs(1),
+        )
+    };
+    let with_entry = |mut status: tonic::Status, value: &'static str| {
+        status.metadata_mut().insert(
+            "space-node-mgr-error",
+            tonic::metadata::MetadataValue::from_static(value),
+        );
+        status
+    };
+    for (case, status, expected) in [
+        ("reason and mark", refusal.clone(), true),
+        ("mark only", marked(), false),
+        (
+            "reason only",
+            with_entry(
+                tonic::Status::unavailable("synthetic refusal"),
+                "resume_refused_behind_artifact_work",
+            ),
+            false,
+        ),
+        (
+            "mark and another node-manager reason",
+            with_entry(marked(), "synthetic_other_reason"),
+            false,
+        ),
+        (
+            "another code",
+            tonic::Status::with_metadata(
+                tonic::Code::ResourceExhausted,
+                "synthetic refusal",
+                refusal.metadata().clone(),
+            ),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            ResumeRefusedBehindArtifactWork::from_status(&status).is_some(),
+            expected,
+            "{case}"
+        );
+    }
+}
