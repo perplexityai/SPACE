@@ -16,7 +16,6 @@ use async_trait::async_trait;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use aws_smithy_types::body::SdkBody;
-use aws_smithy_types::error::display::DisplayErrorContext;
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -25,7 +24,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
     AbortGuard, ObjectCredentials, ObjectStore, ObjectStoreError, ObjectTarget, S3ObjectStore,
-    S3Operation, content_md5, observe_s3_error,
+    S3Operation, StoreFailure, content_md5, observe_s3_error,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -405,7 +404,7 @@ impl S3ObjectStore {
                 .await
                 .map_err(|err| {
                     observe_s3_error(S3Operation::PutObject, target.bucket, target.key, &err);
-                    ObjectStoreError::Put(DisplayErrorContext(&err).to_string())
+                    ObjectStoreError::Put(StoreFailure::of(&err).to_string())
                 })?;
             return Ok(size);
         }
@@ -425,7 +424,7 @@ impl S3ObjectStore {
                     target.key,
                     &err,
                 );
-                ObjectStoreError::Multipart(DisplayErrorContext(&err).to_string())
+                ObjectStoreError::Multipart(StoreFailure::of(&err).to_string())
             })?;
         let upload_id = created
             .upload_id()
@@ -505,7 +504,7 @@ impl S3ObjectStore {
                     target.key,
                     &err,
                 );
-                ObjectStoreError::Multipart(DisplayErrorContext(&err).to_string())
+                ObjectStoreError::Multipart(StoreFailure::of(&err).to_string())
             })?;
         abort.take().expect("created upload is guarded").disarm();
         Ok(total)
@@ -535,7 +534,7 @@ impl S3ObjectStore {
             .await
             .map_err(|err| {
                 observe_s3_error(S3Operation::UploadPart, target.bucket, target.key, &err);
-                ObjectStoreError::Multipart(DisplayErrorContext(&err).to_string())
+                ObjectStoreError::Multipart(StoreFailure::of(&err).to_string())
             })?;
         let etag = uploaded
             .e_tag()
