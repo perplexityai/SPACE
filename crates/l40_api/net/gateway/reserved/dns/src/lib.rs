@@ -286,12 +286,6 @@ impl ReservedDnsCore {
         ReservedResolver::from_ip(destination)
     }
 
-    /// Whether this core sends reserved DNS to configured plain-DNS upstreams
-    /// rather than over DNS over TLS.
-    pub fn uses_plain_dns_upstreams(&self) -> bool {
-        !self.plain_dns_upstreams.is_empty()
-    }
-
     /// Whether `destination` is a configured plain-DNS upstream on its DNS
     /// port. Guest traffic there would skip the domain policy and the query
     /// rate, so the gateway denies it as [`PLAIN_DNS_UPSTREAM_GUARDRAIL`],

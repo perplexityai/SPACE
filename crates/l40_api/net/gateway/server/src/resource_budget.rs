@@ -8,22 +8,7 @@
 
 pub const PROCESS_NOFILE_LIMIT: usize =
     pplx_space_host_layout::SANDBOX_PROCESS_NOFILE_LIMIT as usize;
-/// With DNS over TLS to the public resolvers. The reserved-DNS upstream UDP
-/// sockets exist only with plain-DNS upstreams, which take their descriptors
-/// from TCP: [`max_active_tcp_connections`].
-pub const MAX_ACTIVE_TCP_CONNECTIONS: usize = 1744;
-pub const MAX_ACTIVE_TCP_CONNECTIONS_WITH_PLAIN_DNS: usize =
-    MAX_ACTIVE_TCP_CONNECTIONS - MAX_RESERVED_DNS_UPSTREAM_UDP_SOCKETS.div_ceil(2);
-
-/// The TCP admission cap for a gateway that does or does not send reserved DNS
-/// to plain-DNS upstreams.
-pub const fn max_active_tcp_connections(plain_dns_upstreams: bool) -> usize {
-    if plain_dns_upstreams {
-        MAX_ACTIVE_TCP_CONNECTIONS_WITH_PLAIN_DNS
-    } else {
-        MAX_ACTIVE_TCP_CONNECTIONS
-    }
-}
+pub const MAX_ACTIVE_TCP_CONNECTIONS: usize = 1712;
 /// Each active flow owns an upstream socket and a response task with a 64 KiB
 /// receive buffer. At 128 flows those buffers use 8 MiB and worst-case distinct
 /// destinations use 256 FDs. This is a deliberately small partition of the
@@ -50,26 +35,18 @@ pub const MAX_CONTROL_CONNECTIONS: usize = 96;
 /// RPCs when every ServicePort ingress slot is active.
 pub const MIN_CONTROL_CONNECTION_HEADROOM: usize = 32;
 
-const fn max_data_plane_descriptors(plain_dns_upstreams: bool) -> usize {
-    let reserved_dns_upstream_udp_sockets = if plain_dns_upstreams {
-        MAX_RESERVED_DNS_UPSTREAM_UDP_SOCKETS
-    } else {
-        0
-    };
-    max_active_tcp_connections(plain_dns_upstreams) * 2
-        + MAX_ACTIVE_UDP_SESSIONS * 2
-        + MAX_ACTIVE_RESERVED_DNS_DATAGRAMS
-        + reserved_dns_upstream_udp_sockets
-        + MAX_ACTIVE_SERVICE_PORT_INGRESS_STREAMS
-        + MAX_CONTROL_CONNECTIONS
-}
+const MAX_DATA_PLANE_DESCRIPTORS: usize = MAX_ACTIVE_TCP_CONNECTIONS * 2
+    + MAX_ACTIVE_UDP_SESSIONS * 2
+    + MAX_ACTIVE_RESERVED_DNS_DATAGRAMS
+    + MAX_RESERVED_DNS_UPSTREAM_UDP_SOCKETS
+    + MAX_ACTIVE_SERVICE_PORT_INGRESS_STREAMS
+    + MAX_CONTROL_CONNECTIONS;
 
 /// Headroom for listeners, stdio, telemetry, transient setup, and runtime
-/// bookkeeping at simultaneous admission limits, in either DNS mode.
-pub const RESERVED_DESCRIPTORS: usize = PROCESS_NOFILE_LIMIT - max_data_plane_descriptors(false);
+/// bookkeeping at simultaneous admission limits.
+pub const RESERVED_DESCRIPTORS: usize = PROCESS_NOFILE_LIMIT - MAX_DATA_PLANE_DESCRIPTORS;
 
-const _: () = assert!(max_data_plane_descriptors(false) < PROCESS_NOFILE_LIMIT);
-const _: () = assert!(max_data_plane_descriptors(true) <= max_data_plane_descriptors(false));
+const _: () = assert!(MAX_DATA_PLANE_DESCRIPTORS < PROCESS_NOFILE_LIMIT);
 const _: () = assert!(RESERVED_DESCRIPTORS >= 64);
 const _: () = assert!(
     MAX_CONTROL_CONNECTIONS

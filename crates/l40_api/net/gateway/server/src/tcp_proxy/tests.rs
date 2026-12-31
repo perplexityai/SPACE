@@ -1101,13 +1101,3 @@ fn refusal_warning_budget_separates_details_within_one_outcome() {
         (false, 0)
     );
 }
-
-// The plain-DNS upstream sockets take their descriptors from TCP. Without
-// plain-DNS upstreams the gateway has no such sockets and keeps the full cap.
-#[test]
-fn tcp_connection_limit_lowers_only_with_plain_dns_upstreams() {
-    let dot = crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query);
-    assert_eq!(tcp_connection_limit(&dot), 1744);
-    let plain_dns = dot.with_plain_dns_upstreams(&["192.0.2.53".parse().unwrap()]);
-    assert_eq!(tcp_connection_limit(&plain_dns), 1712);
-}

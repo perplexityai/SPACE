@@ -25,7 +25,7 @@ use crate::debug::GatewayDebugState;
 use crate::egress::{EgressPhase, EgressProtocol};
 use crate::known_egress::KnownEgressState;
 use crate::reserved_dns::{PLAIN_DNS_UPSTREAM_GUARDRAIL, ReservedDnsCore};
-use crate::resource_budget::max_active_tcp_connections;
+use crate::resource_budget::MAX_ACTIVE_TCP_CONNECTIONS;
 use crate::sniff;
 use crate::state::{GatewayNetworkState, PolicyNotReady, TrafficPolicy};
 use crate::stats::ProxyStats;
@@ -322,17 +322,11 @@ enum Relay {
     },
 }
 
-/// Plain-DNS upstream sockets take their descriptors from TCP, so the full TCP
-/// cap applies only with DNS over TLS.
-fn tcp_connection_limit(reserved_dns: &ReservedDnsCore) -> usize {
-    max_active_tcp_connections(reserved_dns.uses_plain_dns_upstreams())
-}
-
 impl TcpProxy {
     async fn accept_loop(self, listener: TcpListener) -> io::Result<()> {
         info!(sandbox_id = self.sandbox_id, "TCP proxy running");
 
-        let limit = Arc::new(Semaphore::new(tcp_connection_limit(&self.reserved_dns)));
+        let limit = Arc::new(Semaphore::new(MAX_ACTIVE_TCP_CONNECTIONS));
         let mut accept_errors = AcceptErrors::default();
 
         while let Some(accepted) = self.accept(&listener, &limit, &mut accept_errors).await? {
@@ -407,9 +401,7 @@ impl TcpProxy {
 
     async fn acquire_permit(&self, limit: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
         let permit = limit.clone().try_acquire_owned();
-        crate::metrics::tcp_in_flight(
-            tcp_connection_limit(&self.reserved_dns) - limit.available_permits(),
-        );
+        crate::metrics::tcp_in_flight(MAX_ACTIVE_TCP_CONNECTIONS - limit.available_permits());
         match permit {
             Ok(permit) => Some(permit),
             // At capacity, stop accepting: connections queue in the kernel
