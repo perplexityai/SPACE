@@ -34,6 +34,10 @@ cargo_bin="$(resolve_runfile "${CARGO_RLOCATION:?}")"
 rustc_bin="$(resolve_runfile "${RUSTC_RLOCATION:?}")"
 repo_prefix="${CARGO_TOML_RLOCATION:?}"
 repo_prefix="${repo_prefix%/Cargo.toml}"
+# What the external_sources rule reads, listed by
+# //bazel:bazel_files_repo.bzl. The rule is skipped without MODULE.bazel.
+inputs_manifest="${EXTERNAL_SOURCE_INPUTS_RLOCATION:?}"
+inputs_prefix="${inputs_manifest%/manifest.txt}/files"
 
 ws="${TEST_TMPDIR:?}/workspace"
 rm -rf "${ws}"
@@ -49,27 +53,41 @@ entries=(
   architecture-baseline.toml
   crates
   db
+  early-return-reasons.toml
+  external-sources.txt
 )
 
 if [[ -n "${RUNFILES_DIR:-}" && -f "${RUNFILES_DIR}/${repo_prefix}/Cargo.toml" ]]; then
   for item in "${entries[@]}"; do
     cp -RL "${RUNFILES_DIR}/${repo_prefix}/${item}" "${ws}/${item}"
   done
+  while IFS= read -r rel; do
+    if [[ "${rel}" == */* ]]; then
+      mkdir -p "${ws}/${rel%/*}"
+    fi
+    cp -Lf "${RUNFILES_DIR}/${inputs_prefix}/${rel}" "${ws}/${rel}"
+  done <"${RUNFILES_DIR}/${inputs_manifest}"
 elif [[ -n "${RUNFILES_MANIFEST_FILE:-}" && -f "${RUNFILES_MANIFEST_FILE}" ]]; then
   declare -A seen_dirs=()
   while IFS=' ' read -r key target; do
-    [[ "${key}" == "${repo_prefix}/"* ]] || continue
-    rel="${key#"${repo_prefix}"/}"
-    case "${rel}" in
-      ARCHITECTURE.toml | Cargo.lock | Cargo.toml | architecture-baseline.toml | crates/* | db/*)
-        dir="${rel%/*}"
-        if [[ "${dir}" != "${rel}" && -z "${seen_dirs[${dir}]+x}" ]]; then
-          mkdir -p "${ws}/${dir}"
-          seen_dirs["${dir}"]=1
-        fi
-        cp -L "${target}" "${ws}/${rel}"
-        ;;
-    esac
+    if [[ "${key}" == "${inputs_prefix}/"* ]]; then
+      rel="${key#"${inputs_prefix}"/}"
+    elif [[ "${key}" == "${repo_prefix}/"* ]]; then
+      rel="${key#"${repo_prefix}"/}"
+      case "${rel}" in
+        ARCHITECTURE.toml | Cargo.lock | Cargo.toml | architecture-baseline.toml | crates/* | db/*) ;;
+        early-return-reasons.toml | external-sources.txt) ;;
+        *) continue ;;
+      esac
+    else
+      continue
+    fi
+    dir="${rel%/*}"
+    if [[ "${dir}" != "${rel}" && -z "${seen_dirs[${dir}]+x}" ]]; then
+      mkdir -p "${ws}/${dir}"
+      seen_dirs["${dir}"]=1
+    fi
+    cp -Lf "${target}" "${ws}/${rel}"
   done < "${RUNFILES_MANIFEST_FILE}"
 else
   echo "archcheck_test.sh: neither RUNFILES_DIR nor RUNFILES_MANIFEST_FILE is available" >&2

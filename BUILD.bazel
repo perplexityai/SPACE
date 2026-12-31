@@ -57,6 +57,7 @@ exports_files(
         "Tiltfile",
         "architecture-baseline.toml",
         "early-return-reasons.toml",
+        "external-sources.txt",
         "clippy.toml",
         "deny.toml",
         "examples/first_sandbox.py",

@@ -5,8 +5,10 @@
 //! tree that differs from the list fails, so a changed source shows up as a
 //! changed line of a file that a person approves.
 //!
-//! Without a `MODULE.bazel` the check is skipped: a staged copy of the
-//! crates, as the hermetic Bazel test sees, does not hold the inputs.
+//! Without a `MODULE.bazel` the check is skipped: a partial copy of the tree
+//! does not hold the inputs. The hermetic Bazel test stages them from
+//! `bazel/bazel_files_repo.bzl`, which repeats the file rules of
+//! `file_sources` and `walk`.
 
 use std::{
     collections::BTreeMap,
