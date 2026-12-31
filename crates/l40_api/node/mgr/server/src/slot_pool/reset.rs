@@ -1052,7 +1052,7 @@ pub(super) fn validate_live_lease_slot(
 fn validate_tap_ownership(
     slot_id: u32,
     tap_ownership: Option<net::TapOwnership>,
-    require_tap_ownership: bool,
+    for_new_lease: bool,
 ) -> Result<(), SlotValidationError> {
     let Some(tap_ownership) = tap_ownership else {
         return Err(SlotValidationError::Missing(format!(
@@ -1060,7 +1060,7 @@ fn validate_tap_ownership(
             net::TAP_DEVICE
         )));
     };
-    if !require_tap_ownership {
+    if !for_new_lease {
         return Ok(());
     }
     let expected_uid = net::sandbox_uid_for_slot(slot_id);
@@ -1079,7 +1079,7 @@ fn validate_tap_ownership(
 fn validate_slot_network(
     slot_id: u32,
     pod_netns: Option<&str>,
-    require_tap_ownership: bool,
+    for_new_lease: bool,
 ) -> Result<(), SlotValidationError> {
     let net = NetId::from_slot(slot_id);
     let ns = net.ns();
@@ -1126,7 +1126,7 @@ fn validate_slot_network(
         )));
     }
     let tap_ownership = net::try_tap_ownership_in(net::TAP_DEVICE, Some(&ns))?;
-    validate_tap_ownership(slot_id, tap_ownership, require_tap_ownership)?;
+    validate_tap_ownership(slot_id, tap_ownership, for_new_lease)?;
     let has_snat = crate::firewall::try_ns_has_snat(&ns).map_err(|source| {
         SlotValidationError::Probe(net::NetworkProbeError::Nft {
             detail: source.to_string(),
@@ -1143,7 +1143,7 @@ fn validate_slot_network(
         ));
     }
     // Only a new lease needs the current rules; see the reusable check.
-    let validate_firewall = if require_tap_ownership {
+    let validate_firewall = if for_new_lease {
         crate::firewall::validate_reusable_namespace_firewall_config
     } else {
         crate::firewall::validate_namespace_firewall_config

@@ -157,3 +157,91 @@ add rule ip untracked prerouting iifname tap0 notrack
         ErrorKind::WouldBlock
     );
 }
+
+// Catches a live lease that keeps passing guest packets conntrack calls
+// invalid because startup did not add the drop to its namespace.
+#[test]
+fn live_namespace_gains_the_drop_for_invalid_guest_packets() {
+    if !pplx_space_test_env::root_or_skip("create network namespaces and nftables tables") {
+        return;
+    }
+    let target = TestNamespace::create();
+    let guest = TestNamespace::create();
+    link_guest(&target, &guest);
+    let ns = Some(target.name());
+    apply_nft_json(
+        &namespace_rules_json(
+            VPEER,
+            VPEER_IP,
+            "10.0.0.2",
+            super::packaged_pre_tproxy_guardrails_policy(),
+        ),
+        ns,
+    )
+    .unwrap();
+    let chain = || {
+        nft_chain_json(ns, "ip", SANDBOX_TABLE, PRE_TPROXY_GUARDRAILS_CHAIN)
+            .unwrap()
+            .unwrap()
+    };
+    // The namespace as an earlier release built it.
+    let removals = owned_rule_removals(
+        Some(&chain()),
+        SANDBOX_TABLE,
+        PRE_TPROXY_GUARDRAILS_CHAIN,
+        UNTRACKED_GUEST_DROP_COMMENT,
+    )
+    .unwrap();
+    apply_nft_json(&serde_json::json!({ "nftables": removals }).to_string(), ns).unwrap();
+    validate_untracked_guest_drop(Some(&chain())).unwrap_err();
+
+    ensure_untracked_guest_drop(target.name()).unwrap();
+    ensure_untracked_guest_drop(target.name()).unwrap();
+
+    let rules = || {
+        chain()["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry.get("rule").cloned())
+            .collect::<Vec<_>>()
+    };
+    let positions = |comment: &str| {
+        rules()
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule["comment"] == comment)
+            .map(|(position, _)| position)
+            .collect::<Vec<_>>()
+    };
+    let established = positions(ESTABLISHED_RETURN_COMMENT)[0];
+    assert_eq!(positions(UNTRACKED_GUEST_DROP_COMMENT), [established + 1]);
+    validate_untracked_guest_drop(Some(&chain())).unwrap();
+
+    // An echo reply that answers no request is invalid to conntrack.
+    inside(guest.name(), || {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::RAW,
+            Some(socket2::Protocol::ICMPV4),
+        )
+        .unwrap();
+        let address: std::net::SocketAddr = "10.0.0.1:0".parse().unwrap();
+        socket
+            .send_to(&[0, 0, 0xff, 0xfd, 0, 1, 0, 1], &address.into())
+            .unwrap();
+    });
+    let dropped = || {
+        rules()
+            .iter()
+            .filter(|rule| rule["comment"] == UNTRACKED_GUEST_DROP_COMMENT)
+            .flat_map(|rule| rule["expr"].as_array().unwrap().clone())
+            .find_map(|expr| expr["counter"]["packets"].as_u64())
+            .unwrap()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while dropped() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(dropped(), 1);
+}
