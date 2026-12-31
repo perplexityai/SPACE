@@ -330,7 +330,7 @@ pub struct SealGoOn {
 pub struct SealGoingOn {
     /// The ID of this seal.
     pub seal: Uuid,
-    /// The ID of the write file that the seal was asked for.
+    /// The ID of the write file that the [`SealGoOn`] named.
     pub write: Uuid,
     /// The ID of the write file that takes writes now.
     pub current: Uuid,
@@ -360,12 +360,14 @@ pub enum SealRefusal {
     /// serving. A peer that does not know the name reads it as
     /// [`ControlError::OtherAnswer`].
     OverTop,
-    /// The disk has no room for another write file. No write is held and the
-    /// volume goes on serving. An older peer reads it as it reads
+    /// The disk has no room for another write file. It is an answer to
+    /// [`SealHold`] alone: no write is held and the volume goes on serving.
+    /// An older peer reads it as it reads
     /// [`SealRefusal::OverTop`].
     NoRoom,
-    /// The program could not count the room on its disk. No write is held and
-    /// the volume goes on serving. An older peer reads it as
+    /// The program could not count the room on its disk. It is an answer to
+    /// [`SealHold`] alone: no write is held and the volume goes on serving.
+    /// An older peer reads it as
     /// [`ControlError::OtherAnswer`] and takes no save.
     RoomNotCounted,
 }
@@ -411,6 +413,32 @@ pub enum Answer {
     WritesHeld(WritesHeld),
     /// The request was not taken.
     Refused(Refusal),
+}
+
+/// Whether `answer` can be the one to `request`: an answer of a seal says
+/// again the IDs of its request, and it is not a refusal that only another
+/// request can get. The current write file of [`SealGoingOn`] can be another
+/// one.
+fn fits(request: &Request, answer: &Answer) -> bool {
+    match (request, answer) {
+        (Request::SealHold(ask), Answer::SealHeld(held)) => {
+            let asked = ask.merged.as_ref().map(|merged| merged.id);
+            (held.seal, held.write) == (ask.seal, ask.write)
+                && (held.merged.is_none() || held.merged == asked)
+        }
+        (Request::SealSwitch(ask), Answer::SealSwitched(switched)) => {
+            (switched.seal, switched.write, switched.coming) == (ask.seal, ask.write, ask.coming.id)
+                && (switched.merged.is_none() || switched.merged == ask.merged)
+        }
+        (Request::SealGoOn(ask), Answer::SealGoingOn(going)) => {
+            (going.seal, going.write) == (ask.seal, ask.write)
+        }
+        (Request::SealSwitch(_) | Request::SealGoOn(_), Answer::SealRefused(refusal)) => !matches!(
+            refusal,
+            SealRefusal::OverTop | SealRefusal::NoRoom | SealRefusal::RoomNotCounted
+        ),
+        _ => true,
+    }
 }
 
 /// Why the serving side did not take a request.

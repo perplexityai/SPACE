@@ -1264,3 +1264,207 @@ async fn nothing_is_sent_once_the_limit_has_passed() {
     stream.read_to_end(&mut sent).await.unwrap();
     assert_eq!(String::from_utf8(sent).unwrap(), "");
 }
+
+/// What the caller makes of `answer` to `request`, as the peer sends it.
+async fn seal_answered(request: &Request, answer: &Answer) -> Result<(), ControlError> {
+    let (_temp, socket) = answers(encode_answer(answer).unwrap());
+    let control = SocketControl;
+    match request.clone() {
+        Request::SealHold(ask) => control.seal_hold(&socket, ask, LONG).await.map(drop),
+        Request::SealSwitch(ask) => control.seal_switch(&socket, ask, LONG).await.map(drop),
+        Request::SealGoOn(ask) => control.seal_go_on(&socket, ask, LONG).await.map(drop),
+        other => panic!("not a request of a seal: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_answer_to_a_seal_is_taken_only_for_what_was_asked() {
+    let (seal, write, next, other) = (
+        Uuid::from_u128(3),
+        Uuid::from_u128(1),
+        Uuid::from_u128(2),
+        Uuid::from_u128(4),
+    );
+    let merged = SealMerged {
+        id: Uuid::from_u128(5),
+        file: "merged".to_owned(),
+    };
+    let hold = Request::SealHold(SealHold {
+        seal,
+        write,
+        last: false,
+        merged: Some(SealMergedRun {
+            id: merged.id,
+            file: merged.file.clone(),
+            run: Vec::new(),
+            size: 0,
+            below: Vec::new(),
+            meta_sha256: String::new(),
+            below_meta_sha256: Vec::new(),
+            stands_for: Vec::new(),
+        }),
+    });
+    let switch = Request::SealSwitch(SealSwitch {
+        seal,
+        write,
+        coming: coming(2),
+        merged: Some(merged.clone()),
+    });
+    let go_on = Request::SealGoOn(SealGoOn { seal, write });
+    let held = SealHeld {
+        seal,
+        write,
+        length: 3,
+        index_length: 4,
+        virtual_size: 5,
+        took_write: None,
+        merged: Some(merged.id),
+    };
+    let switched = SealSwitched {
+        seal,
+        write,
+        coming: next,
+        length: 3,
+        meta_sha256: "made-up".to_owned(),
+        merged: Some(merged.clone()),
+    };
+    let going = SealGoingOn {
+        seal,
+        write,
+        current: next,
+    };
+    let other_merged = SealMerged {
+        id: other,
+        ..merged.clone()
+    };
+    let refused = Answer::SealRefused;
+    let mut cases = vec![
+        (&hold, Answer::SealHeld(held), true),
+        (
+            &hold,
+            Answer::SealHeld(SealHeld {
+                merged: None,
+                ..held
+            }),
+            true,
+        ),
+        (
+            &hold,
+            Answer::SealHeld(SealHeld {
+                seal: other,
+                ..held
+            }),
+            false,
+        ),
+        (
+            &hold,
+            Answer::SealHeld(SealHeld {
+                write: other,
+                ..held
+            }),
+            false,
+        ),
+        (
+            &hold,
+            Answer::SealHeld(SealHeld {
+                merged: Some(other),
+                ..held
+            }),
+            false,
+        ),
+        (&switch, Answer::SealSwitched(switched.clone()), true),
+        (
+            &switch,
+            Answer::SealSwitched(SealSwitched {
+                merged: None,
+                ..switched.clone()
+            }),
+            true,
+        ),
+        (
+            &switch,
+            Answer::SealSwitched(SealSwitched {
+                seal: other,
+                ..switched.clone()
+            }),
+            false,
+        ),
+        (
+            &switch,
+            Answer::SealSwitched(SealSwitched {
+                write: other,
+                ..switched.clone()
+            }),
+            false,
+        ),
+        (
+            &switch,
+            Answer::SealSwitched(SealSwitched {
+                coming: other,
+                ..switched.clone()
+            }),
+            false,
+        ),
+        (
+            &switch,
+            Answer::SealSwitched(SealSwitched {
+                merged: Some(other_merged),
+                ..switched
+            }),
+            false,
+        ),
+        // The current write file of a go-on can be any.
+        (&go_on, Answer::SealGoingOn(going), true),
+        (
+            &go_on,
+            Answer::SealGoingOn(SealGoingOn {
+                current: other,
+                ..going
+            }),
+            true,
+        ),
+        (
+            &go_on,
+            Answer::SealGoingOn(SealGoingOn {
+                seal: other,
+                ..going
+            }),
+            false,
+        ),
+        (
+            &go_on,
+            Answer::SealGoingOn(SealGoingOn {
+                write: other,
+                ..going
+            }),
+            false,
+        ),
+    ];
+    for refusal in [
+        SealRefusal::OverTop,
+        SealRefusal::NoRoom,
+        SealRefusal::RoomNotCounted,
+    ] {
+        cases.push((&hold, refused(refusal), true));
+        cases.push((&switch, refused(refusal), false));
+        cases.push((&go_on, refused(refusal), false));
+    }
+    for refusal in [
+        SealRefusal::NotHeld,
+        SealRefusal::OtherFile,
+        SealRefusal::Undone,
+        SealRefusal::Failed,
+    ] {
+        for request in [&hold, &switch, &go_on] {
+            cases.push((request, refused(refusal), true));
+        }
+    }
+    for (request, answer, taken) in cases {
+        let got = seal_answered(request, &answer).await;
+        match got {
+            Ok(()) => assert!(taken, "{request:?}: {answer:?}"),
+            Err(ControlError::OtherAnswer) => assert!(!taken, "{request:?}: {answer:?}"),
+            Err(error) => panic!("{answer:?}: {error}"),
+        }
+    }
+}

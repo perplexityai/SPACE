@@ -21,7 +21,7 @@ use super::{
     Answer, Control, ControlError, DEFAULT_MAX_PEERS, DEFAULT_REQUEST_LIMIT, Health,
     MAX_MESSAGE_BYTES, Refusal, Request, RestAnswer, SOCKET_MODE, SealGoOn, SealGoingOn, SealHeld,
     SealHold, SealRefusal, SealSwitch, SealSwitched, StoreReadsWaiting, Witnessed, decode_answer,
-    decode_request, encode_answer, encode_request,
+    decode_request, encode_answer, encode_request, fits,
 };
 
 /// What came from a peer in the place of one line.
@@ -141,7 +141,7 @@ async fn exchange(
     let deadline = after(limit);
     let exchange = async {
         let mut stream = connect(socket, is_server, must_refuse).await?;
-        let line = encode_request(request).map_err(ControlError::Io)?;
+        let line = encode_request(request.clone()).map_err(ControlError::Io)?;
         // The connect and its checks can take all of the limit in one poll.
         if expired(deadline) {
             return Err(ControlError::TimedOut);
@@ -155,6 +155,7 @@ async fn exchange(
     };
     match within(deadline, exchange).await {
         Some(Ok(Answer::Refused(refusal))) => Err(ControlError::Refused(refusal)),
+        Some(Ok(answer)) if !fits(&request, &answer) => Err(ControlError::OtherAnswer),
         Some(answer) => answer,
         None => Err(ControlError::TimedOut),
     }
