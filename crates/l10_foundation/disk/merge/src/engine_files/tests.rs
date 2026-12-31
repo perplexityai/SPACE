@@ -25,7 +25,7 @@ use pplx_space_disk_engine::lsmt_file::io::virtual_file::VirtualFile;
 use pplx_space_disk_engine::lsmt_file::merge::plan_merge;
 use pplx_space_disk_engine::lsmt_file::{
     LSMTReadOnlyFile, LayerInfo, SealedLayer, StandIns, create_file_rw, open_file_rw,
-    open_files_ro_unchecked, read_seal_proof, stack_files,
+    open_files_ro_unchecked, read_seal_proof, stack_files, stand_in_tag,
 };
 use pplx_space_disk_engine::lsmt_index::format::{
     DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET,
@@ -115,12 +115,15 @@ struct Layer {
     writes: Vec<(u64, u64, u8)>,
     /// The offset and the length of each range that a record makes zero.
     zeros: Vec<(u64, u32)>,
+    /// The user tag of the file. Empty for a tag of zeros.
+    tag: Vec<u8>,
 }
 
 fn layer(writes: &[(u64, u64, u8)], zeros: &[(u64, u32)]) -> Layer {
     Layer {
         writes: writes.to_vec(),
         zeros: zeros.to_vec(),
+        tag: Vec::new(),
     }
 }
 
@@ -205,6 +208,7 @@ impl Volume {
             let mut info = LayerInfo::new(data.clone(), Some(index.clone()), size);
             info.uuid = uuid;
             info.parent_uuid = parent;
+            info.user_tag = (!layer.tag.is_empty()).then(|| layer.tag.clone());
             let mut file = create_file_rw(info).await.unwrap();
             for &(offset, length, byte) in &layer.writes {
                 let mut bytes = vec![byte; usize::try_from(length).unwrap() * 512];
@@ -915,6 +919,37 @@ fn a_run_with_two_inner_layers_swapped_is_not_built() {
     request.run.swap(1, 2);
 
     assert_not_built(&volume, &request);
+}
+
+/// The engine takes a user tag that is no list of stand-ins, where the record
+/// lists none for the layer.
+#[test]
+fn a_layer_with_another_user_tag_lies_under_the_next_one() {
+    let mut layers: Vec<Layer> = (0..2).map(|at| layer(&[(at * 8, 8, 1)], &[])).collect();
+    layers[0].tag = b"application".to_vec();
+    let volume = Volume::new(SIZE, &layers);
+    let request = volume.request(0..2, 9);
+
+    let outcome = volume.helper(&request, &volume.engine());
+
+    assert!(matches!(outcome, BuildOutcome::Built { .. }), "{outcome:?}");
+}
+
+/// A merged layer under the next one answers to the ids that it stands for.
+#[test]
+fn an_inner_layer_may_name_an_id_that_the_one_under_it_stands_for() {
+    let mut layers: Vec<Layer> = (0..2).map(|at| layer(&[(at * 8, 8, 1)], &[])).collect();
+    let stands = StandIns::new(&[layer_id(7)]).unwrap();
+    layers[1].tag = stand_in_tag(layer_id(1), &stands).unwrap().to_vec();
+    let mut volume = Volume::new(SIZE, &layers);
+    let newest = layer(&[(16, 8, 1)], &[]);
+    volume.seal("2.layer", layer_id(2), Some(layer_id(7)), SIZE, &newest);
+    volume.list.push("2.layer".to_owned());
+    let request = volume.request(0..3, 9);
+
+    let outcome = volume.helper(&request, &volume.engine());
+
+    assert!(matches!(outcome, BuildOutcome::Built { .. }), "{outcome:?}");
 }
 
 /// With a rate cap, every read and write of a layer file waits for its turn:

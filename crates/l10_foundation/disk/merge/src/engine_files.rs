@@ -588,13 +588,18 @@ impl EngineFiles {
             // run, by the rule that the engine opens a stack with.
             for (lower, upper) in run.iter().zip(run.iter().skip(1)) {
                 let parent = read_sealed_parent_uuid(&upper.file).await.map_err(text)?;
-                let stands = read_stand_ins(&lower.file).await.map_err(text)?;
                 // The id of the file: whether it is the one of its record is
                 // the engine's check, with its own error.
                 let id = read_seal_proof(&lower.file).await.map_err(text)?.uuid();
-                let lies_on_it = parent.is_some_and(|parent| {
-                    parent == id || stands.is_some_and(|ids| ids.contains(parent))
-                });
+                // The tag is read only for another id: the user tag of a
+                // layer may hold other things than stand-ins.
+                let lies_on_it = match parent {
+                    Some(parent) if parent != id => read_stand_ins(&lower.file)
+                        .await
+                        .map_err(text)?
+                        .is_some_and(|ids| ids.contains(parent)),
+                    parent => parent.is_some(),
+                };
                 if !lies_on_it {
                     return Err(format!(
                         "a layer of the run names the parent {parent:?}, \
