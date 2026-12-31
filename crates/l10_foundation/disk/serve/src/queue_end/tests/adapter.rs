@@ -1288,8 +1288,10 @@ fn a_call_dropped_at_any_wait_ends_the_process() {
     // The part of `stop` that takes the device back, dropped unpolled.
     for queues in [1, 2, 4] {
         let (code, stderr) = dropped_child("into_stopping", queues, 0, "drop");
-        assert_eq!(code, Some(75), "{queues} queues: {stderr}");
+        let lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with(ENDED)).collect();
         let why = format!("{ENDED}: the serving device was dropped with no stop asked");
-        assert!(stderr.contains(&why), "{queues} queues: {stderr}");
+        assert_eq!((code, lines), (Some(75), vec![why.as_str()]), "{stderr}");
+        let ran = stderr.contains(STARTED) && stderr.contains(NOT_RETURNED);
+        assert!(ran, "{queues} queues: {stderr}");
     }
 }
