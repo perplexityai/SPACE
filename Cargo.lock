@@ -6965,10 +6965,12 @@ dependencies = [
  "async-trait",
  "libc",
  "pplx-space-ublk-transport",
+ "pplx-space-ublk-uapi",
  "rustix",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

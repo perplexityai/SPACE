@@ -1,0 +1,1012 @@
+//! The lifecycle of a [`ServingDevice`] that holds the real adapter of the
+//! transport, `UVMUblkDev`. The kernel and the queue workers are stand-ins:
+//! nothing here says anything about a real ublk device.
+
+use std::num::NonZeroU64;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use pplx_space_ublk_transport::test_support::{HeldWorkers, Reply, ScriptedCtrlPort};
+use pplx_space_ublk_transport::{
+    CtrlLimits, DevLimits, IOBuffer, QueueEnd, QueueError, QueueReport, QueueWorkError, SlotError,
+    SlotTaskError, UVMUblkCtrlBuilder, UVMUblkDev, UVMUblkDevBuilder, UVMUblkTarget, WriteGuard,
+    WriteMethod, basic_params, ublk_caps,
+};
+use pplx_space_ublk_uapi as ublk_sys;
+use tempfile::NamedTempFile;
+use tokio::time::timeout;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::{Event, Id, Metadata, Subscriber};
+
+use super::*;
+
+const DEV_ID: u32 = 7;
+const DEPTH: u16 = 4;
+const SECTORS: u64 = 8;
+const IO_BUF_BYTES: u32 = 4096;
+const OWNER: NonZeroU64 = NonZeroU64::MIN;
+
+/// A read-only target that is asked for nothing.
+struct NoIoTarget;
+
+impl UVMUblkTarget for NoIoTarget {
+    const DEV_NAME: &'static str = "no-io";
+
+    fn write_guard(&self) -> WriteGuard {
+        WriteGuard::ReadOnly
+    }
+
+    fn write_method(&self) -> WriteMethod {
+        WriteMethod::NoWrites
+    }
+
+    fn ublk_dev_params(&self, _info: &ublk_sys::ublksrv_ctrl_dev_info) -> ublk_sys::ublk_params {
+        basic_params(SECTORS, IO_BUF_BYTES, true, false)
+    }
+
+    async fn handle_io_request(
+        &self,
+        _qid: u16,
+        _tag: u16,
+        _io_desc: ublk_sys::ublksrv_io_desc,
+        _buf: &mut IOBuffer,
+    ) -> i32 {
+        -libc::EIO
+    }
+}
+
+type Device = UVMUblkDev<NoIoTarget, Arc<ScriptedCtrlPort>, HeldWorkers>;
+type Serving = ServingDevice<Device>;
+
+/// A limit that nothing in these tests reaches.
+const LONG: Duration = Duration::from_secs(10);
+/// The limit of the tests that wait for one.
+const SHORT: Duration = Duration::from_millis(200);
+
+/// Runs this module's test `name` in a process of its own, with `queues`.
+fn child(name: &str, queues: u16) -> (Option<i32>, String) {
+    in_child_with(&format!("adapter::{name}"), &queues.to_string())
+}
+
+fn queues() -> Option<u16> {
+    let queues = std::env::var(CHILD).ok()?.parse().ok()?;
+    say_started();
+    Some(queues)
+}
+
+/// The parent's part: the child of each number of queues ends with `code` and
+/// says `line`.
+fn assert_child(name: &str, code: i32, line: &str) {
+    // At once, so that a test takes as long as one of them.
+    thread::scope(|scope| {
+        for queues in [1, 2, 4] {
+            scope.spawn(move || {
+                let (got, stderr) = child(name, queues);
+                assert_eq!(got, Some(code), "{queues} queues: {stderr}");
+                assert!(stderr.contains(line), "{queues} queues: {stderr}");
+            });
+        }
+    });
+}
+
+/// The reply that writes the device info, with the state `state`.
+fn info(queues: u16, state: u32) -> Reply {
+    let mut bytes = Vec::new();
+    let state = u16::try_from(state).expect("a small state");
+    for field in [queues, DEPTH, state, 0] {
+        bytes.extend(field.to_ne_bytes());
+    }
+    for field in [IO_BUF_BYTES, DEV_ID, 1, 0] {
+        bytes.extend(field.to_ne_bytes());
+    }
+    for field in [ublk_caps::USER_RECOVERY_FLAGS, OWNER.get(), 0, 0, 0] {
+        bytes.extend(field.to_ne_bytes());
+    }
+    Reply::writes(&bytes)
+}
+
+/// The reply to `GET_PARAMS`: the parameters of [`NoIoTarget`] up to the end of
+/// their basic group.
+fn params() -> Reply {
+    let params = basic_params(SECTORS, IO_BUF_BYTES, true, false);
+    let basic = params.basic;
+    let mut bytes = Vec::new();
+    for field in [params.len, params.types, basic.attrs] {
+        bytes.extend(field.to_ne_bytes());
+    }
+    bytes.extend([
+        basic.logical_bs_shift,
+        basic.physical_bs_shift,
+        basic.io_opt_shift,
+        basic.io_min_shift,
+    ]);
+    for field in [basic.max_sectors, basic.chunk_sectors] {
+        bytes.extend(field.to_ne_bytes());
+    }
+    bytes.extend(basic.dev_sectors.to_ne_bytes());
+    Reply::writes(&bytes)
+}
+
+type Builder = UVMUblkDevBuilder<NoIoTarget, Arc<ScriptedCtrlPort>, HeldWorkers>;
+
+/// A builder whose port gives `replies` and whose char device is `cdev`.
+fn builder(
+    cdev: &Path,
+    queues: u16,
+    replies: impl IntoIterator<Item = Reply>,
+) -> (Builder, Arc<ScriptedCtrlPort>, HeldWorkers) {
+    let port = Arc::new(ScriptedCtrlPort::new(replies));
+    let workers = HeldWorkers::default();
+    let ctrl = UVMUblkCtrlBuilder::new()
+        .dev_id(DEV_ID)
+        .owner_tag(OWNER)
+        .nr_queues(queues)
+        .depth(DEPTH)
+        .with_port(Arc::clone(&port), CtrlLimits::new(LONG));
+    let limits = DevLimits {
+        queue_setup: LONG,
+        cdev_open: Duration::from_secs(1),
+    };
+    let builder = UVMUblkDevBuilder::new(ctrl, workers.clone(), limits)
+        .set_target(NoIoTarget)
+        .open_in_place_of_cdev(cdev.to_path_buf());
+    (builder, port, workers)
+}
+
+struct Built {
+    device: Device,
+    port: Arc<ScriptedCtrlPort>,
+    workers: HeldWorkers,
+    /// Stands for the char device, so it has to live as long as the device.
+    _cdev: NamedTempFile,
+}
+
+/// An added device that was not started. `start` reads it, sends `SET_PARAMS`
+/// and then `START_DEV`, which get the replies of `start`.
+async fn added_with(queues: u16, start: Vec<Reply>) -> Built {
+    let cdev = NamedTempFile::new().expect("a file");
+    let dead = info(queues, ublk_sys::UBLK_S_DEV_DEAD);
+    let replies = std::iter::once(dead).chain(start);
+    let (builder, port, workers) = builder(cdev.path(), queues, replies);
+    let device = builder.build().await.expect("add");
+    Built {
+        device,
+        port,
+        workers,
+        _cdev: cdev,
+    }
+}
+
+async fn new_device(queues: u16, start_dev: Reply) -> Built {
+    let dead = info(queues, ublk_sys::UBLK_S_DEV_DEAD);
+    added_with(queues, vec![dead, ok(), start_dev]).await
+}
+
+/// A device attached to by user recovery. `resume` reads it and sends
+/// `END_USER_RECOVERY`, which get the replies of `resume`.
+async fn recovered_with(queues: u16, resume: Vec<Reply>) -> Built {
+    let cdev = NamedTempFile::new().expect("a file");
+    let quiesced = || info(queues, ublk_sys::UBLK_S_DEV_QUIESCED);
+    let recover = [quiesced(), params(), ok(), quiesced()];
+    let (builder, port, workers) = builder(cdev.path(), queues, recover.into_iter().chain(resume));
+    let device = builder.recover(LONG, OWNER).await.expect("recover");
+    Built {
+        device,
+        port,
+        workers,
+        _cdev: cdev,
+    }
+}
+
+async fn old_device(queues: u16, end_recovery: Reply) -> Built {
+    let quiesced = info(queues, ublk_sys::UBLK_S_DEV_QUIESCED);
+    recovered_with(queues, vec![quiesced, end_recovery]).await
+}
+
+/// The commands that the port gets from now on.
+fn commands(port: &ScriptedCtrlPort) -> Arc<Mutex<Vec<u32>>> {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&sent);
+    port.on_submit(move |command| record.lock().expect("commands").push(command));
+    sent
+}
+
+fn ok() -> Reply {
+    Reply::completes(0)
+}
+
+type StartedDevice = (
+    Serving,
+    Arc<ScriptedCtrlPort>,
+    Vec<QueueReport>,
+    NamedTempFile,
+);
+
+async fn started(queues: u16) -> StartedDevice {
+    let Built {
+        device,
+        port,
+        workers,
+        _cdev,
+    } = new_device(queues, ok()).await;
+    let (serving, started) = ServingDevice::start(device, LONG).await;
+    assert!(started.user_recovery);
+    let reports = workers.take();
+    assert_eq!(reports.len(), usize::from(queues), "one report a queue");
+    (serving, port, reports, _cdev)
+}
+
+fn clean() -> Result<QueueEnd, QueueWorkError> {
+    Ok(QueueEnd {
+        slots: 4,
+        failed: Vec::new(),
+        panicked: 0,
+    })
+}
+
+fn end_all(reports: Vec<QueueReport>, how: fn() -> Result<QueueEnd, QueueWorkError>) {
+    for report in reports {
+        report.end(how());
+    }
+}
+
+/// Ends the first queue on a thread of its own, as its worker does, and leaves
+/// the others running.
+fn end_first_on_its_thread(
+    mut reports: Vec<QueueReport>,
+    how: Result<QueueEnd, QueueWorkError>,
+) -> Vec<QueueReport> {
+    let first = reports.remove(0);
+    thread::spawn(move || first.end(how))
+        .join()
+        .expect("the worker");
+    reports
+}
+
+/// A subscriber whose caller never comes back from the event `.0`.
+struct BlocksOn(&'static str);
+
+struct Message(String);
+
+impl Visit for Message {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl Subscriber for BlocksOn {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        if message.0 == self.0 {
+            loop {
+                thread::park();
+            }
+        }
+    }
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
+}
+
+fn block_log(message: &'static str) {
+    tracing::subscriber::set_global_default(BlocksOn(message)).expect("no subscriber yet");
+}
+
+/// The event that the transport logs when a queue that failed is looked at.
+const LOOKED_AT: &str = "queue task failed";
+/// The event that the transport logs before it tells a failure.
+const TOLD: &str = "ublk queue failed";
+
+fn end_with_success() -> ! {
+    // SAFETY: `_exit` takes any status and does not return.
+    unsafe { libc::_exit(0) }
+}
+
+// Success, and what is ready when.
+
+/// The stop is asked first and the queues end after it, as when another
+/// process stops the device.
+async fn stop_and_end(serving: Serving, reports: Vec<QueueReport>) {
+    let mut stop = std::pin::pin!(serving.stop());
+    assert!(
+        timeout(Duration::from_millis(20), stop.as_mut())
+            .await
+            .is_err(),
+        "no queue has ended"
+    );
+    end_all(reports, clean);
+    stop.await;
+}
+
+#[test]
+fn a_started_device_stops_with_success_and_no_more_commands() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_started_device_stops_with_success_and_no_more_commands",
+            0,
+            "",
+        );
+    };
+    run(async {
+        let (serving, port, reports, _cdev) = started(queues).await;
+        let after = commands(&port);
+        stop_and_end(serving, reports).await;
+        // No stop and no delete of the device, also from its drop.
+        assert_eq!(*after.lock().expect("commands"), Vec::<u32>::new());
+    });
+}
+
+#[test]
+fn a_recovered_device_stops_with_success_and_no_more_commands() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_recovered_device_stops_with_success_and_no_more_commands",
+            0,
+            "",
+        );
+    };
+    run(async {
+        let Built {
+            device,
+            port,
+            workers,
+            _cdev,
+        } = old_device(queues, ok()).await;
+        let sent = commands(&port);
+        let serving = ServingDevice::resume(device, LONG).await;
+        let resumed = [
+            ublk_sys::UBLK_U_CMD_GET_DEV_INFO,
+            ublk_sys::UBLK_U_CMD_END_USER_RECOVERY,
+        ];
+        assert_eq!(*sent.lock().expect("commands"), resumed);
+        stop_and_end(serving, workers.take()).await;
+        assert_eq!(*sent.lock().expect("commands"), resumed);
+    });
+}
+
+#[test]
+fn start_is_not_ready_before_start_dev_completes() {
+    let Some(queues) = queues() else {
+        return assert_child("start_is_not_ready_before_start_dev_completes", 0, "");
+    };
+    run(async {
+        let new = new_device(queues, ok().later()).await;
+        let sent = commands(&new.port);
+        let mut start = std::pin::pin!(ServingDevice::start(new.device, LONG));
+        assert!(timeout(SHORT, start.as_mut()).await.is_err(), "not ready");
+        assert_eq!(
+            sent.lock().expect("commands").last(),
+            Some(&ublk_sys::UBLK_U_CMD_START_DEV)
+        );
+        new.port.complete();
+        let (serving, started) = start.await;
+        assert!(started.user_recovery);
+        let reports = new.workers.take();
+        stop_and_end(serving, reports).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn resume_is_not_ready_before_end_user_recovery_completes() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "resume_is_not_ready_before_end_user_recovery_completes",
+            0,
+            "",
+        );
+    };
+    run(async {
+        let old = old_device(queues, ok().later()).await;
+        let mut resume = std::pin::pin!(ServingDevice::resume(old.device, LONG));
+        assert!(timeout(SHORT, resume.as_mut()).await.is_err(), "not ready");
+        old.port.complete();
+        let serving = resume.await;
+        stop_and_end(serving, old.workers.take()).await;
+        end_with_success();
+    });
+}
+
+// Failures, delays and drops.
+
+#[test]
+fn a_start_dev_that_fails_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_start_dev_that_fails_ends_the_process",
+            75,
+            "after Start:",
+        );
+    };
+    run(async {
+        let new = new_device(queues, Reply::completes(-libc::EIO)).await;
+        let _serving = ServingDevice::start(new.device, LONG).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn an_end_of_recovery_that_fails_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "an_end_of_recovery_that_fails_ends_the_process",
+            75,
+            "after Recover:",
+        );
+    };
+    run(async {
+        let old = old_device(queues, Reply::completes(-libc::EIO)).await;
+        let _serving = ServingDevice::resume(old.device, LONG).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn a_read_of_the_device_that_fails_at_the_start_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_read_of_the_device_that_fails_at_the_start_ends_the_process",
+            75,
+            "after Start:",
+        );
+    };
+    run(async {
+        let new = added_with(queues, vec![Reply::completes(-libc::EIO)]).await;
+        let _serving = ServingDevice::start(new.device, LONG).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn parameters_that_are_refused_end_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "parameters_that_are_refused_end_the_process",
+            75,
+            "after Start:",
+        );
+    };
+    run(async {
+        let dead = info(queues, ublk_sys::UBLK_S_DEV_DEAD);
+        let new = added_with(queues, vec![dead, Reply::completes(-libc::EINVAL)]).await;
+        let _serving = ServingDevice::start(new.device, LONG).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn a_read_of_the_device_that_fails_at_the_resume_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_read_of_the_device_that_fails_at_the_resume_ends_the_process",
+            75,
+            "after Recover:",
+        );
+    };
+    run(async {
+        let old = recovered_with(queues, vec![Reply::completes(-libc::EIO)]).await;
+        let _serving = ServingDevice::resume(old.device, LONG).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn a_start_dev_with_no_end_ends_the_process_at_the_limit() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_start_dev_with_no_end_ends_the_process_at_the_limit",
+            75,
+            "ending the process",
+        );
+    };
+    run(async {
+        let new = new_device(queues, ok().later()).await;
+        let _serving = ServingDevice::start(new.device, SHORT).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn an_end_of_recovery_with_no_end_ends_the_process_at_the_limit() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "an_end_of_recovery_with_no_end_ends_the_process_at_the_limit",
+            75,
+            "ending the process",
+        );
+    };
+    run(async {
+        let old = old_device(queues, ok().later()).await;
+        let _serving = ServingDevice::resume(old.device, SHORT).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn a_dropped_start_of_the_adapter_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_dropped_start_of_the_adapter_ends_the_process",
+            75,
+            "was dropped",
+        );
+    };
+    run(async {
+        let new = new_device(queues, ok().later()).await;
+        let dropped = timeout(SHORT, ServingDevice::start(new.device, LONG)).await;
+        assert!(dropped.is_err(), "the start has no end");
+        end_with_success();
+    });
+}
+
+#[test]
+fn a_dropped_resume_of_the_adapter_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_dropped_resume_of_the_adapter_ends_the_process",
+            75,
+            "was dropped",
+        );
+    };
+    run(async {
+        let old = old_device(queues, ok().later()).await;
+        let dropped = timeout(SHORT, ServingDevice::resume(old.device, LONG)).await;
+        assert!(dropped.is_err(), "the resume has no end");
+        end_with_success();
+    });
+}
+
+/// Ends the first queue while `START_DEV` is in the port.
+fn end_at_the_command(new: &Built, command: u32, how: fn() -> Result<QueueEnd, QueueWorkError>) {
+    let workers = new.workers.clone();
+    let kept = std::sync::Mutex::new(Vec::new());
+    new.port.on_submit(move |sent| {
+        if sent == command {
+            *kept.lock().expect("reports") = end_first_on_its_thread(workers.take(), how());
+        }
+    });
+}
+
+#[test]
+fn a_queue_that_fails_while_the_device_starts_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_queue_that_fails_while_the_device_starts_ends_the_process",
+            75,
+            "ending the process",
+        );
+    };
+    run(async {
+        let new = new_device(queues, ok()).await;
+        end_at_the_command(&new, ublk_sys::UBLK_U_CMD_START_DEV, || {
+            Err(QueueWorkError::NoResult)
+        });
+        let _serving = ServingDevice::start(new.device, LONG).await;
+        end_with_success();
+    });
+}
+
+/// Serves a started device after `event` has happened to its queues.
+fn serve_after(queues: u16, event: fn(Vec<QueueReport>) -> Vec<QueueReport>) {
+    run(async {
+        let (mut serving, _port, reports, _cdev) = started(queues).await;
+        let _running = event(reports);
+        serve(&mut serving).await;
+    });
+}
+
+#[test]
+fn a_queue_that_fails_while_serving_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_queue_that_fails_while_serving_ends_the_process",
+            75,
+            "a queue failed",
+        );
+    };
+    serve_after(queues, |reports| {
+        end_first_on_its_thread(reports, Err(QueueWorkError::NoResult))
+    });
+}
+
+#[test]
+fn a_queue_that_ends_while_serving_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_queue_that_ends_while_serving_ends_the_process",
+            75,
+            "queue 0 ended",
+        );
+    };
+    serve_after(queues, |reports| end_first_on_its_thread(reports, clean()));
+}
+
+#[test]
+fn a_worker_that_is_lost_while_serving_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_worker_that_is_lost_while_serving_ends_the_process",
+            75,
+            "ending the process",
+        );
+    };
+    serve_after(queues, |mut reports| {
+        drop(reports.remove(0));
+        reports
+    });
+}
+
+#[test]
+fn queues_that_fail_at_once_end_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "queues_that_fail_at_once_end_the_process",
+            75,
+            "ending the process",
+        );
+    };
+    serve_after(queues, |reports| {
+        let barrier = Arc::new(std::sync::Barrier::new(reports.len()));
+        let workers: Vec<_> = reports
+            .into_iter()
+            .map(|report| {
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    report.end(Err(QueueWorkError::NoResult));
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("the worker");
+        }
+        Vec::new()
+    });
+}
+
+#[test]
+fn a_queue_that_failed_before_the_stop_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_queue_that_failed_before_the_stop_ends_the_process",
+            75,
+            "a queue failed",
+        );
+    };
+    run(async {
+        let (serving, _port, reports, _cdev) = started(queues).await;
+        let _running = end_first_on_its_thread(reports, Err(QueueWorkError::NoResult));
+        let _device = serving.into_stopping().await;
+        end_with_success();
+    });
+}
+
+/// The queues end as `how` while the stop waits.
+fn end_during_the_stop(queues: u16, how: fn() -> Result<QueueEnd, QueueWorkError>) {
+    run(async {
+        let (serving, _port, reports, _cdev) = started(queues).await;
+        let mut stop = std::pin::pin!(serving.stop());
+        assert!(
+            timeout(Duration::from_millis(20), stop.as_mut())
+                .await
+                .is_err()
+        );
+        end_all(reports, how);
+        stop.await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn an_uncreated_queue_during_the_stop_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "an_uncreated_queue_during_the_stop_ends_the_process",
+            75,
+            "after Stop:",
+        );
+    };
+    end_during_the_stop(queues, || {
+        Err(QueueWorkError::Queue(QueueError::NoPageSize))
+    });
+}
+
+#[test]
+fn a_worker_with_no_result_during_the_stop_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_worker_with_no_result_during_the_stop_ends_the_process",
+            75,
+            "after Stop:",
+        );
+    };
+    end_during_the_stop(queues, || Err(QueueWorkError::NoResult));
+}
+
+#[test]
+fn an_end_that_is_not_known_during_the_stop_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "an_end_that_is_not_known_during_the_stop_ends_the_process",
+            75,
+            "after Stop:",
+        );
+    };
+    end_during_the_stop(queues, || Err(QueueWorkError::EndNotKnown));
+}
+
+#[test]
+fn a_panic_of_a_queue_during_the_stop_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_panic_of_a_queue_during_the_stop_ends_the_process",
+            75,
+            "after Stop:",
+        );
+    };
+    end_during_the_stop(queues, || {
+        Ok(QueueEnd {
+            slots: 4,
+            failed: Vec::new(),
+            panicked: 1,
+        })
+    });
+}
+
+#[test]
+fn a_slot_that_is_lost_during_the_stop_ends_the_process() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_slot_that_is_lost_during_the_stop_ends_the_process",
+            75,
+            "after Stop:",
+        );
+    };
+    end_during_the_stop(queues, || {
+        Ok(QueueEnd {
+            slots: 4,
+            failed: vec![(
+                0,
+                SlotTaskError::Slot {
+                    tag: 0,
+                    source: SlotError::BufferTooShort { len: 0, need: 1 },
+                },
+            )],
+            panicked: 0,
+        })
+    });
+}
+
+#[test]
+fn queues_that_end_after_the_limit_of_the_stop_are_not_a_stop() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "queues_that_end_after_the_limit_of_the_stop_are_not_a_stop",
+            75,
+            "had no end",
+        );
+    };
+    run(async {
+        let (serving, _port, reports, _cdev) = started(queues).await;
+        thread::spawn(move || {
+            thread::sleep(SHORT * 3);
+            end_all(reports, clean);
+        });
+        serving.stop_within(SHORT).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn a_dropped_stop_of_the_adapter_ends_the_process_at_the_limit() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_dropped_stop_of_the_adapter_ends_the_process_at_the_limit",
+            75,
+            "had no end",
+        );
+    };
+    run(async {
+        let (serving, _port, _reports, _cdev) = started(queues).await;
+        let dropped = timeout(Duration::from_millis(20), serving.stop_within(SHORT)).await;
+        assert!(dropped.is_err(), "no queue has ended");
+        thread::sleep(SHORT * 5);
+        end_with_success();
+    });
+}
+
+// A log that blocks its caller.
+
+/// One queue has ended with `EndNotKnown` and nobody has looked at it yet.
+async fn ended_and_not_looked_at(queues: u16) -> (Serving, Vec<QueueReport>, NamedTempFile) {
+    let (serving, _port, reports, cdev) = started(queues).await;
+    let running = end_first_on_its_thread(reports, Err(QueueWorkError::EndNotKnown));
+    block_log(LOOKED_AT);
+    (serving, running, cdev)
+}
+
+/// The first finding of the review: the look at the queues logs, and can block.
+#[test]
+fn a_stop_whose_look_at_the_queues_blocks_ends_at_the_limit() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_stop_whose_look_at_the_queues_blocks_ends_at_the_limit",
+            75,
+            "had no end",
+        );
+    };
+    run(async {
+        let (serving, _running, _cdev) = ended_and_not_looked_at(queues).await;
+        serving.stop_within(SHORT).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn a_start_whose_log_blocks_ends_at_the_limit() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_start_whose_log_blocks_ends_at_the_limit",
+            75,
+            "had no end",
+        );
+    };
+    run(async {
+        // The command stays in the port, so the transport looks at the queue
+        // that failed.
+        let new = new_device(queues, ok().later()).await;
+        end_at_the_command(&new, ublk_sys::UBLK_U_CMD_START_DEV, || {
+            Err(QueueWorkError::NoResult)
+        });
+        block_log(LOOKED_AT);
+        let _serving = ServingDevice::start(new.device, SHORT).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn a_resume_whose_log_blocks_ends_at_the_limit() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_resume_whose_log_blocks_ends_at_the_limit",
+            75,
+            "had no end",
+        );
+    };
+    run(async {
+        // The command stays in the port, so the transport looks at the queue
+        // that failed.
+        let old = old_device(queues, ok().later()).await;
+        end_at_the_command(&old, ublk_sys::UBLK_U_CMD_END_USER_RECOVERY, || {
+            Err(QueueWorkError::NoResult)
+        });
+        block_log(LOOKED_AT);
+        let _serving = ServingDevice::resume(old.device, SHORT).await;
+        end_with_success();
+    });
+}
+
+/// The transport logs a failure before it tells it, on the thread of the
+/// queue. Only the limit of the stop then ends the process.
+#[test]
+fn a_stop_with_a_queue_whose_log_blocks_ends_at_the_limit() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_stop_with_a_queue_whose_log_blocks_ends_at_the_limit",
+            75,
+            "had no end",
+        );
+    };
+    run(async {
+        let (serving, _port, mut reports, _cdev) = started(queues).await;
+        block_log(TOLD);
+        let first = reports.remove(0);
+        thread::spawn(move || first.end(Err(QueueWorkError::NoResult)));
+        serving.stop_within(SHORT).await;
+        end_with_success();
+    });
+}
+
+// A panic whose line is still being written.
+
+#[test]
+fn a_start_of_the_adapter_does_not_return_while_a_panic_is_reported() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_start_of_the_adapter_does_not_return_while_a_panic_is_reported",
+            75,
+            "",
+        );
+    };
+    run(async {
+        let new = new_device(queues, ok()).await;
+        new.port.on_submit(|sent| {
+            if sent == ublk_sys::UBLK_U_CMD_START_DEV {
+                panic_and_hold_its_report();
+            }
+        });
+        let _serving = ServingDevice::start(new.device, LONG).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn a_resume_of_the_adapter_does_not_return_while_a_panic_is_reported() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_resume_of_the_adapter_does_not_return_while_a_panic_is_reported",
+            75,
+            "",
+        );
+    };
+    run(async {
+        let old = old_device(queues, ok()).await;
+        old.port.on_submit(|sent| {
+            if sent == ublk_sys::UBLK_U_CMD_END_USER_RECOVERY {
+                panic_and_hold_its_report();
+            }
+        });
+        let _serving = ServingDevice::resume(old.device, LONG).await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn a_hand_over_of_the_adapter_does_not_return_while_a_panic_is_reported() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_hand_over_of_the_adapter_does_not_return_while_a_panic_is_reported",
+            75,
+            "",
+        );
+    };
+    run(async {
+        let (serving, _port, _reports, _cdev) = started(queues).await;
+        panic_and_hold_its_report();
+        let _device = serving.into_stopping().await;
+        end_with_success();
+    });
+}
+
+#[test]
+fn a_stop_of_the_adapter_does_not_return_while_a_panic_is_reported() {
+    let Some(queues) = queues() else {
+        return assert_child(
+            "a_stop_of_the_adapter_does_not_return_while_a_panic_is_reported",
+            75,
+            "",
+        );
+    };
+    run(async {
+        let (serving, _port, reports, _cdev) = started(queues).await;
+        let mut stop = std::pin::pin!(serving.stop());
+        assert!(
+            timeout(Duration::from_millis(20), stop.as_mut())
+                .await
+                .is_err()
+        );
+        panic_and_hold_its_report();
+        end_all(reports, clean);
+        stop.await;
+        end_with_success();
+    });
+}

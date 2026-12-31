@@ -12,6 +12,8 @@ use tokio::task::coop;
 use super::{Deadline, ENDING, EndedQueue, QueueEnds, STOP_LIMIT, ServingDevice, exit_on_panic};
 
 #[cfg(target_os = "linux")]
+mod adapter;
+#[cfg(target_os = "linux")]
 mod linux;
 
 const CHILD: &str = "DISK_SERVE_CHILD";

@@ -20,6 +20,9 @@ tokio = { workspace = true, features = ["rt", "sync"] }
 pplx-space-ublk-transport = { workspace = true }
 
 [dev-dependencies]
+pplx-space-ublk-transport = { workspace = true, features = ["test-support"] }
+pplx-space-ublk-uapi = { workspace = true }
 rustix = { workspace = true, features = ["process"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing = { workspace = true }
