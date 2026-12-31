@@ -3067,7 +3067,7 @@ impl LSMTFile {
             &header,
             virtual_size,
             index_offset,
-            SealWalk::new(self, end_blk),
+            TailRecords::Walk(SealWalk::new(self, end_blk)),
             &mut tracker,
         )
         .await?;
@@ -3645,7 +3645,7 @@ impl LSMTFile {
 /// [`SEAL_WINDOW`] mappings, so that neither the lock nor the thread is held for the whole
 /// walk. A window ends where a mapping starts, or at a multiple of 4,294,967,295 sectors,
 /// the largest query. No write may run while a walk does.
-struct SealWalk {
+pub(super) struct SealWalk {
     file: LSMTFile,
     blk: u64,
     end_blk: u64,
@@ -3700,6 +3700,28 @@ impl SealWalk {
     }
 }
 
+/// Where the records of a layer tail come from.
+pub(super) enum TailRecords<'a> {
+    /// The index of a write file that is sealed.
+    Walk(SealWalk),
+    /// Records that the caller already has, in pieces of [`SEAL_PIECE_RECORDS`].
+    Listed(std::slice::Chunks<'a, SegmentMapping>),
+}
+
+impl<'a> TailRecords<'a> {
+    pub(super) fn listed(records: &'a [SegmentMapping]) -> Self {
+        Self::Listed(records.chunks(SEAL_PIECE_RECORDS))
+    }
+
+    /// The next piece of records; none at the end.
+    async fn piece(&mut self) -> Result<Vec<SegmentMapping>> {
+        match self {
+            Self::Walk(walk) => walk.piece().await,
+            Self::Listed(pieces) => Ok(pieces.next().map(<[_]>::to_vec).unwrap_or_default()),
+        }
+    }
+}
+
 /// Whether the seal of `mappings` mappings, on a disk of `end_blk` sectors, cannot be
 /// refused for its index. A mapping gives at most one record, so the records are at most
 /// `limit`. Each record lies below `end_blk`, so its offset fits its field. Its length
@@ -3709,7 +3731,7 @@ pub(super) fn no_refusal(mappings: usize, end_blk: u64, limit: u64) -> bool {
     u64::try_from(mappings).is_ok_and(|mappings| mappings <= limit) && end_blk <= 1 << 50
 }
 
-/// Writes the end of a layer file from `index_offset` of `file`: the records of `walk`,
+/// Writes the end of a layer file from `index_offset` of `file`: the records of `source`,
 /// bytes 0xff to a multiple of 512, zero bytes to a multiple of 4096 and the trailer
 /// block, which is `header` with the given virtual size, the place and the count of the
 /// records and the flags of a sealed data file. Returns the size of the layer file.
@@ -3717,23 +3739,23 @@ pub(super) fn no_refusal(mappings: usize, end_blk: u64, limit: u64) -> bool {
 /// given is an error. There is no sync. At most [`SEAL_WRITES_IN_FLIGHT`] pieces of the
 /// records are written at a time; no byte after them is written before all of them are,
 /// and none of their writes runs when this function returns.
-async fn write_layer_tail(
+pub(super) async fn write_layer_tail(
     file: &Arc<dyn VirtualFile>,
     header: &HeaderTrailer,
     virtual_size: u64,
     index_offset: u64,
-    walk: SealWalk,
+    source: TailRecords<'_>,
     tracker: &mut Option<AppendDigestTracker>,
 ) -> Result<u64> {
     // Not in the ported source, which encodes all records and writes them in one call:
     // the records go out in pieces, so that no encode or write is as long as the index.
-    let mut walk = walk;
+    let mut source = source;
     let mut records_len = 0u64;
     let mut count = 0u64;
     let mut writes = FuturesOrdered::new();
     let mut failed = None;
     while failed.is_none() {
-        let piece = walk
+        let piece = source
             .piece()
             .await
             .and_then(|records| Ok((records.len(), encode_records(&records)?)));

@@ -837,6 +837,28 @@ pub(super) async fn load_sealed_layer_view(
     .context("parse the index")?
 }
 
+/// [`load_sealed_layer_view`] as a list of mappings, with the same checks in the same
+/// order: a merge cuts the mappings at the virtual size before it makes an index of them.
+pub(super) async fn load_sealed_layer_index(
+    file: &Arc<dyn VirtualFile>,
+    index_offset: u64,
+    index_size: u64,
+) -> Result<Vec<SegmentMapping>> {
+    let count = sealed_index_count(file, index_offset, index_size).await?;
+    let records = read_sealed_records(file, index_offset, count).await?;
+    // Not in the ported source, which parses on the runtime thread: an index of millions of
+    // records would hold the thread for as long.
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let mappings = mappings_of(&records, count, true)?;
+        for m in &mappings {
+            check_data_place(m, index_offset)?;
+        }
+        Ok(mappings)
+    })
+    .await
+    .context("parse the index")?
+}
+
 /// The count of the index of a sealed layer, after the checks of its place.
 async fn sealed_index_count(
     file: &Arc<dyn VirtualFile>,
