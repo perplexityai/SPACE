@@ -1336,61 +1336,83 @@ mod policy_reference {
     async fn bare_pod_patch_runs_inline_before_auto_lifecycle_and_adopts_on_error(
         #[case] patch_status: StatusCode,
     ) -> TestResult {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
         let mut inputs = PooledInputs::new();
         let override_policy = NetworkPolicyV1::allow_all();
         inputs.network_policy_override = Some(override_policy.clone());
-        let worker = Arc::new(
-            start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
-                inputs.accepted(),
-                SET_NETWORK_POLICY,
-                ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
-                    effective_policy: Some((&override_policy).into()),
-                    effective_generation: 3,
-                    authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
-                    ..Default::default()
-                }),
-            )))
-            .await?,
-        );
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: Some((&override_policy).into()),
+                effective_generation: 3,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                ..Default::default()
+            }),
+        )))
+        .await?;
         let seen = Arc::new(AtomicUsize::new(0));
         let seen_in_client = Arc::clone(&seen);
-        let before_lifecycle = Arc::new(AtomicBool::new(false));
-        let before_lifecycle_in_client = Arc::clone(&before_lifecycle);
-        let worker_in_client = Arc::clone(&worker);
-        let (client, _requests) = scripted_kube_client(move |request| {
-            if request.method != axum::http::Method::PATCH {
-                return kube_status(StatusCode::BAD_REQUEST, "BadRequest");
-            }
-            seen_in_client.fetch_add(1, Ordering::SeqCst);
-            let lifecycle_not_yet_called = worker_in_client.received(SET_AUTO_LIFECYCLE).is_empty()
-                && worker_in_client.received(WAKE).is_empty();
-            before_lifecycle_in_client.store(lifecycle_not_yet_called, Ordering::SeqCst);
-            if patch_status == StatusCode::OK {
-                pod_reply(&sandbox_pod_on_node(
-                    POOLED_POD_NAME,
-                    "node-a",
-                    1,
-                    "Running",
-                ))
-            } else {
-                kube_status(patch_status, "BestEffortPatchFailed")
+        let patch_entered = Arc::new(tokio::sync::Notify::new());
+        let patch_entered_in_client = Arc::clone(&patch_entered);
+        let release_patch = Arc::new(tokio::sync::Notify::new());
+        let release_patch_in_client = Arc::clone(&release_patch);
+        let (client, _requests) = scripted_kube_client_async(move |request| {
+            let seen = Arc::clone(&seen_in_client);
+            let patch_entered = Arc::clone(&patch_entered_in_client);
+            let release_patch = Arc::clone(&release_patch_in_client);
+            async move {
+                if request.method != axum::http::Method::PATCH {
+                    return kube_status(StatusCode::BAD_REQUEST, "BadRequest");
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                let released = release_patch.notified();
+                patch_entered.notify_one();
+                released.await;
+                if patch_status == StatusCode::OK {
+                    pod_reply(&sandbox_pod_on_node(
+                        POOLED_POD_NAME,
+                        "node-a",
+                        1,
+                        "Running",
+                    ))
+                } else {
+                    kube_status(patch_status, "BestEffortPatchFailed")
+                }
             }
         });
         let mut substrate = substrate_without_store(worker.port);
         substrate.k8s.client = client;
 
-        let outcome = prepare(&substrate, &inputs, false).await;
+        let entered = patch_entered.notified();
+        let adoption = tokio::spawn(async move { prepare(&substrate, &inputs, false).await });
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("bare-pod annotation patch should start before lifecycle setup");
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !adoption.is_finished(),
+            "adoption must wait for the bare-pod annotation patch before continuing"
+        );
+        assert!(
+            worker.received(SET_AUTO_LIFECYCLE).is_empty(),
+            "SetAutoLifecycle must not run while the bare-pod annotation patch is pending"
+        );
+        assert!(
+            worker.received(WAKE).is_empty(),
+            "Wake must not run while the bare-pod annotation patch is pending"
+        );
+
+        release_patch.notify_one();
+        let outcome = adoption.await?;
 
         assert_adopted(&outcome, &worker);
         assert_eq!(seen.load(Ordering::SeqCst), 1);
-        assert!(
-            before_lifecycle.load(Ordering::SeqCst),
-            "bare-pod annotation patch must complete inline before SetAutoLifecycle and Wake"
-        );
         Ok(())
     }
 
