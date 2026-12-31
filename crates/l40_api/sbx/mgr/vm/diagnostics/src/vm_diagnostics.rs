@@ -7,8 +7,9 @@
 //! - Firecracker's metrics flushes, from a FIFO node-manager creates in the
 //!   jail, become the node-wide `sandbox.firecracker.*` metrics.
 //! - Firecracker's ERROR log lines, tailed from its log file, are re-logged
-//!   here with `sandbox_id`. WARN, INFO and DEBUG lines are not; the
-//!   watchdog's failure-time tail of the file still captures them.
+//!   here with `sandbox_id`, a panic with its message. WARN, INFO and DEBUG
+//!   lines are not; the watchdog's failure-time tail of the file still captures
+//!   them.
 //! - spaced's WARN and ERROR callsites arrive on the health probe's Ping and
 //!   are re-logged by [`forward_guest_diagnostics`].
 //!
@@ -336,19 +337,26 @@ impl LogBudget {
     }
 }
 
-/// Untrusted text made fit to log: at most `max` bytes, cut on a character
-/// boundary, with control characters replaced. Firecracker's lines can carry
-/// guest-written values, and the guest's strings are the guest's.
-fn sanitized(text: &str, max: usize) -> String {
+/// At most the first `max` bytes of `text`, cut on a character boundary.
+fn truncated(text: &str, max: usize) -> &str {
     let mut end = text.len().min(max);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    text.get(..end)
-        .unwrap_or_default()
+    text.get(..end).unwrap_or_default()
+}
+
+/// Untrusted text made fit to log: at most `max` bytes, cut on a character
+/// boundary, with control characters replaced. Firecracker's lines can carry
+/// guest-written values, and the guest's strings are the guest's.
+fn sanitized(text: &str, max: usize) -> String {
+    let mut clean: String = truncated(text, max)
         .chars()
         .map(|c| if c.is_control() { '\u{fffd}' } else { c })
-        .collect()
+        .collect();
+    // A replacement can be longer than what it replaces.
+    clean.truncate(truncated(&clean, max).len());
+    clean
 }
 
 #[cfg(test)]

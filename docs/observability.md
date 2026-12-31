@@ -770,7 +770,9 @@ Firecracker's ERROR log lines are re-logged by sandbox-manager as
 most 20 in a burst and then one every 15 seconds per sandbox;
 `suppressed_since_last` counts the lines skipped. A line can carry
 guest-written values, so it is cut to 512 bytes and its control characters
-are replaced. WARN, INFO and DEBUG lines are not forwarded; Firecracker warns
+are replaced. A panic is logged with its message, which Firecracker writes on
+the lines after the location, joined into one line; a message read by a later
+poll is a second `firecracker error`. The 512 bytes cover both. WARN, INFO and DEBUG lines are not forwarded; Firecracker warns
 on every snapshot restore. `sandbox.vm.diagnostics` is therefore not emitted
 with `source:firecracker` and `level:warn`. The watchdog's failure-time
 evidence still includes the tail of Firecracker's log, WARN lines included.

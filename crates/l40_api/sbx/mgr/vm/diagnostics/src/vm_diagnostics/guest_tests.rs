@@ -30,7 +30,7 @@ fn guest_drain_is_bounded_whatever_the_guest_returns() {
     assert_eq!(drain.logged.len(), LOGGED_PER_DRAIN);
     assert_eq!(drain.logged[0].level, VmDiagnosticLevel::Error);
     assert_eq!(drain.logged[0].count, MAX_COUNT_PER_ENTRY);
-    assert!(drain.logged[0].target.len() <= MAX_FIELD_BYTES + 2);
+    assert!(drain.logged[0].target.len() <= MAX_FIELD_BYTES);
     assert!(!drain.logged[0].target.chars().any(char::is_control));
     let unlogged = u64::try_from(READ_PER_DRAIN - LOGGED_PER_DRAIN).unwrap();
     assert_eq!(drain.rate_limited_warn, unlogged * MAX_COUNT_PER_ENTRY);
