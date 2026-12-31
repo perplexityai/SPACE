@@ -28,7 +28,13 @@ pub(crate) fn fork_additions_enabled_from_env() -> bool {
 pub(crate) const HEADER: &str = "x-space-egress-profiles";
 
 pub fn from_env() -> Result<EgressProfiles, EgressProfilesConfigError> {
-    EgressProfiles::from_environment(std::env::var(ENV_VAR))
+    let profiles = EgressProfiles::from_environment(std::env::var(ENV_VAR))?;
+    if profiles.has_two_label_wildcard_domains()
+        && !crate::controllers::two_label_wildcard_domain_enabled()
+    {
+        return Err(EgressProfilesConfigError::TwoLabelWildcardNotEnabled);
+    }
+    Ok(profiles)
 }
 
 /// The configured profiles as the controller holds them. Its methods record

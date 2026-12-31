@@ -514,6 +514,12 @@ pub async fn create_template(
         crate::controllers::ensure_no_egress_forward_rules(&request.network_policy, |message| {
             message
         })
+        .and_then(|()| {
+            crate::controllers::ensure_two_label_wildcard_domains_allowed(
+                &request.network_policy,
+                |message| message,
+            )
+        })
     {
         return api_error(StatusCode::BAD_REQUEST, message).into_response();
     }
@@ -620,8 +626,13 @@ pub async fn update_template(
         return error.into_response();
     }
     if let Some(policy) = &request.network_policy
-        && let Err(message) =
-            crate::controllers::ensure_no_egress_forward_rules(policy, |message| message)
+        && let Err(message) = crate::controllers::ensure_no_egress_forward_rules(
+            policy,
+            |message| message,
+        )
+        .and_then(|()| {
+            crate::controllers::ensure_two_label_wildcard_domains_allowed(policy, |message| message)
+        })
     {
         return api_error(StatusCode::BAD_REQUEST, message).into_response();
     }

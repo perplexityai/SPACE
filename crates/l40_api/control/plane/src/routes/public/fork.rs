@@ -106,6 +106,10 @@ pub(super) async fn fork_sandbox(
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
     if let Some(policy) = &wire_request.network_policy {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
+        crate::controllers::ensure_two_label_wildcard_domains_allowed(
+            policy,
+            PublicApiError::bad_request,
+        )?;
     }
     let request = ForkRequest::from_wire(idle_timeout_secs, None)
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?

@@ -15,7 +15,7 @@ use std::str::FromStr;
 pub enum DomainNameParseError {
     #[error("domain '{0}' must be a valid DNS name")]
     InvalidDomain(String),
-    #[error("wildcard domain '{0}' must be in the form *.example.com")]
+    #[error("wildcard domain '{0}' must be in the form *.example.com or *.*.example.com")]
     InvalidWildcardDomain(String),
 }
 

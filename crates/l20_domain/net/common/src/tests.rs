@@ -1875,3 +1875,48 @@ fn forward_rule_id_is_visible_ascii_within_the_limit() {
     policy.egress.forward_rules[0].rule_id = "a".repeat(MAX_FORWARD_RULE_ID_BYTES);
     decodes(&policy);
 }
+
+#[test]
+fn detects_two_label_wildcard_domains_in_allow_and_deny() {
+    assert!(!NetworkPolicyV1::deny_all().has_two_label_wildcard_domains());
+    let single_label = NetworkPolicyV1 {
+        egress: EgressPolicyV1::new(
+            EgressDefaultAction::Deny,
+            vec![EgressDestinationV1::WildcardDomain(
+                "*.example.com".parse().unwrap(),
+            )],
+            vec![EgressDestinationV1::Domain(
+                "a.example.com".parse().unwrap(),
+            )],
+        )
+        .unwrap(),
+        ..NetworkPolicyV1::deny_all()
+    };
+    assert!(!single_label.has_two_label_wildcard_domains());
+
+    let allow_two_label = NetworkPolicyV1 {
+        egress: EgressPolicyV1::new(
+            EgressDefaultAction::Deny,
+            vec![EgressDestinationV1::WildcardDomain(
+                "*.*.example.com".parse().unwrap(),
+            )],
+            vec![],
+        )
+        .unwrap(),
+        ..NetworkPolicyV1::deny_all()
+    };
+    assert!(allow_two_label.has_two_label_wildcard_domains());
+
+    let deny_two_label = NetworkPolicyV1 {
+        egress: EgressPolicyV1::new(
+            EgressDefaultAction::Allow,
+            vec![],
+            vec![EgressDestinationV1::WildcardDomain(
+                "*.*.example.com".parse().unwrap(),
+            )],
+        )
+        .unwrap(),
+        ..NetworkPolicyV1::allow_all()
+    };
+    assert!(deny_two_label.has_two_label_wildcard_domains());
+}

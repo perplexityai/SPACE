@@ -2011,6 +2011,105 @@ mod cross_org_routes {
         assert!(queued.is_empty(), "{queued:?}");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn admin_sandbox_writes_reject_two_label_wildcard_when_flag_is_off() -> TestResult {
+        if !pplx_space_test_env::enter_test_process(&[(
+            crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+            None,
+        )]) {
+            return Ok(());
+        }
+        let Some(harness) = admin_router_harness().await? else {
+            return Ok(());
+        };
+        let sandbox = tenant_sandbox(&harness).await?;
+        let policy =
+            serde_json::to_value(crate::test_support::policy_with_two_label_wildcard_domain())?;
+
+        let (status, error) = harness
+            .as_operator(
+                Method::PATCH,
+                &format!("/sandboxes/{sandbox}"),
+                &[("idempotency-key", "update-two-label-off")],
+                Some(json!({
+                    "metadata": {"changed": "yes"},
+                    "network_policy": {"mode": "set", "policy": policy},
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(
+            error["error"],
+            crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+        );
+
+        let (status, error) = harness
+            .as_operator(
+                Method::POST,
+                "/sandboxes",
+                &[("idempotency-key", "create-two-label-off")],
+                Some(json!({
+                    "org_id": harness.tenant_org,
+                    "user_id": null,
+                    "sandbox": {"name": null, "template": "seed", "runtime": "fc", "env": {}, "metadata": {}, "resources": null, "network_policy": policy},
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(
+            error["error"],
+            crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+        );
+
+        let queued =
+            admin_operations(&harness.db.pool, Some(harness.tenant_org), None, None).await?;
+        assert!(queued.is_empty(), "{queued:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admin_sandbox_writes_accept_two_label_wildcard_when_flag_is_on() -> TestResult {
+        if !pplx_space_test_env::enter_test_process(&[(
+            crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+            Some(std::ffi::OsStr::new("true")),
+        )]) {
+            return Ok(());
+        }
+        let Some(harness) = admin_router_harness().await? else {
+            return Ok(());
+        };
+        let sandbox = tenant_sandbox(&harness).await?;
+        let policy =
+            serde_json::to_value(crate::test_support::policy_with_two_label_wildcard_domain())?;
+
+        let (status, body) = harness
+            .as_operator(
+                Method::PATCH,
+                &format!("/sandboxes/{sandbox}"),
+                &[("idempotency-key", "update-two-label-on")],
+                Some(json!({
+                    "network_policy": {"mode": "set", "policy": policy},
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+        let (status, body) = harness
+            .as_operator(
+                Method::POST,
+                "/sandboxes",
+                &[("idempotency-key", "create-two-label-on")],
+                Some(json!({
+                    "org_id": harness.tenant_org,
+                    "user_id": null,
+                    "sandbox": {"name": null, "template": "seed", "runtime": "fc", "env": {}, "metadata": {}, "resources": null, "network_policy": policy},
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        Ok(())
+    }
 }
 
 /// An admin create is admitted once, for the ID it records.

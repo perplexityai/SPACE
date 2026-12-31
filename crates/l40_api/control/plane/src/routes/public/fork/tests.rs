@@ -607,3 +607,65 @@ async fn native_fork_rejects_non_json_content_type_and_tombstoned_source() -> Te
 
     Ok(())
 }
+
+#[tokio::test]
+async fn native_fork_rejects_two_label_wildcard_when_flag_is_off() -> TestDbResult<()> {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        None,
+    )]) {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let source_id = seed_sandbox(&db.pool, suspending_policy()).await?;
+    let app = app(&db.pool).await?;
+    let policy = serde_json::to_value(crate::test_support::policy_with_two_label_wildcard_domain())?;
+
+    let (status, body) = post_fork(
+        &app,
+        source_id,
+        Some("native-fork-two-label-off"),
+        Some(json!({"network_policy": policy})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["message"],
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_fork_accepts_two_label_wildcard_when_flag_is_on() -> TestDbResult<()> {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        Some(std::ffi::OsStr::new("true")),
+    )]) {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let source_id = seed_sandbox(&db.pool, suspending_policy()).await?;
+    let app = app(&db.pool).await?;
+    let policy = crate::test_support::policy_with_two_label_wildcard_domain();
+
+    let (status, body) = post_fork(
+        &app,
+        source_id,
+        Some("native-fork-two-label-on"),
+        Some(json!({"network_policy": serde_json::to_value(&policy)?})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let accepted: SandboxOperationResponse = serde_json::from_value(body)?;
+    let raw_payload = pplx_space_public_operation_store::operations::fork_payload(
+        &db.pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        accepted.operation_id,
+    )
+    .await?
+    .expect("fork payload stored");
+    let decoded = decode_fork_payload(raw_payload)?;
+    assert_eq!(decoded.requested_network_policy(), Some(&policy));
+    Ok(())
+}

@@ -251,6 +251,9 @@ async fn admin_create_precheck(
         crate::controllers::ensure_no_egress_forward_rules(policy, |message| {
             AdminSandboxActionError::new(StatusCode::BAD_REQUEST, message)
         })?;
+        crate::controllers::ensure_two_label_wildcard_domains_allowed(policy, |message| {
+            AdminSandboxActionError::new(StatusCode::BAD_REQUEST, message)
+        })?;
     }
     let org_id = request.org_id;
     // Placement is off by default; a pin issued while the gate is off is
@@ -661,6 +664,9 @@ pub async fn update_sandbox(
             &request.network_policy
         {
             crate::controllers::ensure_no_egress_forward_rules(policy, |message| {
+                AdminSandboxActionError::new(StatusCode::BAD_REQUEST, message)
+            })?;
+            crate::controllers::ensure_two_label_wildcard_domains_allowed(policy, |message| {
                 AdminSandboxActionError::new(StatusCode::BAD_REQUEST, message)
             })?;
         }

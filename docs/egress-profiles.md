@@ -29,7 +29,9 @@ but live refresh drops the missing contribution from known projections and
 keeps the selection so it can follow a restored definition. Both lists accept
 IP, CIDR, and exact domain destinations.
 Invalid JSON, duplicate or invalid names, unknown fields, and unsupported
-selectors fail startup. Wildcard domain allows require explicit ports.
+selectors fail startup. Wildcard domain allows require explicit ports, and
+two-label wildcards (`*.*.example.com`) fail startup unless
+`SPACE_TWO_LABEL_WILDCARD_DOMAIN_ENABLED` is enabled.
 TLS exemptions cannot use wildcards.
 
 Authenticated federated native (`POST /v1/sandboxes`) and ECW (`POST /sandboxes`)

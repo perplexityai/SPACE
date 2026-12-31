@@ -51,11 +51,11 @@ fn parse_errors_name_the_input_and_the_rule() {
     for (input, expected) in [
         (
             "example.com",
-            "wildcard domain 'example.com' must be in the form *.example.com",
+            "wildcard domain 'example.com' must be in the form *.example.com or *.*.example.com",
         ),
         (
             "*.bad*.com",
-            "wildcard domain '*.bad*.com' must be in the form *.example.com",
+            "wildcard domain '*.bad*.com' must be in the form *.example.com or *.*.example.com",
         ),
     ] {
         assert_eq!(

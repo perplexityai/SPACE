@@ -434,3 +434,159 @@ async fn an_unsupported_stored_grant_does_not_block_another_revocation() -> Test
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn update_and_profile_compose_reject_two_label_wildcard_when_flag_is_off() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        None,
+    )]) {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let sandbox = seed_sandbox(&db.pool, &actor).await?;
+    sqlx::query("UPDATE sandboxes SET managed_by = 'space' WHERE id = $1")
+        .bind(sandbox.id.as_uuid())
+        .execute(&db.pool)
+        .await?;
+    let controller = direct_sandbox_controller(&db.pool);
+    let handle = Db::from(db.pool.clone());
+    let metadata: SandboxMetadata = [(
+        "team".to_string(),
+        SandboxMetadataValue::String("core".to_string()),
+    )]
+    .into_iter()
+    .collect();
+
+    // Direct `update` with `*.*.` policy refuses before writing metadata or policy.
+    let error = controller
+        .update(
+            &handle,
+            &sandbox,
+            sandbox.id,
+            UpdateSandboxRequest {
+                network_policy: Some(SandboxNetworkPolicyPatch::Set {
+                    policy: crate::test_support::policy_with_two_label_wildcard_domain(),
+                }),
+                ..metadata_request(Some(metadata))
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.to_string(),
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
+
+    // Profile-composed `apply_network_policy` (used by `set_network_policy` and
+    // `refresh_network_source`) also refuses `*.*.` when the flag is off.
+    let profiles = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{"relay":{"allow":[{"wildcard_domain":"*.*.relay.example.test","ports":"443"}]}}"#,
+    )?;
+    let error = controller
+        .apply_network_policy(
+            &handle,
+            &sandbox,
+            SandboxNetworkPolicyPatch::Set {
+                policy: pplx_space_net_common::NetworkPolicyV1::deny_all(),
+            },
+            None,
+            &profiles,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.to_string(),
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
+
+    let stored = fetch_sandbox(&db.pool, sandbox.id)
+        .await?
+        .expect("seeded sandbox must be readable");
+    assert_eq!(stored.metadata, sandbox.metadata);
+    assert_eq!(stored.network_policy, sandbox.network_policy);
+    assert_eq!(
+        stored.network_policy_generation,
+        sandbox.network_policy_generation
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn update_and_profile_compose_accept_two_label_wildcard_when_flag_is_on() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        Some(std::ffi::OsStr::new("true")),
+    )]) {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let sandbox = seed_sandbox(&db.pool, &actor).await?;
+    sqlx::query("UPDATE sandboxes SET managed_by = 'space' WHERE id = $1")
+        .bind(sandbox.id.as_uuid())
+        .execute(&db.pool)
+        .await?;
+    let controller = direct_sandbox_controller(&db.pool);
+    let handle = Db::from(db.pool.clone());
+
+    let policy = crate::test_support::policy_with_two_label_wildcard_domain();
+    controller
+        .update(
+            &handle,
+            &sandbox,
+            sandbox.id,
+            UpdateSandboxRequest {
+                network_policy: Some(SandboxNetworkPolicyPatch::Set {
+                    policy: policy.clone(),
+                }),
+                ..metadata_request(None)
+            },
+            None,
+        )
+        .await?;
+    let stored = fetch_sandbox(&db.pool, sandbox.id)
+        .await?
+        .expect("updated sandbox must be readable");
+    assert!(
+        stored
+            .network_policy
+            .as_ref()
+            .expect("policy persisted")
+            .has_two_label_wildcard_domains()
+    );
+
+    let profiles = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{"relay":{"allow":[{"wildcard_domain":"*.*.relay.example.test","ports":"443"}]}}"#,
+    )?;
+    let generation = controller
+        .apply_network_policy(
+            &handle,
+            &stored,
+            SandboxNetworkPolicyPatch::Set {
+                policy: pplx_space_net_common::NetworkPolicyV1::deny_all(),
+            },
+            None,
+            &profiles,
+        )
+        .await?;
+    assert!(
+        generation > u64::try_from(stored.network_policy_generation).unwrap(),
+        "expected policy generation to advance"
+    );
+    let recomposed = fetch_sandbox(&db.pool, sandbox.id)
+        .await?
+        .expect("recomposed sandbox must be readable");
+    assert!(
+        recomposed
+            .network_policy
+            .as_ref()
+            .expect("recomposed policy persisted")
+            .has_two_label_wildcard_domains()
+    );
+    Ok(())
+}

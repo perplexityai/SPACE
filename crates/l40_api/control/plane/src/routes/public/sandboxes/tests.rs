@@ -3514,3 +3514,60 @@ async fn native_update_rejects_egress_forward_rules() {
         crate::controllers::EGRESS_FORWARD_RULES_NOT_SUPPORTED
     );
 }
+
+#[tokio::test]
+async fn native_create_and_update_reject_two_label_wildcard_when_flag_is_off() {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        None,
+    )]) {
+        return;
+    }
+    let policy = crate::test_support::policy_with_two_label_wildcard_domain();
+
+    let mut create = create_request_with_auto_lifecycle(None);
+    create.network_policy = Some(policy.clone());
+    let (status, envelope) =
+        error_envelope(prepare_native_create_request(create).unwrap_err()).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        envelope.message,
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
+
+    let update = UpdateSandboxRequest {
+        metadata: None,
+        resources: None,
+        network_policy: Some(pplx_space_public_api::SandboxNetworkPolicyPatch::Set { policy }),
+        auto_lifecycle: None,
+    };
+    let (status, envelope) = error_envelope(validate_update_request(&update).unwrap_err()).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        envelope.message,
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
+}
+
+#[test]
+fn native_create_and_update_accept_two_label_wildcard_when_flag_is_on() {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        Some(std::ffi::OsStr::new("true")),
+    )]) {
+        return;
+    }
+    let policy = crate::test_support::policy_with_two_label_wildcard_domain();
+
+    let mut create = create_request_with_auto_lifecycle(None);
+    create.network_policy = Some(policy.clone());
+    prepare_native_create_request(create).expect("create should accept *.*. when flag is on");
+
+    let update = UpdateSandboxRequest {
+        metadata: None,
+        resources: None,
+        network_policy: Some(pplx_space_public_api::SandboxNetworkPolicyPatch::Set { policy }),
+        auto_lifecycle: None,
+    };
+    validate_update_request(&update).expect("update should accept *.*. when flag is on");
+}

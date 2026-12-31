@@ -770,3 +770,15 @@ pub(crate) fn policy_with_egress_forward_rule() -> pplx_space_net_common::Networ
     }))
     .expect("a valid forward-rule policy")
 }
+
+/// A valid policy with one two-label wildcard allow entry.
+pub(crate) fn policy_with_two_label_wildcard_domain() -> pplx_space_net_common::NetworkPolicyV1 {
+    serde_json::from_value(serde_json::json!({
+        "version": "v1",
+        "egress": {
+            "default_action": "deny",
+            "allow": [{"wildcard_domain": "*.*.relay.example.test", "ports": "443"}]
+        }
+    }))
+    .expect("a valid two-label wildcard policy")
+}

@@ -796,6 +796,10 @@ fn prepare_native_create_request(
         .map_err(PublicApiError::request_limit)?;
     if let Some(policy) = &request.network_policy {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
+        crate::controllers::ensure_two_label_wildcard_domains_allowed(
+            policy,
+            PublicApiError::bad_request,
+        )?;
     }
     if let Some(guest_config) = &request.guest_config {
         let runtime = request
@@ -1501,6 +1505,10 @@ fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicA
         &request.network_policy
     {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
+        crate::controllers::ensure_two_label_wildcard_domains_allowed(
+            policy,
+            PublicApiError::bad_request,
+        )?;
     }
     pplx_space_public_api::limits::validate_update_request(request, ResourceLimits::default())
         .map_err(PublicApiError::request_limit)

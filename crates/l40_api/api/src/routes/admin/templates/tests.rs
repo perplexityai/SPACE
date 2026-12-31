@@ -2557,3 +2557,133 @@ async fn update_template_rejects_egress_forward_rules() -> TestResult {
     assert_eq!(read().await?, before);
     Ok(())
 }
+
+#[tokio::test]
+async fn admin_template_writes_reject_two_label_wildcard_when_flag_is_off() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        None,
+    )]) {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let existing = TemplateName::parse("two-label-update-off")?;
+    insert_template(&db.pool, &existing).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone())
+        .await
+        .expect("app state from the test pool");
+    let actor = managing_org_admin(&db.pool).await?;
+    let before = pplx_space_template_store::templates::list_admin(&db.pool, None)
+        .await?
+        .into_iter()
+        .map(template_response)
+        .collect::<Vec<_>>();
+    let before_existing = template_named(&before, existing.as_str())
+        .expect("existing template present")
+        .network_policy
+        .clone();
+    let policy = crate::test_support::policy_with_two_label_wildcard_domain();
+
+    let create_request: CreateTemplateRequest = serde_json::from_value(serde_json::json!({
+        "name": "two-label-create-off",
+        "network_policy": policy,
+    }))?;
+    let create_response = create_template(
+        State(state.clone()),
+        Extension(AuthUser(actor.clone())),
+        Json(create_request),
+    )
+    .await
+    .into_response();
+    assert_eq!(create_response.status(), StatusCode::BAD_REQUEST);
+
+    let update_response = update_template(
+        State(state),
+        Extension(AuthUser(actor)),
+        Path(existing.clone()),
+        HeaderMap::new(),
+        Json(UpdateTemplateRequest {
+            description: None,
+            default_auto_lifecycle: None,
+            network_policy: Some(policy),
+            guest_config: None,
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(update_response.status(), StatusCode::BAD_REQUEST);
+
+    let templates = pplx_space_template_store::templates::list_admin(&db.pool, None)
+        .await?
+        .into_iter()
+        .map(template_response)
+        .collect::<Vec<_>>();
+    assert!(template_named(&templates, "two-label-create-off").is_none());
+    let stored = template_named(&templates, existing.as_str()).expect("existing template present");
+    assert_eq!(stored.network_policy, before_existing);
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_template_writes_accept_two_label_wildcard_when_flag_is_on() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        Some(std::ffi::OsStr::new("true")),
+    )]) {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let existing = TemplateName::parse("two-label-update-on")?;
+    insert_template(&db.pool, &existing).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone())
+        .await
+        .expect("app state from the test pool");
+    let actor = managing_org_admin(&db.pool).await?;
+    let policy = crate::test_support::policy_with_two_label_wildcard_domain();
+
+    let create_request: CreateTemplateRequest = serde_json::from_value(serde_json::json!({
+        "name": "two-label-create-on",
+        "network_policy": policy,
+    }))?;
+    let create_response = create_template(
+        State(state.clone()),
+        Extension(AuthUser(actor.clone())),
+        Json(create_request),
+    )
+    .await
+    .into_response();
+    assert_eq!(create_response.status(), StatusCode::CREATED);
+
+    let update_response = update_template(
+        State(state),
+        Extension(AuthUser(actor)),
+        Path(existing.clone()),
+        HeaderMap::new(),
+        Json(UpdateTemplateRequest {
+            description: None,
+            default_auto_lifecycle: None,
+            network_policy: Some(policy),
+            guest_config: None,
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(update_response.status(), StatusCode::OK);
+
+    let templates = pplx_space_template_store::templates::list_admin(&db.pool, None)
+        .await?
+        .into_iter()
+        .map(template_response)
+        .collect::<Vec<_>>();
+    assert!(
+        template_named(&templates, "two-label-create-on")
+            .and_then(|t| t.network_policy.as_ref())
+            .is_some_and(pplx_space_net_common::NetworkPolicyV1::has_two_label_wildcard_domains)
+    );
+    assert!(
+        template_named(&templates, existing.as_str())
+            .and_then(|t| t.network_policy.as_ref())
+            .is_some_and(pplx_space_net_common::NetworkPolicyV1::has_two_label_wildcard_domains)
+    );
+    Ok(())
+}

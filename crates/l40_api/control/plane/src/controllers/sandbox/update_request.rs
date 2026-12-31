@@ -50,6 +50,10 @@ impl SandboxController {
                 policy,
                 ControllerError::bad_request,
             )?;
+            crate::controllers::ensure_two_label_wildcard_domains_allowed(
+                policy,
+                ControllerError::bad_request,
+            )?;
         }
         let mut network_policy_generation = None;
         if let Some(metadata) = req.metadata {
@@ -389,6 +393,12 @@ impl SandboxController {
             policy_override,
             sandbox.template_network_policy.as_ref(),
         );
+        if let Some(policy) = policy_override.as_ref() {
+            crate::controllers::ensure_two_label_wildcard_domains_allowed(
+                policy,
+                ControllerError::bad_request,
+            )?;
+        }
         let base_details = || {
             let mut details = SandboxEventDetails::default()
                 .operation(operation)

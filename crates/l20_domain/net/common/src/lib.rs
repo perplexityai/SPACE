@@ -86,7 +86,7 @@ pub enum NetworkPolicyValidationError {
     InvalidPrefixLength { cidr: String, prefix_len: u8 },
     #[error("domain '{0}' must be a valid DNS name")]
     InvalidDomain(String),
-    #[error("wildcard domain '{0}' must be in the form *.example.com")]
+    #[error("wildcard domain '{0}' must be in the form *.example.com or *.*.example.com")]
     InvalidWildcardDomain(String),
     #[error("network-credential rules require tls_interception=on")]
     NetworkCredentialsRequireTlsInterception,
@@ -462,6 +462,11 @@ pub type NetworkPolicy = NetworkPolicyV1;
 /// stored forward rule would otherwise be ignored by the gateway.
 pub const EGRESS_FORWARD_RULES_NOT_SUPPORTED: &str = "egress.forward_rules is not supported yet";
 
+/// Returned by policy intake until `SPACE_TWO_LABEL_WILDCARD_DOMAIN_ENABLED`
+/// is turned on after all readers understand `*.*.suffix` patterns.
+pub const TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED: &str =
+    "two-label wildcard domains (*.*.example.com) are not enabled";
+
 /// Canonical identity digest shared by policy producers and credential
 /// authority. Deserialization normalizes the closed policy value before this
 /// serialization, so formatting differences in stored JSON do not change its
@@ -520,6 +525,22 @@ impl NetworkPolicyV1 {
     /// Whether the policy names any forward rule.
     pub fn has_egress_forward_rules(&self) -> bool {
         !self.egress.forward_rules.is_empty()
+    }
+
+    /// Whether any rule or exemption uses a two-label wildcard domain (`*.*.suffix`).
+    pub fn has_two_label_wildcard_domains(&self) -> bool {
+        self.egress
+            .allow
+            .iter()
+            .map(EgressAllowV1::destination)
+            .chain(self.egress.deny.iter())
+            .chain(self.tls_interception_exemptions.iter())
+            .any(|destination| {
+                matches!(
+                    destination,
+                    EgressDestinationV1::WildcardDomain(wildcard) if wildcard.requires_two_labels()
+                )
+            })
     }
 
     pub const fn default_action(&self) -> EgressDefaultAction {

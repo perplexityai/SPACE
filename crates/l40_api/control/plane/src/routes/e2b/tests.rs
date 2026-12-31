@@ -3258,6 +3258,148 @@ fn e2b_network_policy_with_forward_rules_is_refused_at_translation() {
     );
 }
 
+#[test]
+fn e2b_create_and_fork_reject_two_label_wildcard_when_flag_is_off() {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        None,
+    )]) {
+        return;
+    }
+    let policy_json =
+        serde_json::to_string(&crate::test_support::policy_with_two_label_wildcard_domain())
+            .unwrap();
+
+    // Create via full `network.policy` metadata.
+    let mut create_policy = base_create_request();
+    create_policy
+        .metadata
+        .insert("network.policy".into(), policy_json.clone());
+    let error = translate_create_request(
+        create_policy,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.message,
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
+
+    // Create via E2B `network.allowOut`.
+    let mut create_allow_out = base_create_request();
+    create_allow_out.network = Some(serde_json::json!({
+        "allowOut": ["*.*.relay.example.test"]
+    }));
+    let error = translate_create_request(
+        create_allow_out,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.message,
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
+
+    // Fork via full `network.policy`.
+    let fork_policy: crate::e2b::schema::SandboxForkRequestE2b =
+        serde_json::from_value(serde_json::json!({
+            "network.policy": policy_json
+        }))
+        .unwrap();
+    let error = super::parse_fork_network_policy(&fork_policy).unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.message,
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
+
+    // Fork via E2B `network.allowOut`.
+    let fork_allow_out: crate::e2b::schema::SandboxForkRequestE2b =
+        serde_json::from_value(serde_json::json!({
+            "network": {"allowOut": ["*.*.relay.example.test"]}
+        }))
+        .unwrap();
+    let error = super::parse_fork_network_policy(&fork_allow_out).unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.message,
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
+}
+
+#[test]
+fn e2b_create_and_fork_accept_two_label_wildcard_when_flag_is_on() {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        Some(std::ffi::OsStr::new("true")),
+    )]) {
+        return;
+    }
+    let policy_json =
+        serde_json::to_string(&crate::test_support::policy_with_two_label_wildcard_domain())
+            .unwrap();
+
+    let mut create_policy = base_create_request();
+    create_policy
+        .metadata
+        .insert("network.policy".into(), policy_json.clone());
+    let translated = translate_create_request(
+        create_policy,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .expect("create with network.policy should accept *.*. when flag is on");
+    assert!(
+        translated
+            .native
+            .network_policy
+            .expect("policy present")
+            .has_two_label_wildcard_domains()
+    );
+
+    let mut create_allow_out = base_create_request();
+    create_allow_out.network = Some(serde_json::json!({
+        "allowOut": ["*.*.relay.example.test"]
+    }));
+    let translated = translate_create_request(
+        create_allow_out,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .expect("create with allowOut should accept *.*. when flag is on");
+    assert!(
+        translated
+            .native
+            .network_policy
+            .expect("policy present")
+            .has_two_label_wildcard_domains()
+    );
+
+    let fork_policy: crate::e2b::schema::SandboxForkRequestE2b =
+        serde_json::from_value(serde_json::json!({
+            "network.policy": policy_json
+        }))
+        .unwrap();
+    assert!(
+        super::parse_fork_network_policy(&fork_policy)
+            .expect("fork with network_policy should accept *.*. when flag is on")
+            .expect("policy present")
+            .has_two_label_wildcard_domains()
+    );
+
+    let fork_allow_out: crate::e2b::schema::SandboxForkRequestE2b =
+        serde_json::from_value(serde_json::json!({
+            "network": {"allowOut": ["*.*.relay.example.test"]}
+        }))
+        .unwrap();
+    assert!(
+        super::parse_fork_network_policy(&fork_allow_out)
+            .expect("fork with allowOut should accept *.*. when flag is on")
+            .expect("policy present")
+            .has_two_label_wildcard_domains()
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn e2b_tls_interception_on_persists_and_reads_through_policy_api() -> TestResult {
     use pplx_space_net_common::{NetworkPolicyV1, TlsInterception};
