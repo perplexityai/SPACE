@@ -49,7 +49,10 @@ publish_postgres() {
         echo "Nextest did not build ${setup_binary}" >&2
         exit 1
     fi
-    "${setup_binary}" "${admin_database_url}"
+    # Cargo does not rebuild this binary for every run that needs it, so it
+    # checks that the migrations it embedded are the ones on disk.
+    "${setup_binary}" --check-migrations "${SCRIPT_DIR}/../../db/postgres" \
+        "${admin_database_url}"
     printf 'SPACE_TEST_POSTGRES_ADMIN_URL=%s\n' "${admin_database_url}" >>"${NEXTEST_ENV}"
 }
 

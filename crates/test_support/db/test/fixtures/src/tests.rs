@@ -6,8 +6,8 @@ use pplx_space_test_env::TestEnv;
 use sqlx::{Connection, PgConnection, PgPool};
 
 use super::{
-    SchemaVariant, TestDbResult, TestDepsPolicy, append_skip_record, end_connections,
-    parse_image_ref, pg_test_db, quote_ident, report_dependency_skip_to,
+    SchemaVariant, TestDbResult, TestDepsPolicy, append_skip_record, check_migrations_current,
+    end_connections, parse_image_ref, pg_test_db, quote_ident, report_dependency_skip_to,
     unavailable_dependency_outcome,
 };
 
@@ -452,5 +452,30 @@ fn test_image_ref_preserves_digest_on_tag() -> TestDbResult<()> {
         tag.starts_with("16-alpine@sha256:"),
         "expected pinned tag with digest, got {tag}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edited_added_or_removed_migration_fails_the_check() -> TestDbResult<()> {
+    let directory = tempfile::tempdir()?;
+    let first = directory.path().join("1_first.up.sql");
+    let second = directory.path().join("2_second.up.sql");
+    std::fs::write(&first, "SELECT 1;")?;
+    let built = sqlx::migrate::Migrator::new(directory.path()).await?;
+    check_migrations_current(&built, directory.path()).await?;
+
+    std::fs::write(&first, "SELECT 2;")?;
+    let edited = check_migrations_current(&built, directory.path()).await;
+    std::fs::write(&first, "SELECT 1;")?;
+    std::fs::write(&second, "SELECT 1;")?;
+    let added = check_migrations_current(&built, directory.path()).await;
+    std::fs::remove_file(&second)?;
+    std::fs::remove_file(&first)?;
+    let removed = check_migrations_current(&built, directory.path()).await;
+
+    for (outcome, version) in [(edited, "{1}"), (added, "{2}"), (removed, "{1}")] {
+        let error = outcome.expect_err("a changed migration set must fail");
+        assert!(error.to_string().contains(version), "{error}");
+    }
     Ok(())
 }
