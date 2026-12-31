@@ -566,9 +566,12 @@ impl KubernetesSubstrate {
         // carry) policy annotations, or when keeping a newer cluster override,
         // await the UID-fenced patch (retrying only 429 throttling) and roll
         // back the adoption if it cannot be confirmed. For an exact-UID cached
-        // Pod known to carry no policy annotations on a normal apply, the patch
-        // stays best-effort. The patch names the claimed Pod's UID, so it
-        // changes no other Pod; a claim without one sends none.
+        // Pod known to carry no policy annotations on a normal apply, await a
+        // single best-effort patch inline before auto-lifecycle and wake (never
+        // detached in the background) so no attempt-1 write can outlive this
+        // attempt, logging a warning without rolling back on failure. The patch
+        // names the claimed Pod's UID, so it changes no other Pod; a claim
+        // without one sends none.
         let is_override = keeps_newer_override || override_policy.is_some();
         let written = adopted_network_policy_annotations(
             is_override,
@@ -636,21 +639,34 @@ impl KubernetesSubstrate {
                     )
                     .await?;
                 } else {
-                    let pod_name = claim.pod_name.clone();
-                    let sandbox_id_bg = sandbox_id;
-                    tokio::spawn(async move {
-                        if let Err(err) = pods
-                            .patch(&pod_name, &PatchParams::default(), &Patch::Merge(&patch))
-                            .await
-                        {
+                    match tokio::time::timeout(
+                        self.budgets.adoption_label,
+                        pods.patch(
+                            &claim.pod_name,
+                            &PatchParams::default(),
+                            &Patch::Merge(&patch),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
                             tracing::warn!(
-                                sandbox_id = %sandbox_id_bg,
-                                pod_name = %pod_name,
+                                sandbox_id = %sandbox_id,
+                                pod_name = %claim.pod_name,
                                 %err,
                                 "pool adoption: failed to update pod network policy annotation"
                             );
                         }
-                    });
+                        Err(_elapsed) => {
+                            tracing::warn!(
+                                sandbox_id = %sandbox_id,
+                                pod_name = %claim.pod_name,
+                                budget = ?self.budgets.adoption_label,
+                                "pool adoption: timed out updating pod network policy annotation"
+                            );
+                        }
+                    }
                 }
             }
         }
