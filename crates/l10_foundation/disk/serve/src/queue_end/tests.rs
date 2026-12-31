@@ -478,6 +478,22 @@ fn panic_and_hold_its_report() {
     }
 }
 
+/// The caller of the check goes on to serve the volume or to report it.
+#[test]
+fn a_witness_check_that_ends_while_a_panic_is_reported_does_not_return() {
+    let name = "a_witness_check_that_ends_while_a_panic_is_reported_does_not_return";
+    if !is_child() {
+        return assert_ended_without_a_line(name);
+    }
+    let (device, _ends) = two_queues();
+    let _device = run(serving(device));
+    let file = std::fs::File::open(std::env::current_exe().expect("test binary")).expect("open");
+    panic_and_hold_its_report();
+    let _verdict = crate::check_witness(&file, None, Duration::from_secs(10));
+    // SAFETY: `_exit` takes any status and does not return.
+    unsafe { libc::_exit(0) }
+}
+
 /// `start` and `resume` both return through `start_with`.
 #[test]
 fn a_start_that_ends_while_a_panic_is_reported_does_not_return() {

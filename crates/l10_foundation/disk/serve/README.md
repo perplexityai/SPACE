@@ -52,8 +52,9 @@ Some ends do not reach the hook and give no code: a stack overflow, a panic
 message whose own formatting panics (the process aborts), and `resume_unwind`,
 which runs no hook.
 
-`start`, `resume` and `into_stopping` do not return once the process is ending,
-also while the line that says why is still being written.
+`start`, `resume`, `into_stopping`, `check_witness` and
+`end_process_if_device_stands` do not return once the process is ending, also
+while the line that says why is still being written.
 
 To stop the device, call `stop`. It takes the device back with `into_stopping`
 and waits for another process to stop the device; the serving process stops and

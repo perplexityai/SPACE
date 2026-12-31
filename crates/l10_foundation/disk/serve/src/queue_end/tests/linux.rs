@@ -155,6 +155,21 @@ fn a_stop_that_ends_while_a_panic_is_reported_does_not_return() {
     unsafe { libc::_exit(0) }
 }
 
+/// An error that says that no device is left lets its caller go on.
+#[test]
+fn an_error_with_no_device_does_not_return_while_a_panic_is_reported() {
+    let name = "linux::an_error_with_no_device_does_not_return_while_a_panic_is_reported";
+    if !is_child() {
+        return assert_ended_without_a_line(name);
+    }
+    let (device, _ends) = two_queues();
+    let _device = run(serving(device));
+    panic_and_hold_its_report();
+    end_process_if_device_stands(DeviceCall::Build, &DevError::NoTarget);
+    // SAFETY: `_exit` takes any status and does not return.
+    unsafe { libc::_exit(0) }
+}
+
 /// The start blocks its thread for ever, as a blocked log of the transport
 /// would.
 #[test]

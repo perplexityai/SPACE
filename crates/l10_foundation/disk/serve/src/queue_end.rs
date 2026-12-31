@@ -172,6 +172,7 @@ pub fn end_process_if_device_stands(call: DeviceCall, error: &DevError) {
     if !no_device {
         end_process(&device_stands(call, error));
     }
+    wait_if_ending();
 }
 
 #[cfg(target_os = "linux")]
@@ -320,12 +321,7 @@ async fn wait_within(device: impl AwaitStop, limit: Duration) {
         end_process_if_device_stands(DeviceCall::Stop, error);
     }
     limit.met();
-    // A panic on another thread can be writing why it ends the process, with
-    // the exit still to come: a return here would let the caller end with
-    // success.
-    if ENDING.load(Ordering::SeqCst) {
-        wait_for_the_end();
-    }
+    wait_if_ending();
 }
 
 #[cfg(target_os = "linux")]
@@ -436,9 +432,7 @@ impl<Q: QueueEnds> ServingDevice<Q> {
         if let Some(failure) = self.failures.borrow().as_ref() {
             end_process(&format!("a queue failed: {failure:?}"));
         }
-        if ENDING.load(Ordering::SeqCst) {
-            wait_for_the_end();
-        }
+        wait_if_ending();
     }
 
     /// Waits for the first failure or end of a queue and ends the process. It
@@ -540,6 +534,15 @@ fn end_process_by(why: &str, write: fn(&str)) -> ! {
     // SAFETY: `_exit` takes any status, does not return and runs no code of
     // this process before the process ends.
     unsafe { libc::_exit(i32::from(DEVICE_STANDS_EXIT_CODE)) }
+}
+
+/// Does not return when the process is ending. A panic on another thread can be
+/// writing why it ends the process, with the exit still to come: a return then
+/// would let the caller end with success.
+pub(crate) fn wait_if_ending() {
+    if ENDING.load(Ordering::SeqCst) {
+        wait_for_the_end();
+    }
 }
 
 /// For a thread that must not go on while another one ends the process.

@@ -54,7 +54,9 @@ pub enum WitnessVerdict {
 /// The syncs run on a thread of their own. One that has no end keeps that thread
 /// and the duplicated files for as long as the process lives.
 pub fn check_witness(data: &File, index: Option<&File>, limit: Duration) -> WitnessVerdict {
-    check_with(data, index, limit, File::sync_data)
+    let verdict = check_with(data, index, limit, File::sync_data);
+    crate::queue_end::wait_if_ending();
+    verdict
 }
 
 fn check_with(
