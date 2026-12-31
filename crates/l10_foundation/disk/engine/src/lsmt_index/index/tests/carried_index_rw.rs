@@ -148,8 +148,8 @@ fn test_stack_onto_matches_merge_of_all_layers() {
         stacked = layers[top].stack_onto(&stacked).expect("stack layer");
         let refs: Vec<&ReadOnlyIndex> = layers[top..].iter().collect();
         assert_mappings_eq(
-            stacked.mappings(),
-            ReadOnlyIndex::merge(&refs).unwrap().mappings(),
+            &stacked.mappings(),
+            &ReadOnlyIndex::merge(&refs).unwrap().mappings(),
         );
     }
 }
@@ -163,7 +163,7 @@ fn test_stack_onto_rejects_a_lower_tag_without_room() {
     let room = ReadOnlyIndex::new(vec![sm(0, 8, 0), sm_tag(8, 8, 8, u8::MAX - 1)]).unwrap();
     let stacked = top.stack_onto(&room).expect("the last tag still fits");
     assert_mappings_eq(
-        stacked.mappings(),
+        &stacked.mappings(),
         &[sm_tag(0, 8, 0, 0), sm_tag(8, 8, 8, u8::MAX)],
     );
 }

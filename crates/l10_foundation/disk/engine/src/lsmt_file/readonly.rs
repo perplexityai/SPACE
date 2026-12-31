@@ -6,7 +6,8 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::helper::*;
-use super::read_plan::read_mappings;
+use super::read_plan::{Part, read_mappings};
+use super::stand_ins::StandIns;
 use super::types::*;
 use crate::lsmt_file::error::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -43,6 +44,11 @@ pub struct LSMTReadOnlyFile {
     /// layers that one step of a read waits for at the same time.
     max_concurrent_segment_reads: AtomicUsize,
     pub(super) uuids: Vec<Uuid>,
+    /// For each layer, in the order of `uuids`, the ids that it stands in for.
+    pub(super) stand_ins: Vec<Option<StandIns>>,
+    /// Not in the ported source: the size that the trailer of each layer gives, in the
+    /// order of `uuids`. `None` for a layer whose trailer was not read for this file.
+    pub(super) layer_virtual_sizes: Vec<Option<u64>>,
     file_type: LSMTFileType,
 }
 
@@ -53,13 +59,8 @@ impl LSMTReadOnlyFile {
         let metadata = read_sealed_metadata(&layer).await?;
         let file = layer.file;
 
-        let mappings =
-            load_sealed_layer_index(&file, metadata.index_offset, metadata.index_size).await?;
-
-        // Not in the ported source, which builds it on the runtime thread.
-        let index = tokio::task::spawn_blocking(move || ReadOnlyIndex::new(mappings))
-            .await
-            .context("build the index")??;
+        let index =
+            load_sealed_layer_view(&file, metadata.index_offset, metadata.index_size).await?;
         let index = Arc::new(index.with_size(metadata.virtual_size / ALIGNMENT));
 
         Ok(Self {
@@ -70,6 +71,8 @@ impl LSMTReadOnlyFile {
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             max_concurrent_segment_reads: AtomicUsize::new(MAX_CONCURRENT_SEGMENT_READS),
             uuids: vec![metadata.uuid],
+            layer_virtual_sizes: vec![Some(metadata.virtual_size)],
+            stand_ins: vec![metadata.stand_ins],
             file_type: LSMTFileType::ReadOnly,
         })
     }
@@ -117,6 +120,24 @@ impl LSMTReadOnlyFile {
             .get(layer_idx)
             .copied()
             .context(format!("layer_idx {layer_idx} out of range"))
+    }
+
+    /// Not in the ported source: the size of the volume that the layer
+    /// `layer_idx` was sealed for, counted as in [`Self::get_uuid`]. An error past the
+    /// last layer, and for a lower layer of [`super::LSMTFile::close_seal_onto_lowers`].
+    pub fn get_layer_virtual_size(&self, layer_idx: usize) -> Result<u64> {
+        self.layer_virtual_sizes
+            .get(layer_idx)
+            .copied()
+            .flatten()
+            .context(format!("no size for layer_idx {layer_idx}"))
+    }
+
+    /// The ids that the layer at `layer_idx` stands in for, counted as [`Self::get_uuid`]
+    /// counts, from the newest at 0: those of the proof that opened it. `None` for a layer
+    /// that stands in for none, and past the last layer.
+    pub fn stand_ins(&self, layer_idx: usize) -> Option<StandIns> {
+        self.stand_ins.get(layer_idx).copied().flatten()
     }
 
     pub fn get_lower_files(&self) -> Vec<Arc<dyn VirtualFile>> {
@@ -176,6 +197,8 @@ impl LSMTReadOnlyFile {
         merged: Arc<ReadOnlyIndex>,
         virtual_size: u64,
         uuids: Vec<Uuid>,
+        stand_ins: Vec<Option<StandIns>>,
+        layer_virtual_sizes: Vec<Option<u64>>,
         file_type: LSMTFileType,
     ) -> Self {
         Self {
@@ -186,6 +209,8 @@ impl LSMTReadOnlyFile {
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             max_concurrent_segment_reads: AtomicUsize::new(MAX_CONCURRENT_SEGMENT_READS),
             uuids,
+            stand_ins,
+            layer_virtual_sizes,
             file_type,
         }
     }
@@ -236,6 +261,7 @@ impl LSMTReadOnlyFile {
                 begin_blk,
                 max_reads,
                 step_buf,
+                Part::All,
             )
             .await?;
 

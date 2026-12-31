@@ -2,5 +2,6 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 pub mod dispatch_file;
+pub mod local_try;
 pub mod vfile_io;
 pub mod virtual_file;

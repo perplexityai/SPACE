@@ -21,10 +21,37 @@ struct ReadOp<'a> {
     len: usize,
 }
 
+/// Which mappings of a step of a read one pass fills.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Part {
+    All,
+    /// The bytes of the write file, which is the layer with this tag, and all that reads
+    /// as zeros.
+    Upper(usize),
+    /// The bytes of the layers below the write file, which has this tag.
+    Lower(usize),
+}
+
+impl Part {
+    fn takes(self, m: &SegmentMapping) -> bool {
+        match self {
+            Self::All => true,
+            Self::Upper(tag) => m.zeroed || m.tag as usize == tag,
+            Self::Lower(tag) => !m.zeroed && m.tag as usize != tag,
+        }
+    }
+
+    /// Whether this pass writes the zeros of the holes.
+    fn fills_holes(self) -> bool {
+        !matches!(self, Self::Lower(_))
+    }
+}
+
 /// Fills `buf`, whose first byte is at sector `begin_blk` of the image, from `mappings`:
 /// those of its sectors, in their order, where a mapping names its layer in `layers`.
 /// Holes and zeroed mappings give zeros. Mappings whose bytes touch in one layer and in
 /// `buf` are one read. At most `max_reads` reads, which is not 0, are in flight together.
+/// Only the bytes of `part` are written.
 ///
 /// It returns only after every read that it started has ended, also when one of them
 /// failed, so a caller that holds a range of the file over this call holds it over every
@@ -36,6 +63,7 @@ pub(super) async fn read_mappings<R: FileReader>(
     begin_blk: u64,
     max_reads: usize,
     buf: &mut [u8],
+    part: Part,
 ) -> Result<()> {
     let step = buf.len();
     let end_blk = begin_blk + (step as u64).div_ceil(ALIGNMENT);
@@ -47,7 +75,7 @@ pub(super) async fn read_mappings<R: FileReader>(
             let hole_bytes = ((m.offset() - current_blk) * ALIGNMENT) as usize;
             let local_rel = ((current_blk - begin_blk) * ALIGNMENT) as usize;
             let fill_len = min(hole_bytes, step.saturating_sub(local_rel));
-            if fill_len > 0 {
+            if fill_len > 0 && part.fills_holes() {
                 buf.get_mut(local_rel..local_rel + fill_len)
                     .context("read range is past the buffer")?
                     .fill(0);
@@ -66,6 +94,11 @@ pub(super) async fn read_mappings<R: FileReader>(
 
         let chunk_bytes = (m.length() as u64 * ALIGNMENT) as usize;
         let len = min(chunk_bytes, step - local_rel);
+
+        if !part.takes(&m) {
+            current_blk = m.end();
+            continue;
+        }
 
         if m.zeroed {
             buf.get_mut(local_rel..local_rel + len)
@@ -96,7 +129,7 @@ pub(super) async fn read_mappings<R: FileReader>(
         current_blk = m.end();
     }
 
-    if current_blk < end_blk {
+    if current_blk < end_blk && part.fills_holes() {
         let local_rel = ((current_blk - begin_blk) * ALIGNMENT) as usize;
         if local_rel < step {
             buf.get_mut(local_rel..step)

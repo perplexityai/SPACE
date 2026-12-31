@@ -492,8 +492,8 @@ async fn open_mapped_read_stacks(
         .unwrap();
     let merged_ro_index = opened_readonly.index_view().unwrap();
     let mapping = base_ro_index
-        .mappings()
-        .first()
+        .iter()
+        .next()
         .expect("test layer should contain a mapped extent");
     let physical_offset = (mapping.moffset * ALIGNMENT) as usize;
     let mut layer_data = vec![0u8; physical_offset];
@@ -504,6 +504,8 @@ async fn open_mapped_read_stacks(
         merged_ro_index,
         vsize,
         vec![Uuid::nil()],
+        vec![None],
+        vec![None],
         LSMTFileType::ReadOnly,
     );
 
@@ -625,6 +627,8 @@ async fn test_readonly_read_coalesces_physically_contiguous_same_layer_segments(
         Arc::new(ReadOnlyIndex::new(mappings).unwrap()),
         16 * 1024,
         vec![Uuid::nil()],
+        vec![None],
+        vec![None],
         LSMTFileType::ReadOnly,
     );
 
@@ -699,6 +703,8 @@ async fn test_readonly_read_executes_disjoint_segments_concurrently_with_holes_a
         Arc::new(ReadOnlyIndex::new(mappings).unwrap()),
         20 * 1024,
         vec![Uuid::nil(), Uuid::nil()],
+        vec![None, None],
+        vec![None, None],
         LSMTFileType::ReadOnly,
     );
 
@@ -774,6 +780,8 @@ async fn test_readonly_read_waits_for_all_inflight_segments_before_returning_err
         Arc::new(ReadOnlyIndex::new(mappings).unwrap()),
         8192,
         vec![Uuid::nil(), Uuid::nil()],
+        vec![None, None],
+        vec![None, None],
         LSMTFileType::ReadOnly,
     );
 
@@ -853,6 +861,8 @@ async fn test_readonly_read_caps_in_flight_segment_concurrency() {
         Arc::new(ReadOnlyIndex::new(mappings).unwrap()),
         total_bytes as u64,
         vec![Uuid::nil()],
+        vec![None],
+        vec![None],
         LSMTFileType::ReadOnly,
     );
 

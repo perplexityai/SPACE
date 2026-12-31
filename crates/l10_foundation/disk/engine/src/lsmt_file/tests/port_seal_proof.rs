@@ -7,6 +7,7 @@ use super::port_readwrite_open::{MIB, Upper, refused};
 use super::port_readwrite_write::LAYOUTS;
 use crate::lsmt_file::error::{FileError, ParentError, SealError};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::read_back::check_sealed_layer;
 use crate::lsmt_file::{
     BoundedOpenError, LSMTFile, RwLayout, SealProof, SealedLayer, is_lsmt, open_file_index,
     open_file_ro, open_files_ro, open_files_ro_unchecked, open_files_ro_within, stack_files,
@@ -324,19 +325,6 @@ async fn the_checked_opens_refuse_a_chain_whose_base_is_missing() {
 }
 
 #[tokio::test]
-async fn open_files_ro_within_checks_the_parents() {
-    let dir = TempDir::new().unwrap();
-    let [a, b] = [(); 2].map(|()| Uuid::now_v7());
-    let mid = link(&dir, "mid", b, Some(a));
-    let opened = open_files_ro_within(&[mid], MIB, u64::MAX).await;
-    let Err(BoundedOpenError::File(err)) = opened else {
-        panic!("a chain whose base is missing is not refused");
-    };
-    let want = ParentError::BaseNamesParent { declared: a };
-    assert_eq!(err.downcast_ref(), Some(&want));
-}
-
-#[tokio::test]
 async fn stack_on_files_ro_checks_the_parents() {
     let dir = TempDir::new().unwrap();
     let [a, b, c] = [(); 3].map(|()| Uuid::now_v7());
@@ -391,4 +379,39 @@ async fn stack_files_owned_checks_the_parents() {
     let upper = Upper::created_over(RwLayout::LogStructured, MIB, a).await;
     let file = upper.open(vec![]).await.unwrap();
     stack_files_owned(file, &whole).await.unwrap();
+}
+
+#[tokio::test]
+async fn open_files_ro_within_checks_the_parents() {
+    let dir = TempDir::new().unwrap();
+    let [a, b] = [(); 2].map(|()| Uuid::now_v7());
+    let mid = link(&dir, "mid", b, Some(a));
+    let opened = open_files_ro_within(&[mid], MIB, u64::MAX).await;
+    let Err(BoundedOpenError::File(err)) = opened else {
+        panic!("a chain whose base is missing is not refused");
+    };
+    let want = ParentError::BaseNamesParent { declared: a };
+    assert_eq!(err.downcast_ref(), Some(&want));
+}
+
+#[tokio::test]
+async fn the_read_back_of_a_seal_refuses_the_nil_uuid() {
+    let dir = TempDir::new().unwrap();
+    let bytes = sealed_bytes(MIB, &[], &[], Uuid::nil(), None);
+    let file: Arc<dyn VirtualFile> = file_of(&dir, "nil", &bytes);
+    let err = refused(check_sealed_layer(&file).await);
+    assert_eq!(err.downcast_ref(), Some(&SealError::NilUuid));
+}
+
+/// A record with no digest gives an empty one: the refusal says that it is missing, and a
+/// digest that is there and is no digest is refused as before.
+#[test]
+fn a_proof_with_no_meta_sha256_is_refused_by_name() {
+    let proof = SealProof::new(Uuid::from_u128(1), 8192).unwrap();
+    for (hex, want) in [
+        ("", SealError::NoMetaSha256),
+        ("b", SealError::BadMetaSha256),
+    ] {
+        assert_eq!(proof.with_meta_sha256(hex).err(), Some(want), "{hex:?}");
+    }
 }

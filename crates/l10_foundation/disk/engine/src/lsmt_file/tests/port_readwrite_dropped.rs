@@ -448,6 +448,10 @@ impl VirtualFile for CutGate {
         });
         pool.await.unwrap()
     }
+
+    async fn sync(&self) -> Result<()> {
+        self.inner.sync().await
+    }
 }
 
 /// An upper with one block of data and a part of a record after its records. Its uuid is its
@@ -600,4 +604,194 @@ async fn an_undo_changes_nothing_while_an_open_is_at_its_index_header() {
     open.await.unwrap().unwrap();
     assert!(undo.await.unwrap().unwrap());
     assert_eq!(len(), data_len);
+}
+
+/// A data file that holds its second `size`: the first one that an open asks for after it
+/// has read the header.
+struct SizeGate {
+    inner: Arc<LocalFile>,
+    sizes: AtomicUsize,
+    reached: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl VirtualFile for SizeGate {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.inner.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        if self.sizes.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.size().await
+    }
+
+    async fn truncate(&self, size: u64) -> Result<()> {
+        self.inner.truncate(size).await
+    }
+}
+
+/// Holds an open of an upper, calls `beside` on an object of the upper that was made before,
+/// and says whether that call ended while the open was held.
+async fn ends_beside_a_held_open<F, Fut>(layout: RwLayout, beside: F) -> bool
+where
+    F: FnOnce(LSMTFile) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let upper = Upper::new();
+    let uuid = Uuid::now_v7();
+    let mut info = upper.info(layout, MIB);
+    info.uuid = uuid;
+    let file = create_file_rw(info).await.unwrap();
+    file.write_at(0, &pattern(4096, 1)).await.unwrap();
+
+    let data = Arc::new(SizeGate {
+        inner: upper.data.clone(),
+        sizes: AtomicUsize::new(0),
+        reached: Notify::new(),
+        release: Notify::new(),
+    });
+    let (gate, index) = (data.clone(), upper.index.clone());
+    let open = tokio::spawn(async move { LSMTFile::open(gate, Some(index), None, vec![]).await });
+    data.reached.notified().await;
+    let call = tokio::spawn(beside(file));
+    until("the call neither ended nor waited", || {
+        call.is_finished() || LSMTFile::waiting_opens(uuid) == 1
+    })
+    .await;
+    let early = call.is_finished();
+
+    data.release.notify_one();
+    let opened = open.await.unwrap();
+    // A seal that did not wait leaves a sealed file, which the held open then refuses.
+    if !early {
+        opened.unwrap();
+    }
+    call.await.unwrap();
+    early
+}
+
+#[tokio::test]
+async fn a_write_through_another_object_waits_for_an_open() {
+    let mut early = Vec::new();
+    for layout in LAYOUTS {
+        let write = |file: LSMTFile| async move {
+            file.write_at(8192, &pattern(4096, 2)).await.unwrap();
+        };
+        early.push(ends_beside_a_held_open(layout, write).await);
+    }
+    assert_eq!(early, [false; 3], "a write ran beside an open");
+}
+
+#[tokio::test]
+async fn a_seal_through_another_object_waits_for_an_open() {
+    let mut early = Vec::new();
+    for layout in LAYOUTS {
+        let seal = |file: LSMTFile| async move {
+            file.close_seal().await.unwrap();
+        };
+        early.push(ends_beside_a_held_open(layout, seal).await);
+    }
+    assert_eq!(early, [false; 3], "a seal ran beside an open");
+}
+
+/// An index file that holds its first cut after the cut is made.
+struct HeldAfterCut {
+    inner: Arc<LocalFile>,
+    held: AtomicBool,
+    reached: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl VirtualFile for HeldAfterCut {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.inner.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.inner.size().await
+    }
+
+    async fn truncate(&self, size: u64) -> Result<()> {
+        self.inner.truncate(size).await?;
+        if !self.held.swap(true, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+}
+
+/// Holds an open of an empty log-structured upper after it has cut its torn index file, calls `beside` on an object of the upper that was made before, and
+/// says whether that call ended while the open was held.
+async fn ends_beside_an_open_after_its_cut<F, Fut>(beside: F) -> bool
+where
+    F: FnOnce(LSMTFile) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let upper = Upper::new();
+    let uuid = Uuid::now_v7();
+    let mut info = upper.info(RwLayout::LogStructured, MIB);
+    info.uuid = uuid;
+    let file = create_file_rw(info).await.unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(upper.index_path())
+        .unwrap()
+        .write_all(&[0xff; 5])
+        .unwrap();
+
+    let gate = Arc::new(HeldAfterCut {
+        inner: upper.index.clone(),
+        held: AtomicBool::new(false),
+        reached: Notify::new(),
+        release: Notify::new(),
+    });
+    let (data, index) = (upper.data.clone(), gate.clone());
+    let open = tokio::spawn(async move { LSMTFile::open(data, Some(index), None, vec![]).await });
+    tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+        .await
+        .expect("the open did not cut its index");
+    let call = tokio::spawn(beside(file));
+    until("the call neither ended nor waited", || {
+        call.is_finished() || LSMTFile::waiting_opens(uuid) == 1
+    })
+    .await;
+    let early = call.is_finished();
+
+    gate.release.notify_one();
+    let opened = open.await.unwrap();
+    // A seal that did not wait can leave a file that the held open refuses.
+    if !early {
+        opened.unwrap();
+    }
+    call.await.unwrap();
+    early
+}
+
+#[tokio::test]
+async fn a_write_and_a_seal_wait_for_an_open_that_has_cut_its_index() {
+    let write = |file: LSMTFile| async move {
+        file.write_at(0, &pattern(4096, 2)).await.unwrap();
+    };
+    let seal = |file: LSMTFile| async move {
+        file.close_seal().await.unwrap();
+    };
+    let early = [
+        ends_beside_an_open_after_its_cut(write).await,
+        ends_beside_an_open_after_its_cut(seal).await,
+    ];
+    assert_eq!(early, [false; 2], "a write or a seal ran beside an open");
 }

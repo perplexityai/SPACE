@@ -25,7 +25,7 @@ pub struct DiskSegmentMapping {
 }
 
 impl DiskSegmentMapping {
-    const OFFSET_MASK: u64 = (1 << 50) - 1;
+    pub(crate) const OFFSET_MASK: u64 = (1 << 50) - 1;
     const LENGTH_MASK: u64 = (1 << 14) - 1;
 
     const MOFFSET_MASK: u64 = (1 << 55) - 1;
@@ -85,8 +85,21 @@ impl DiskSegmentMapping {
         self.fields().length()
     }
 
+    /// Replaces the length, which the caller keeps within its 14 bits.
+    pub(crate) fn set_length(&mut self, length: u32) {
+        let offset = self.data_low.get() & Self::OFFSET_MASK;
+        let length = u64::from(length) & Self::LENGTH_MASK;
+        self.data_low = U64::new(offset | (length << 50));
+    }
+
+    /// Replaces the tag.
+    pub(crate) fn set_tag(&mut self, tag: u8) {
+        let high = self.data_high.get() & !(Self::TAG_MASK << 56);
+        self.data_high = U64::new(high | (u64::from(tag) << 56));
+    }
+
     /// The fields as stored, without a check.
-    fn fields(&self) -> SegmentMapping {
+    pub(crate) fn fields(&self) -> SegmentMapping {
         let low = self.data_low.get();
         let high = self.data_high.get();
 

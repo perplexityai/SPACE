@@ -7,8 +7,10 @@
 //! `ComboIndex::new` and `MutableIndex::insert` ends in `.unwrap()`, because all
 //! four return a `Result` here, and rustfmt lays out the lines of those calls
 //! anew. The helper passes its count of layers as it is, where the source casts
-//! it to a `u8`, because `ComboIndex::new` takes a `usize` here. The rest is
-//! byte-identical (indentation moved out of the inline module).
+//! it to a `u8`, because `ComboIndex::new` takes a `usize` here. The helper reads
+//! the mappings of an index with `iter`, because the index here does not hold them
+//! as a list. The rest is byte-identical (indentation moved out of the inline
+//! module).
 
 use super::carried_index_rw::{assert_mappings_eq, sm, sm_tag};
 use crate::lsmt_index::index::{
@@ -23,8 +25,8 @@ fn run_merge_combo_test(indexes: &[&ReadOnlyIndex], expected: &[SegmentMapping])
     }
 
     let mut idx0 = MutableIndex::new();
-    for m in &indexes[0].mappings {
-        idx0.insert(*m).unwrap();
+    for m in indexes[0].iter() {
+        idx0.insert(m).unwrap();
     }
 
     let mi = if n > 1 {

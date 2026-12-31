@@ -2,7 +2,9 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::*;
+use crate::lsmt_file::error::FileErrorKind;
 use std::sync::Mutex;
+use std::time::Duration;
 
 struct MemoryFile {
     data: Mutex<Vec<u8>>,
@@ -181,4 +183,154 @@ async fn test_read_at_into_uses_dispatched_read() {
     );
 
     shared.shutdown_background();
+}
+
+/// Serves `data`, refuses a read above `cap`, and fails as `faults` says.
+struct Capped {
+    data: Vec<u8>,
+    cap: usize,
+    /// The offset and length of each read.
+    asked: Mutex<Vec<(u64, usize)>>,
+    /// The offset of a read and what it does instead of giving its bytes, once
+    /// for each entry.
+    faults: Mutex<Vec<(u64, Fault)>>,
+}
+
+#[derive(Clone, Copy)]
+enum Fault {
+    Fail(std::io::ErrorKind),
+    Short,
+    Slow(Duration),
+}
+
+impl Capped {
+    fn new(len: usize, faults: Vec<(u64, Fault)>) -> Arc<Self> {
+        Arc::new(Self {
+            data: (0..len).map(|i| (i % 251) as u8).collect(),
+            cap: 8,
+            asked: Mutex::default(),
+            faults: Mutex::new(faults),
+        })
+    }
+
+    fn offsets(&self) -> Vec<u64> {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|read| read.0)
+            .collect()
+    }
+}
+
+#[async_trait]
+impl VirtualFile for Capped {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        if len > self.cap {
+            bail!("a read of {len} bytes is above the cap");
+        }
+        self.asked.lock().unwrap().push((offset, len));
+        let fault = {
+            let mut faults = self.faults.lock().unwrap();
+            let found = faults.iter().position(|fault| fault.0 == offset);
+            found.map(|at| faults.remove(at).1)
+        };
+        let start = (offset as usize).min(self.data.len());
+        let mut end = (start + len).min(self.data.len());
+        match fault {
+            Some(Fault::Fail(kind)) => return Err(std::io::Error::from(kind).into()),
+            Some(Fault::Short) => end -= 1,
+            Some(Fault::Slow(wait)) => tokio::time::sleep(wait).await,
+            None => {}
+        }
+        Ok(Bytes::copy_from_slice(&self.data[start..end]))
+    }
+
+    async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+        bail!("no write")
+    }
+
+    async fn size(&self) -> Result<u64> {
+        Ok(self.data.len() as u64)
+    }
+}
+
+/// Reads `len` bytes of `inner` in pieces of its cap, with `total` for them all.
+async fn read_capped(inner: &Arc<Capped>, len: usize, total: Duration) -> (Result<usize>, Vec<u8>) {
+    let shared = spawn_shared_runtime();
+    let pieces = PieceSettings {
+        bytes: inner.cap,
+        attempts: 3,
+        total,
+    };
+    let file = RuntimeDispatchFile::with_pieces(inner.clone(), shared.handle().clone(), pieces);
+    let mut buffer = vec![0; len];
+    let read = file.read_at_into(0, &mut buffer).await;
+    shared.shutdown_background();
+    (read, buffer)
+}
+
+const LONG: Duration = Duration::from_secs(60);
+
+#[tokio::test]
+async fn a_read_above_the_cap_is_made_of_pieces() {
+    for (len, offsets) in [(16, vec![0, 8]), (17, vec![0, 8, 16])] {
+        let inner = Capped::new(len, Vec::new());
+        let (read, buffer) = read_capped(&inner, len, LONG).await;
+        assert_eq!(read.unwrap(), len);
+        assert_eq!(buffer, inner.data);
+        assert_eq!(inner.offsets(), offsets);
+    }
+}
+
+#[tokio::test]
+async fn a_short_later_piece_gives_a_short_count() {
+    let inner = Capped::new(24, vec![(8, Fault::Short)]);
+    let (read, _) = read_capped(&inner, 24, LONG).await;
+    assert_eq!(read.unwrap(), 15);
+    assert_eq!(inner.offsets(), [0, 8]);
+}
+
+#[tokio::test]
+async fn a_failed_piece_alone_is_asked_for_again() {
+    let other = Fault::Fail(std::io::ErrorKind::Other);
+    let inner = Capped::new(24, vec![(8, other), (8, other)]);
+    let (read, buffer) = read_capped(&inner, 24, LONG).await;
+    assert_eq!(read.unwrap(), 24);
+    assert_eq!(buffer, inner.data);
+    assert_eq!(inner.offsets(), [0, 8, 8, 8, 16]);
+
+    let inner = Capped::new(24, vec![(8, other), (8, other), (8, other)]);
+    let (read, _) = read_capped(&inner, 24, LONG).await;
+    read.unwrap_err();
+    assert_eq!(inner.offsets(), [0, 8, 8, 8]);
+}
+
+#[tokio::test]
+async fn a_piece_of_a_changed_object_is_not_asked_for_again() {
+    let changed = Fault::Fail(std::io::ErrorKind::InvalidData);
+    let inner = Capped::new(24, vec![(8, changed)]);
+    let (read, _) = read_capped(&inner, 24, LONG).await;
+    let kind = read.unwrap_err().kind();
+    assert_eq!(kind, FileErrorKind::Io(std::io::ErrorKind::InvalidData));
+    assert_eq!(inner.offsets(), [0, 8]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_pieces_together_have_one_time_limit() {
+    // Each piece ends well inside the limit, and the three do not.
+    let slow = Fault::Slow(Duration::from_millis(400));
+    let inner = Capped::new(24, vec![(0, slow), (8, slow), (16, slow)]);
+    // Only this runtime has the paused clock, so the pieces run on it.
+    let pieces = PieceSettings {
+        bytes: inner.cap,
+        attempts: 3,
+        total: Duration::from_millis(1000),
+    };
+    let handle = tokio::runtime::Handle::current();
+    let file = RuntimeDispatchFile::with_pieces(inner.clone(), handle, pieces);
+    let read = file.read_at_into(0, &mut [0; 24]).await;
+    let kind = read.unwrap_err().kind();
+    assert_eq!(kind, FileErrorKind::Io(std::io::ErrorKind::TimedOut));
+    assert_eq!(inner.offsets(), [0, 8, 16]);
 }

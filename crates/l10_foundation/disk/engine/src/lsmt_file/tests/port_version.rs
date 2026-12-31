@@ -187,6 +187,26 @@ async fn an_undo_changes_no_file_of_another_format_version() {
 }
 
 #[tokio::test]
+async fn an_undo_refuses_its_own_trailer_of_another_version_at_the_recorded_length() {
+    let uuid = Uuid::now_v7();
+    let tail = trailer_block(uuid, (2, 0)).await;
+    let (upper, data_len, index_len) = with_tail(uuid, &tail).await;
+    let data_len = data_len + BLOCK;
+    let before = fs::read(upper.data_path()).unwrap();
+    let index = upper.index.clone() as Arc<dyn VirtualFile>;
+    let undone = undo_unfinished_seal(upper.data.clone(), Some(index), data_len, index_len);
+    let error = refused(undone.await);
+    assert_refused(&error, "trailer", (2, 0));
+    assert!(
+        error
+            .to_string()
+            .starts_with("undo_unfinished_seal refused: "),
+        "{error}"
+    );
+    assert!(fs::read(upper.data_path()).unwrap() == before);
+}
+
+#[tokio::test]
 async fn is_lsmt_does_not_answer_that_a_layer_of_another_version_is_no_layer() {
     let (upper, trailer) = sealed().await;
     let path = upper.data_path();
@@ -255,16 +275,7 @@ fn not_its_own() -> [((u8, u8), Uuid); 4] {
     [((2, 0), other), ((2, 0), nil), (KNOWN, other), (KNOWN, nil)]
 }
 
-#[tokio::test]
-async fn an_open_takes_a_trailer_without_the_uuid_of_the_file_for_data() {
-    for (version, uuid) in not_its_own() {
-        let tail = trailer_block(uuid, version).await;
-        let (upper, _, _) = with_tail(Uuid::now_v7(), &tail).await;
-        let file = upper.open(vec![]).await.unwrap();
-        assert!(file.read_at(0, 4096).await.unwrap() == pattern(4096, 1));
-    }
-}
-
+/// The block is at the end of the data file, and then at the end that the cut leaves.
 #[tokio::test]
 async fn an_undo_takes_a_trailer_without_the_uuid_of_the_file_for_data() {
     for (version, uuid) in not_its_own() {
@@ -274,6 +285,35 @@ async fn an_undo_takes_a_trailer_without_the_uuid_of_the_file_for_data() {
         let undone = undo_unfinished_seal(upper.data.clone(), Some(index), data_len, index_len);
         assert!(undone.await.unwrap());
         upper.open(vec![]).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_undo_keeps_a_last_block_of_another_file_and_answers_no_change() {
+    for (version, uuid) in not_its_own() {
+        let tail = trailer_block(uuid, version).await;
+        let (upper, data_len, index_len) = with_tail(Uuid::now_v7(), &tail).await;
+        // The recorded length holds the block, so nothing is cut.
+        let data_len = data_len + BLOCK;
+        let before = fs::read(upper.data_path()).unwrap();
+        let index = upper.index.clone() as Arc<dyn VirtualFile>;
+        let undone = undo_unfinished_seal(upper.data.clone(), Some(index), data_len, index_len);
+        assert!(!undone.await.unwrap(), "{version:?} {uuid}");
+        assert!(
+            fs::read(upper.data_path()).unwrap() == before,
+            "{version:?} {uuid}"
+        );
+        upper.open(vec![]).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_open_takes_a_trailer_without_the_uuid_of_the_file_for_data() {
+    for (version, uuid) in not_its_own() {
+        let tail = trailer_block(uuid, version).await;
+        let (upper, _, _) = with_tail(Uuid::now_v7(), &tail).await;
+        let file = upper.open(vec![]).await.unwrap();
+        assert!(file.read_at(0, 4096).await.unwrap() == pattern(4096, 1));
     }
 }
 

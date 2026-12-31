@@ -8,7 +8,7 @@ use super::port_undo::{Call, Gate};
 use super::sealed::open_file_ro;
 use crate::lsmt_file::error::Result;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::stack::stack_files_from;
+use crate::lsmt_file::stack::stack_files_from_unchecked;
 use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, undo_unfinished_seal};
 use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{Segment, SegmentMapping};
@@ -202,7 +202,7 @@ async fn sync_for_undo_refuses_a_stacked_object_at_once_while_the_returned_file_
     let lower = open_file_ro(layer).await.unwrap();
     let data = Gate::new(upper.data.clone());
     let old = opened(&upper, &data).await;
-    let stacked = stack_files_from(&old, &lower, false).await.unwrap();
+    let stacked = stack_files_from_unchecked(&old, &lower).await.unwrap();
     data.hold(Call::Write);
     let block = pattern(BLOCK, 4);
     let mut write = pin!(stacked.write_at(0, &block));
@@ -228,11 +228,75 @@ async fn the_stacked_file_keeps_that_a_write_was_let_in() {
         let old = opened(&upper, &data).await;
         data.fail_next_call();
         refused(old.write_at(0, &pattern(BLOCK, 5)).await);
-        let stacked = stack_files_from(&old, &lower, false).await.unwrap();
+        let stacked = stack_files_from_unchecked(&old, &lower).await.unwrap();
         assert!(stacked.took_write(), "{layout:?}");
         assert!(
             !stacked.stop_writes_if_unwritten().await.unwrap(),
             "{layout:?}"
         );
     }
+}
+
+/// A seal that counted itself before it has the ranges would wait for a `sync_for_undo`
+/// that holds them and waits for that count: both would wait to the time limit.
+#[tokio::test]
+async fn a_seal_behind_a_sync_for_undo_is_not_counted_before_it_has_the_ranges() {
+    for layout in LAYOUTS {
+        let upper = created(layout).await;
+        let data = Gate::new(upper.data.clone());
+        let file = opened(&upper, &data).await;
+        data.hold(Call::Write);
+        let block = pattern(BLOCK, 6);
+        let mut write = pin!(file.write_at(0, &block));
+        tokio::select! {
+            _ = &mut write => panic!("{layout:?}: the write ended"),
+            () = data.reached() => {}
+        }
+        let mut lengths = pin!(file.sync_for_undo(LIMIT));
+        assert!(waits(lengths.as_mut()).await, "{layout:?}");
+        let mut seal = pin!(file.close_seal());
+        assert!(waits(seal.as_mut()).await, "{layout:?}");
+        data.release();
+        write.await.unwrap();
+        // The seal froze the writes, so it goes first. It must not count itself before it
+        // has the ranges, or neither call would end.
+        let (lengths, seal) = timeout(LIMIT / 3, async { tokio::join!(lengths, seal) })
+            .await
+            .expect("waits for the seal");
+        seal.unwrap();
+        let refused = format!("{:#}", lengths.expect_err("the file is sealed"));
+        assert!(
+            refused.contains("the file is sealed"),
+            "{layout:?}: {refused}"
+        );
+    }
+}
+
+/// The `sync_for_undo` holds every range while it waits for the write of another object:
+/// a seal of its own object that were counted before its ranges would block both.
+#[tokio::test]
+async fn a_seal_behind_a_waiting_sync_for_undo_of_its_object_does_not_block_it() {
+    let upper = created(RwLayout::LogStructured).await;
+    let first = opened(&upper, &Gate::new(upper.data.clone())).await;
+    let data = Gate::new(upper.data.clone());
+    let other = opened(&upper, &data).await;
+    data.hold(Call::Write);
+    let block = pattern(BLOCK, 3);
+    let mut write = pin!(other.write_at(0, &block));
+    tokio::select! {
+        _ = &mut write => panic!("the write ended"),
+        () = data.reached() => {}
+    }
+    let mut lengths = pin!(first.sync_for_undo(LIMIT));
+    assert!(waits(lengths.as_mut()).await);
+    let mut seal = pin!(first.close_seal());
+    assert!(waits(seal.as_mut()).await);
+    data.release();
+    write.await.unwrap();
+    let both = async { tokio::join!(lengths, seal) };
+    let (lengths, seal) = timeout(Duration::from_secs(5), both)
+        .await
+        .expect("the two calls block each other");
+    lengths.unwrap();
+    seal.unwrap();
 }

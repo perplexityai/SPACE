@@ -50,8 +50,18 @@ pub(super) async fn upper_mappings(file: &LSMTFile) -> Vec<SegmentMapping> {
     index.upper.dump()
 }
 
-/// The records of the index file of `upper`, as mappings.
+/// The records of the index file of `upper` after the mark that `create` wrote, which
+/// has to be its first one, as mappings.
 pub(super) fn records_of(upper: &Upper) -> Vec<SegmentMapping> {
+    let mut records = stored_records(upper);
+    let mark = SegmentMapping::new((1 << 50) - 1, 0, 0, false, 0x53);
+    assert_eq!(records.remove(0), mark, "the mark of a new index file");
+    records
+}
+
+/// Every record of the index file of `upper`, as mappings: for a file whose first record
+/// a test has written over.
+pub(super) fn stored_records(upper: &Upper) -> Vec<SegmentMapping> {
     let bytes = fs::read(upper.index_path()).unwrap();
     let (_, records) = bytes.split_at(BLOCK as usize);
     assert_eq!(records.len() as u64 % RECORD, 0);
@@ -128,7 +138,7 @@ async fn a_log_write_appends_its_bytes_and_one_record_for_each_piece() {
         data_mapping(32, 8, 24),
     ];
     assert_eq!(upper_mappings(&file).await, pieces);
-    assert_eq!(index_len(&upper), BLOCK + 3 * RECORD);
+    assert_eq!(index_len(&upper), BLOCK + 4 * RECORD);
     assert_eq!(records_of(&upper), pieces);
     assert_eq!(file.read_at(8192, 12288).await.unwrap(), &data[..]);
 
@@ -137,7 +147,7 @@ async fn a_log_write_appends_its_bytes_and_one_record_for_each_piece() {
     assert_eq!(file.write_at(8192 + 512, &again).await.unwrap(), 512);
     assert_eq!(data_len(&upper), BLOCK + 12288 + 512);
     assert_eq!(data_at(&upper, BLOCK + 12288, 512), again);
-    assert_eq!(index_len(&upper), BLOCK + 4 * RECORD);
+    assert_eq!(index_len(&upper), BLOCK + 5 * RECORD);
     assert_eq!(records_of(&upper).last(), Some(&data_mapping(17, 1, 32)));
     assert_eq!(file.read_at(8192 + 512, 512).await.unwrap(), &again[..]);
     assert_eq!(file.read_at(8192, 512).await.unwrap(), &data[..512]);
@@ -150,16 +160,16 @@ async fn a_write_to_a_new_upper_goes_after_the_header_block_of_each_file() {
         let file = create_file_rw(upper.info(layout, MIB)).await.unwrap();
         let data_header = data_at(&upper, 0, 4096);
         let index_header = fs::read(upper.index_path()).unwrap();
-        assert_eq!(index_header.len(), 4096);
+        assert_eq!(index_header.len(), 4096 + 16);
 
         let data = pattern(4096, 26);
         assert_eq!(file.write_at(8192, &data).await.unwrap(), 4096);
         assert_eq!(data_len(&upper), BLOCK + 4096, "{layout:?}");
         assert_eq!(data_at(&upper, 0, 4096), data_header, "{layout:?}");
         assert_eq!(data_at(&upper, BLOCK, 4096), data, "{layout:?}");
-        assert_eq!(index_len(&upper), BLOCK + RECORD, "{layout:?}");
+        assert_eq!(index_len(&upper), BLOCK + 2 * RECORD, "{layout:?}");
         let index = fs::read(upper.index_path()).unwrap();
-        assert_eq!(index[..4096], index_header[..], "{layout:?}");
+        assert_eq!(index[..4096 + 16], index_header[..], "{layout:?}");
         assert_eq!(records_of(&upper), [data_mapping(16, 8, 8)], "{layout:?}");
         assert_eq!(upper_mappings(&file).await, [data_mapping(16, 8, 8)]);
     }
@@ -272,7 +282,7 @@ async fn a_hybrid_write_appends_new_blocks_and_writes_old_blocks_in_place() {
     shadow[12288..16384].copy_from_slice(&second);
     assert_eq!(data_len(&upper), BLOCK + 8192);
     assert_eq!(data_at(&upper, BLOCK + 4096, 4096), second);
-    assert_eq!(index_len(&upper), BLOCK + RECORD);
+    assert_eq!(index_len(&upper), BLOCK + 2 * RECORD);
     assert_eq!(upper_mappings(&file).await, [data_mapping(16, 16, 8)]);
 
     // New blocks, old blocks and new blocks in one write: the old ones in place, the new
@@ -328,7 +338,7 @@ async fn a_hybrid_write_takes_the_place_of_a_zeroed_mapping_that_has_one() {
     assert_eq!(file.write_at(0, &first).await.unwrap(), 4096);
     assert_eq!(data_len(&upper), BLOCK + 4096);
     assert_eq!(data_at(&upper, BLOCK, 4096), first);
-    assert_eq!(records_of(&upper).get(2), Some(&data_mapping(0, 8, 8)));
+    assert_eq!(stored_records(&upper).get(2), Some(&data_mapping(0, 8, 8)));
     assert_eq!(index_len(&upper), BLOCK + 3 * RECORD);
 
     // Over the mapping without a place: the bytes are appended.
@@ -336,7 +346,10 @@ async fn a_hybrid_write_takes_the_place_of_a_zeroed_mapping_that_has_one() {
     assert_eq!(file.write_at(8192, &second).await.unwrap(), 4096);
     assert_eq!(data_len(&upper), BLOCK + 8192);
     assert_eq!(data_at(&upper, BLOCK + 4096, 4096), second);
-    assert_eq!(records_of(&upper).get(3), Some(&data_mapping(16, 8, 16)));
+    assert_eq!(
+        stored_records(&upper).get(3),
+        Some(&data_mapping(16, 8, 16))
+    );
 
     assert_eq!(
         upper_mappings(&file).await,
@@ -361,7 +374,7 @@ async fn a_hybrid_write_over_a_zeroed_mapping_that_is_not_the_first_keeps_its_of
     let data = pattern(4096, 13);
     assert_eq!(file.write_at(4096, &data).await.unwrap(), 4096);
     assert_eq!(upper_mappings(&file).await, [data_mapping(8, 8, 8)]);
-    assert_eq!(records_of(&upper).get(1), Some(&data_mapping(8, 8, 8)));
+    assert_eq!(stored_records(&upper).get(1), Some(&data_mapping(8, 8, 8)));
     assert_eq!(file.read_at(0, 4096).await.unwrap(), &[0u8; 4096][..]);
     assert_eq!(file.read_at(4096, 4096).await.unwrap(), &data[..]);
 }
@@ -657,13 +670,13 @@ async fn open_refuses_a_data_file_size_that_has_no_next_sector() {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let data = Arc::new(Endless(upper.data.clone()));
     // A part of a record, which an open that succeeds cuts off.
-    upper.index.write_at(4096, &[0xa5; 9]).await.unwrap();
+    upper.index.write_at(4096 + 16, &[0xa5; 9]).await.unwrap();
     let opened = LSMTFile::open(data, Some(upper.index.clone()), None, vec![]).await;
     assert_message(
         &refused(opened),
         "the data file size does not round up to a sector",
     );
-    assert_eq!(upper.index.size().await.unwrap(), 4096 + 9);
+    assert_eq!(upper.index.size().await.unwrap(), 4096 + 16 + 9);
 }
 
 #[tokio::test]
@@ -706,7 +719,7 @@ async fn a_group_commit_size_above_0_is_refused() {
         }
         file.set_index_group_commit(0).unwrap();
         file.write_at(0, &pattern(4096, 17)).await.unwrap();
-        assert_eq!(index_len(&upper), BLOCK + RECORD, "{layout:?}");
+        assert_eq!(index_len(&upper), BLOCK + 2 * RECORD, "{layout:?}");
     }
 }
 
@@ -770,7 +783,7 @@ enum Answer {
     Failed,
 }
 
-/// A file in memory that keeps its first block and its size, not the other bytes that it
+/// A file in memory that keeps its first block, the first sync mark and its size, not the other bytes that it
 /// is given. It lists the calls of `preallocate` and of `start_writeback`.
 struct Probe {
     first_block: Mutex<Vec<u8>>,
@@ -835,6 +848,12 @@ impl VirtualFile for Probe {
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
         if offset == 0 {
             *self.first_block.lock().unwrap() = data.to_vec();
+        }
+        // The mark of no record that a create writes to the index, which an open reads.
+        if offset == BLOCK && data.len() as u64 == RECORD {
+            let mut kept = self.first_block.lock().unwrap();
+            kept.resize(BLOCK as usize, 0);
+            kept.extend_from_slice(data);
         }
         self.size
             .fetch_max(offset + data.len() as u64, Ordering::AcqRel);
@@ -1465,4 +1484,10 @@ async fn a_sparse_upper_without_an_index_file_refuses_a_lower_layer_on_each_kind
         );
         assert_eq!(data.len(), BLOCK + SIZE as u64);
     }
+}
+
+#[tokio::test]
+async fn a_length_past_32_bits_of_sectors_needs_new_blocks() {
+    let (_data, file) = Probe::hybrid(Answer::Done, 1 << 20).await;
+    assert!(file.needs_new_blocks(0, 1 << 41).await.unwrap());
 }

@@ -14,8 +14,9 @@ use zerocopy::FromBytes;
 
 /// `file` with the proof that its size and its header give. A file that gives neither
 /// still gets a proof, so that the open and not this function says what is wrong with it.
-pub(super) async fn layer_of(file: Arc<dyn VirtualFile>) -> SealedLayer {
-    let file_size = file.size().await.unwrap_or(0);
+pub(in crate::lsmt_file) async fn layer_of(file: Arc<dyn VirtualFile>) -> SealedLayer {
+    // A proof names no empty file.
+    let file_size = file.size().await.unwrap_or(0).max(1);
     let mut block = vec![0; 4096];
     let read = file.read_at_into(0, &mut block).await.unwrap_or(0);
     let uuid = block

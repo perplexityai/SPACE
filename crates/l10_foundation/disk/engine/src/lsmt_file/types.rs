@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::lsmt_file::error::StandInError;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::stand_ins::StandIns;
 
 pub(super) const ALIGNMENT: u64 = 512;
 pub(super) const ALIGNMENT_USIZE: usize = 512;
@@ -53,6 +55,8 @@ impl ParentField {
 pub(super) struct ReadOnlyLayerMetadata {
     pub(super) uuid: Uuid,
     pub(super) parent: ParentField,
+    /// Those of the proof, which the tag of the file has too.
+    pub(super) stand_ins: Option<StandIns>,
     pub(super) virtual_size: u64,
     pub(super) index_offset: u64,
     pub(super) index_size: u64,
@@ -195,16 +199,60 @@ impl AppendDigestTracker {
 pub struct SealProof {
     uuid: Uuid,
     file_size: u64,
+    meta_sha256: Option<[u8; 32]>,
+    stand_ins: Option<StandIns>,
 }
 
 impl SealProof {
     /// The uuid of the sealed layer and the size of its file in bytes. Refuses the nil
-    /// uuid with [`SealError::NilUuid`].
+    /// uuid with [`SealError::NilUuid`] and a size of 0 with [`SealError::ZeroSize`].
     pub fn new(uuid: Uuid, file_size: u64) -> Result<Self, SealError> {
         if uuid.is_nil() {
             return Err(SealError::NilUuid);
         }
-        Ok(Self { uuid, file_size })
+        if file_size == 0 {
+            return Err(SealError::ZeroSize);
+        }
+        Ok(Self {
+            uuid,
+            file_size,
+            meta_sha256: None,
+            stand_ins: None,
+        })
+    }
+
+    /// The proof, which also names [`meta_sha256`](super::meta_sha256) of the sealed file,
+    /// as 64 lowercase hex characters. An open compares it, so that another file of the
+    /// same uuid and size is refused. It does not catch changed data under the same index.
+    pub fn with_meta_sha256(mut self, hex: &str) -> Result<Self, SealError> {
+        let lower = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+        let mut digest = [0; 32];
+        if hex.is_empty() {
+            return Err(SealError::NoMetaSha256);
+        }
+        if !hex.bytes().all(lower) || hex::decode_to_slice(hex, &mut digest).is_err() {
+            return Err(SealError::BadMetaSha256);
+        }
+        self.meta_sha256 = Some(digest);
+        Ok(self)
+    }
+
+    /// The proof of a merged layer that stands in for `ids`: a layer above it may name one
+    /// of them as its parent. An open takes the layer only where the user tag of its trailer
+    /// names the same ids in the same order. Without this call a layer stands in for no id,
+    /// whatever its tag says. A second call replaces the ids of the first. Refuses ids that
+    /// name the layer of the proof.
+    pub fn with_stand_ins(mut self, ids: StandIns) -> Result<Self, StandInError> {
+        self.stand_ins = Some(ids.without(self.uuid)?);
+        Ok(self)
+    }
+
+    pub(super) fn stand_ins(&self) -> Option<StandIns> {
+        self.stand_ins
+    }
+
+    pub(super) fn meta_sha256(&self) -> Option<[u8; 32]> {
+        self.meta_sha256
     }
 
     pub fn uuid(&self) -> Uuid {
@@ -213,6 +261,26 @@ impl SealProof {
 
     pub fn file_size(&self) -> u64 {
         self.file_size
+    }
+}
+
+/// The proof of one seal call, from [`LSMTFile::close_seal_proven`]: the file that the call
+/// sealed may be opened as a layer before a record of the owner names it.
+///
+/// It holds for that one file. Only the seal call makes it, it is used up by the open, and
+/// it cannot be copied, stored or read, so after a restart only the record counts.
+///
+/// [`LSMTFile::close_seal_proven`]: super::LSMTFile::close_seal_proven
+#[derive(Debug)]
+pub struct SealedNow {
+    pub(super) uuid: Uuid,
+    pub(super) file_size: u64,
+}
+
+impl SealedNow {
+    pub(super) fn layer(self, file: Arc<dyn VirtualFile>) -> Result<SealedLayer, SealError> {
+        let proof = SealProof::new(self.uuid, self.file_size)?;
+        Ok(SealedLayer { file, proof })
     }
 }
 

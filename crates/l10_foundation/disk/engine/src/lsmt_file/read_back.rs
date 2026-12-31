@@ -3,10 +3,10 @@
 //! is not in the ported source.
 
 use super::helper::{
-    CountedCheck, differing_field, ensure_whole_sectors, mappings_of, parse_uuid_field,
-    try_vec_with_capacity, verify_ht,
+    CountedCheck, check_data_place, differing_field, ensure_whole_sectors, mappings_of,
+    parse_uuid_field, try_vec_with_capacity, verify_ht,
 };
-use super::types::{ALIGNMENT, HEADER_SIZE, MAX_SEALED_INDEX_MAPPINGS};
+use super::types::{HEADER_SIZE, MAX_SEALED_INDEX_MAPPINGS};
 use crate::lsmt_file::error::{Context, Result, SealError, ensure};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
@@ -60,6 +60,7 @@ pub(super) async fn check_sealed_layer(file: &Arc<dyn VirtualFile>) -> Result<Uu
     let header = verify_ht(file, false, file_size).await?;
 
     let trailer = verify_ht(file, true, file_size).await?;
+    // The two blocks are compared as an open compares them.
     if let Some(field) = differing_field(&header, &trailer) {
         return Err(SealError::BlocksDiffer { field }.into());
     }
@@ -70,7 +71,7 @@ pub(super) async fn check_sealed_layer(file: &Arc<dyn VirtualFile>) -> Result<Uu
     ensure_whole_sectors(trailer.virtual_size.get())?;
     let (index_offset, index_size) = (trailer.index_offset.get(), trailer.index_size.get());
 
-    // The checks of `load_sealed_layer_index`.
+    // The checks of `load_sealed_layer_view`.
     let file_size = file.size().await?;
     let trailer_offset = file_size
         .checked_sub(HEADER_SIZE)
@@ -133,19 +134,8 @@ fn check_piece(
     }
     list.counted.take(raw)?;
     let mappings = mappings_of(raw, records, true)?;
-    // The bytes of a record lie between the header block and the index.
-    for m in mappings.iter().filter(|m| !m.zeroed) {
-        let end = m
-            .moffset
-            .checked_add(u64::from(m.length()))
-            .and_then(|sector| sector.checked_mul(ALIGNMENT));
-        ensure!(
-            m.moffset >= HEADER_SIZE / ALIGNMENT && end.is_some_and(|end| end <= index_offset),
-            "sealed layer index has a mapping outside the data of the layer: {} sectors at \
-             sector {}",
-            m.length(),
-            m.moffset
-        );
+    for m in &mappings {
+        check_data_place(m, index_offset)?;
     }
     for m in mappings {
         list.take(m)?;

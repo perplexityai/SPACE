@@ -29,7 +29,6 @@ mod port_local_seek;
 mod port_parent;
 #[cfg(target_os = "linux")]
 mod port_pool_writes;
-#[cfg(target_os = "linux")]
 mod port_read_plan;
 #[cfg(target_os = "linux")]
 mod port_readonly;
@@ -90,6 +89,8 @@ mod port_stack;
 #[cfg(target_os = "linux")]
 mod port_sync;
 #[cfg(target_os = "linux")]
+mod port_sync_mark;
+#[cfg(target_os = "linux")]
 mod port_sys;
 #[cfg(target_os = "linux")]
 mod port_undo;
@@ -104,5 +105,8 @@ mod port_undo_power;
 #[cfg(target_os = "linux")]
 mod port_version;
 pub(crate) mod probe;
+pub(in crate::lsmt_file) mod sealed;
 #[cfg(target_os = "linux")]
-mod sealed;
+mod stack_owned;
+#[cfg(target_os = "linux")]
+mod stand_ins;

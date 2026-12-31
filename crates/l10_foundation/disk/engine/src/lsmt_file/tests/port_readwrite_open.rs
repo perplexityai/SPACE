@@ -12,7 +12,9 @@ use crate::lsmt_file::{
     create_mappings_from_sparse, open_file_rw, validate_rw_header_pair_paths,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
-use crate::lsmt_index::index::{IndexError, LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
+use crate::lsmt_index::index::{
+    IndexError, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::fs;
@@ -306,7 +308,10 @@ async fn create_file_rw_writes_every_field_of_its_argument_to_both_headers() {
         let data_size = fs::metadata(upper.data_path()).unwrap().len();
         let expected = if sparse { 3 * MIB + BLOCK } else { BLOCK };
         assert_eq!(data_size, expected, "{layout:?}");
-        assert_eq!(fs::metadata(upper.index_path()).unwrap().len(), BLOCK);
+        assert_eq!(
+            fs::metadata(upper.index_path()).unwrap().len(),
+            BLOCK + RECORD
+        );
 
         let (data, data_rest_is_zero) = block_at(&upper.data_path(), 0);
         let (index, index_rest_is_zero) = block_at(&upper.index_path(), 0);
@@ -423,7 +428,10 @@ async fn create_refuses_a_sparse_size_past_u64_max_before_it_writes() {
     let info = LayerInfo::new(data.clone(), Some(index.clone()), u64::MAX - 511);
     create_file_rw(info).await.unwrap();
     assert_eq!(*data.truncated_to.lock().unwrap(), None);
-    assert_eq!(*index.writes.lock().unwrap(), [(0, BLOCK as usize)]);
+    assert_eq!(
+        *index.writes.lock().unwrap(),
+        [(0, BLOCK as usize), (BLOCK, RECORD as usize)]
+    );
 
     // `u64::MAX` is no multiple of 512: refused with no byte written to either file.
     let data = Arc::new(CountingFile::default());
@@ -581,6 +589,51 @@ async fn open_loads_the_records_of_the_index_file_with_the_tag_of_the_upper_laye
     }
 }
 
+/// The records of a write file that stopped in the middle of a record, put back over
+/// lower layers, give what one map gives that takes the layers and then each record.
+#[tokio::test]
+async fn open_replays_records_over_lower_layers_as_one_map_of_all_of_them() {
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let lower = [
+        SegmentMapping::new(0, 600, 100, false, 0),
+        SegmentMapping::new(700, 900, 900, false, 1),
+    ];
+    let mut expected = MutableIndex::new();
+    for mapping in lower {
+        expected.insert(mapping).unwrap();
+    }
+    let records: Vec<SegmentMapping> = (0..300u64)
+        .map(|n| {
+            let length = 1 + (n * 7 % 40) as u32;
+            SegmentMapping::new(n * 389 % 1900, length, 8 + n * 64, false, 0)
+        })
+        .collect();
+    for mapping in &records {
+        let tagged = SegmentMapping { tag: 2, ..*mapping };
+        expected.insert(tagged).unwrap();
+    }
+    upper.write_records(&records);
+    upper.set_data_len((8 + 300 * 64) * 512);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.index_path())
+        .unwrap();
+    file.write_all_at(&[0xa5; 9], BLOCK + 300 * RECORD).unwrap();
+
+    let opened = LSMTFile::open(
+        upper.data.clone(),
+        Some(upper.index.clone()),
+        Some(Arc::new(ReadOnlyIndex::new(lower.to_vec()).unwrap())),
+        vec![
+            Arc::new(CountingFile::default()),
+            Arc::new(CountingFile::default()),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(mappings_of(&opened).await, expected.dump());
+}
+
 #[tokio::test]
 async fn open_cuts_a_torn_record_from_the_end_of_the_index_file() {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
@@ -725,7 +778,7 @@ async fn an_open_that_fails_to_read_the_data_file_leaves_a_torn_index_file_as_it
             .write(true)
             .open(upper.index_path())
             .unwrap();
-        index.write_all_at(&[0xa5; 9], BLOCK).unwrap();
+        index.write_all_at(&[0xa5; 9], BLOCK + RECORD).unwrap();
         let before = fs::read(upper.index_path()).unwrap();
         let data = Arc::new(FailsOneRead {
             inner: upper.data.clone(),

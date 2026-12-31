@@ -419,7 +419,7 @@ async fn a_write_whose_data_write_fails_leaves_no_record() {
         data.fail.store(true, Ordering::Release);
         let err = refused(file.write_at(8192, &pattern(4096, 61)).await);
         assert_message(&err, "the data write fails");
-        assert_eq!(index_len(&upper), BLOCK + RECORD, "{layout:?}");
+        assert_eq!(index_len(&upper), BLOCK + 2 * RECORD, "{layout:?}");
         drop(file);
 
         let file = upper.open(vec![]).await.unwrap();
