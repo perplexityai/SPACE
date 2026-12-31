@@ -57,17 +57,17 @@ pub(crate) fn publish(
     lock: Option<&'static ServerLock>,
     failure: ServeFailure,
 ) {
-    tracing::error!(?failure, "ublk queue failed");
-    if let Some(lock) = lock {
-        lock.tell_other_processes();
-    }
+    // Each record before its log: a subscriber can block.
+    let untold = lock.and_then(ServerLock::tell_other_processes);
     failures.send_if_modified(|first| {
         let is_first = first.is_none();
         if is_first {
-            *first = Some(failure);
+            *first = Some(failure.clone());
         }
         is_first
     });
+    ServerLock::log_untold(untold);
+    tracing::error!(?failure, "ublk queue failed");
 }
 
 /// The error and each of its sources.

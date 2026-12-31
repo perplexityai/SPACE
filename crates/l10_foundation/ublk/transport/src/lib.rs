@@ -46,6 +46,9 @@ mod in_flight;
 mod io_buffer;
 #[cfg(target_os = "linux")]
 pub mod linux_cap;
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod log_order_tests;
 #[cfg(target_os = "linux")]
 mod probe;
 #[cfg(target_os = "linux")]
