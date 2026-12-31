@@ -80,6 +80,7 @@ async fn connect_fails_when_the_proxy_does_not_open_a_tunnel() {
             ProxyError::Refused(302),
         ),
         (b"HTTP/2 200\r\n\r\n", ProxyError::Malformed),
+        (b"HTTP/1.1 200\r\n\r\n", ProxyError::Malformed),
         (b"HTTP/1.1 +20 OK\r\n\r\n", ProxyError::Malformed),
         (b"SSH-2.0-x\r\n\r\n", ProxyError::Malformed),
         (
@@ -119,8 +120,7 @@ async fn connect_fails_when_the_proxy_does_not_open_a_tunnel() {
 #[tokio::test]
 async fn connect_accepts_well_formed_reply_heads() {
     for reply in [
-        &b"HTTP/1.1 200\r\n\r\n"[..],
-        b"HTTP/1.1 200 \r\n\r\n",
+        &b"HTTP/1.1 200 \r\n\r\n"[..],
         b"HTTP/1.0 204 No Content\r\nVia: 1.1 proxy\r\nX-Empty:\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nProxy-Agent: a\tb \xc3\xa9\r\n\r\n",
     ] {

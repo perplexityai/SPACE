@@ -155,9 +155,11 @@ impl FromStr for UpstreamProxy {
 
 /// The addresses that are on the internet: the IANA special-purpose ranges
 /// out, as in the unstable `Ipv4Addr::is_global`, and multicast out too,
-/// because TCP cannot use it.
+/// because TCP cannot use it. The registry also marks the 6a44 relay
+/// anycast address 192.88.99.2 as not globally reachable.
 fn globally_routable(ip: Ipv4Addr) -> bool {
     let [a, b, c, d] = ip.octets();
+    let relay_anycast = ip == Ipv4Addr::new(192, 88, 99, 2);
     let shared = a == 100 && (b & 0b1100_0000) == 64;
     let protocol_assignments = a == 192 && b == 0 && c == 0 && d != 9 && d != 10;
     let benchmarking = a == 198 && (b & 0xfe) == 18;
@@ -168,6 +170,7 @@ fn globally_routable(ip: Ipv4Addr) -> bool {
         || ip.is_loopback()
         || ip.is_link_local()
         || protocol_assignments
+        || relay_anycast
         || ip.is_documentation()
         || benchmarking
         || ip.is_multicast()

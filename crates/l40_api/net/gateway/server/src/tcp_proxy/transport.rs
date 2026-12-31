@@ -201,7 +201,8 @@ fn status_code(line: &[u8]) -> Option<u16> {
     let mut parts = line.splitn(3, |byte| *byte == b' ');
     let version = parts.next()?;
     let status = parts.next()?;
-    let reason = parts.next().unwrap_or_default();
+    // The space after the code is required even when the reason is empty.
+    let reason = parts.next()?;
     if !matches!(version, b"HTTP/1.0" | b"HTTP/1.1")
         || status.len() != 3
         || !status.iter().all(u8::is_ascii_digit)
