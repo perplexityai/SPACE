@@ -572,40 +572,52 @@ impl KubernetesSubstrate {
                     ));
                 }
 
-                if !keeps_newer_override {
+                if !keeps_newer_override && resync_attempts == 0 {
                     break (set_policy_response, false, inherit_template);
                 }
 
                 // Re-read the claim's active execution UID and the sandbox's
-                // authoritative network policy from Postgres before accepting a
-                // skipped newer override: Postgres may have moved to a still-newer
-                // generation whose node delivery is delayed, or the claim may no
-                // longer match the active execution.
+                // authoritative network policy from Postgres in one snapshot
+                // before accepting a skipped newer override or a post-resync
+                // Apply: Postgres may have moved to a still-newer generation
+                // whose node delivery is delayed, or the claim may no longer
+                // match the active execution.
                 let authoritative = self
                     .load_authoritative_adoption_policy(
                         claim,
                         (&current_template_policy, current_template_generation),
                     )
                     .await?;
-                if !authoritative.inherit_template
-                    && authoritative.generation == set_policy_response.effective_generation
-                    && authoritative.effective_policy == *installed_policy
-                {
-                    break (set_policy_response, true, inherit_template);
-                }
-                if authoritative.generation <= set_policy_response.effective_generation {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id,
-                        pod_name = %claim.pod_name,
-                        node_generation = set_policy_response.effective_generation,
-                        store_generation = authoritative.generation,
-                        store_inherits = authoritative.inherit_template,
-                        "pool adoption: gateway skipped update with policy disagreeing with authoritative store"
-                    );
-                    return Err(ControllerError::service_unavailable(
-                        "pooled sandbox gateway network policy disagrees with authoritative store; \
-                         rolling back",
-                    ));
+                if !keeps_newer_override {
+                    let applied_still_current = authoritative.inherit_template == inherit_template
+                        && authoritative.generation == current_generation
+                        && authoritative.effective_policy == current_effective_policy
+                        && (!inherit_template
+                            || authoritative.template_generation == current_template_generation);
+                    if applied_still_current {
+                        break (set_policy_response, false, inherit_template);
+                    }
+                } else {
+                    if !authoritative.inherit_template
+                        && authoritative.generation == set_policy_response.effective_generation
+                        && authoritative.effective_policy == *installed_policy
+                    {
+                        break (set_policy_response, true, inherit_template);
+                    }
+                    if authoritative.generation <= set_policy_response.effective_generation {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            pod_name = %claim.pod_name,
+                            node_generation = set_policy_response.effective_generation,
+                            store_generation = authoritative.generation,
+                            store_inherits = authoritative.inherit_template,
+                            "pool adoption: gateway skipped update with policy disagreeing with authoritative store"
+                        );
+                        return Err(ControllerError::service_unavailable(
+                            "pooled sandbox gateway network policy disagrees with authoritative store; \
+                             rolling back",
+                        ));
+                    }
                 }
                 if resync_attempts >= MAX_ADOPTION_POLICY_RESYNC_ATTEMPTS {
                     return Err(ControllerError::service_unavailable(
@@ -726,8 +738,20 @@ impl KubernetesSubstrate {
         fallback_template: (&pplx_space_net_common::NetworkPolicyV1, u64),
     ) -> Result<AuthoritativeAdoptionPolicy, ControllerError> {
         let sandbox_id = claim.sandbox_id;
+        let mut tx = self.store.pool().begin_snapshot().await.map_err(|err| {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                pod_name = %claim.pod_name,
+                %err,
+                "pool adoption: failed to open snapshot transaction to verify authoritative network policy"
+            );
+            ControllerError::service_unavailable(
+                "pooled sandbox authoritative network policy could not be verified; rolling back",
+            )
+        })?;
+
         let active = pplx_space_sandbox_store::k8s_executions::active_execution(
-            self.store.pool(),
+            &mut tx,
             sandbox_id,
             crate::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
         )
@@ -764,9 +788,7 @@ impl KubernetesSubstrate {
             ));
         }
 
-        let inputs = self
-            .store
-            .sandbox_network_policy_inputs(sandbox_id)
+        let inputs = pplx_space_sandbox_store::network_policy_inputs(&mut tx, sandbox_id)
             .await
             .map_err(|err| {
                 tracing::warn!(
@@ -779,22 +801,45 @@ impl KubernetesSubstrate {
                     "pooled sandbox network policy could not be reloaded from authoritative \
                      store; rolling back",
                 )
+            })?
+            .ok_or_else(|| {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %claim.pod_name,
+                    "pool adoption: sandbox not found while reloading authoritative network policy"
+                );
+                ControllerError::service_unavailable(
+                    "pooled sandbox network policy could not be reloaded from authoritative \
+                     store; rolling back",
+                )
             })?;
         let decode = |json: Option<serde_json::Value>, what: &str| {
             json.map(serde_json::from_value::<pplx_space_net_common::NetworkPolicyV1>)
                 .transpose()
                 .map_err(|err| {
-                    ControllerError::internal(format!(
-                        "failed to decode sandbox {sandbox_id}'s {what}: {err}"
-                    ))
+                    tracing::warn!(
+                        sandbox_id = %sandbox_id,
+                        pod_name = %claim.pod_name,
+                        what,
+                        %err,
+                        "pool adoption: failed to decode authoritative network policy JSON"
+                    );
+                    ControllerError::service_unavailable(
+                        "pooled sandbox authoritative network policy could not be decoded; \
+                         rolling back",
+                    )
                 })
         };
         let override_policy = decode(inputs.network_policy_json, "network policy override")?;
-        let template_policy = decode(
-            inputs.template_network_policy_json,
-            "template network policy",
-        )?
-        .unwrap_or_else(|| fallback_template.0.clone());
+        let template_policy = if override_policy.is_none() {
+            decode(
+                inputs.template_network_policy_json,
+                "template network policy",
+            )?
+            .unwrap_or_else(|| fallback_template.0.clone())
+        } else {
+            fallback_template.0.clone()
+        };
         let generation = u64::try_from(inputs.network_policy_generation).unwrap_or(0);
         let template_generation = inputs
             .template_network_policy_generation
