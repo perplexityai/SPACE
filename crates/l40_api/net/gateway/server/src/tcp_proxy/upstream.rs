@@ -58,7 +58,12 @@ impl Error {
                 "origin HTTP setup failed"
             ),
             Self::Connect(error) => {
-                tracing::info!(stage, io_kind = ?error.io_kind(), "origin TCP setup failed")
+                tracing::info!(
+                    stage,
+                    io_kind = ?error.io_kind(),
+                    proxy_failure = error.proxy_reason(),
+                    "origin TCP setup failed"
+                )
             }
             Self::Cancelled => tracing::info!(stage, "origin setup cancelled"),
         }

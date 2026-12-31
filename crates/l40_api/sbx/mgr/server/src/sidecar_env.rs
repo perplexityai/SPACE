@@ -122,15 +122,38 @@ mod tests;
 #[cfg(all(test, feature = "otel"))]
 mod otlp_tests;
 
-pub fn net_gateway_env() -> HashMap<String, String> {
+/// Why Sandbox Manager cannot build the net-gateway environment.
+///
+/// The message names only the variable: the value can contain credentials.
+#[derive(Debug, thiserror::Error)]
+pub enum NetGatewayEnvError {
+    #[error("{0} is not valid Unicode")]
+    NotUnicode(&'static str),
+}
+
+pub fn net_gateway_env() -> Result<HashMap<String, String>, NetGatewayEnvError> {
     net_gateway_env_from_environment(&pplx_space_env_vars::ProcessEnvironment)
 }
 fn net_gateway_env_from_environment(
     source: &dyn pplx_space_env_vars::Environment,
-) -> HashMap<String, String> {
+) -> Result<HashMap<String, String>, NetGatewayEnvError> {
     let mut env = telemetry_env_for_service("space-net-gateway");
     insert_non_empty_env_values(&mut env, ROUTE_TOKEN_ENV_KEYS, |key| source.var(key).ok());
-    env
+    // Only net-gateway dials the proxy; the guest and the other sidecars keep
+    // their environment. The gateway validates the value and refuses to start
+    // when it is invalid. A value that is not Unicode cannot go in the launch
+    // environment, and to drop it would start the gateway without the proxy,
+    // so the launch fails.
+    const PROXY: &str = pplx_space_net_gateway_client::UPSTREAM_PROXY_ENV;
+    let proxy = match source.var(PROXY) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(NetGatewayEnvError::NotUnicode(PROXY));
+        }
+    };
+    insert_non_empty_env_values(&mut env, &[PROXY], |_| proxy.clone());
+    Ok(env)
 }
 
 #[cfg(test)]

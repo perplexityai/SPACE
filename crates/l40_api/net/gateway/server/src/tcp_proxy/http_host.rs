@@ -130,10 +130,10 @@ pub(super) enum Failure {
 impl Failure {
     pub(super) fn reason(&self) -> &'static str {
         match self {
-            Self::Setup(error) if matches!(error.as_ref(), upstream::Error::Connect(_)) => {
-                "connect"
-            }
-            Self::Setup(_) => "plaintext_upstream_http",
+            Self::Setup(error) => match error.as_ref() {
+                upstream::Error::Connect(error) => error.proxy_reason().unwrap_or("connect"),
+                _ => "plaintext_upstream_http",
+            },
             Self::GuestHttp(_) => "plaintext_guest_http",
         }
     }
@@ -281,7 +281,9 @@ where
         Err(error) => {
             let outcome = BindingOutcome::UpstreamFailed;
             let (failure, error_kind) = match error.as_ref() {
-                upstream::Error::Connect(error) => ("connect", error.io_kind()),
+                upstream::Error::Connect(error) => {
+                    (error.proxy_reason().unwrap_or("connect"), error.io_kind())
+                }
                 upstream::Error::Http(_) => ("http_handshake", None),
                 upstream::Error::Tls(_) | upstream::Error::Cancelled => ("setup", None),
             };

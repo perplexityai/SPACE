@@ -2,7 +2,7 @@
 use super::http_host::{HostBinding, MeteredIo};
 use super::tls::TlsTransportError;
 use super::tls_http::{HttpError, HttpProtocol};
-use super::{TcpProxy, tls, tls_http, transport};
+use super::{TcpProxy, tls, tls_http};
 use crate::{
     certificates::CertificateLease,
     egress::AdmittedTcp,
@@ -62,10 +62,11 @@ impl TcpProxy {
                 let upstream_lease = lease.clone();
                 let wire_read = accounting.read.clone();
                 let wire_written = accounting.written.clone();
+                let dialer = self.dialer;
                 let connect = move |guest_protocol| async move {
                     let origin = async {
                         Ok(MeteredIo {
-                            inner: transport::connect(destination).await?,
+                            inner: dialer.connect(destination).await?,
                             read: wire_read,
                             written: wire_written,
                         })

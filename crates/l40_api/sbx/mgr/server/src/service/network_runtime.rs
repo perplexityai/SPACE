@@ -156,7 +156,8 @@ pub(super) async fn launch_net_gateway_via_node(
     let args = netgtw_launch_args(sandbox_id, no_identity, route_identity, config);
     let process_uid = super::gateway_identity::launch_uid(uid)?;
     let span = tracing::info_span!("sbxmgr.start.node.launch_net_gateway", sandbox_id);
-    let mut env = crate::sidecar_env::net_gateway_env();
+    let mut env = crate::sidecar_env::net_gateway_env()
+        .map_err(|error| Status::failed_precondition(error.to_string()))?;
     // The gateway's startup links to this launch; see its `startup_span`.
     if let Some(traceparent) =
         pplx_space_observability::trace_propagation::traceparent_for_span(&span)
