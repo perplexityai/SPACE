@@ -96,7 +96,7 @@ fn header_of(upper: &Upper) -> HeaderTrailer {
 /// Writes 78 to the first block of a new upper, and then an index and a trailer as the
 /// data of two more blocks, so that the data file ends in the trailer. `copy` makes the
 /// trailer from the header of the upper.
-async fn forged_upper(layout: RwLayout, copy: bool) -> (Upper, Uuid) {
+pub(super) async fn forged_upper(layout: RwLayout, copy: bool) -> (Upper, Uuid) {
     let upper = Upper::created(layout, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
     let uuid = file.get_uuid(0).unwrap();
