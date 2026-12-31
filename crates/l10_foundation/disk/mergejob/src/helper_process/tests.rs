@@ -80,7 +80,7 @@ fn child_that_merges() {
 /// Where the stand-in for the engine holds its build.
 #[derive(Clone, Copy)]
 enum Held {
-    /// It writes on and on for 3 s, and ends.
+    /// It writes on and on for 1.4 s, and ends.
     Steadily,
     /// It writes once and does not end.
     Forever,
@@ -109,8 +109,8 @@ impl LayerFiles for StandIn {
         write()?;
         match self.0 {
             Held::Steadily => {
-                for _ in 0..12 {
-                    std::thread::sleep(Duration::from_millis(250));
+                for _ in 0..14 {
+                    std::thread::sleep(Duration::from_millis(100));
                     write()?;
                 }
             }
@@ -333,6 +333,18 @@ fn helper_of(directory: &Path) -> Option<i32> {
             .any(|variable| variable == wanted)
             .then_some(pid)
     })
+}
+
+/// Whether the kernel has `pid` as one that is blocked on a file lock.
+fn waits_for_a_lock(pid: i32) -> bool {
+    let pid = pid.to_string();
+    fs::read_to_string("/proc/locks")
+        .unwrap()
+        .lines()
+        .any(|line| {
+            let mut words = line.split_whitespace().skip(1);
+            words.next() == Some("->") && words.nth(3) == Some(&pid)
+        })
 }
 
 /// Gone, or ended and not yet waited for.
@@ -816,8 +828,8 @@ fn a_helper_ends_when_the_process_that_started_it_is_killed() {
         pid = helper_of(locked.directory.path());
         pid.is_some()
     });
-    // Past its own look for the starter, and at the lock.
-    std::thread::sleep(Duration::from_millis(500));
+    // It waits for the lock only after its own look for the starter.
+    until(&mut || waits_for_a_lock(pid.unwrap()));
 
     starter.kill().unwrap();
     starter.wait().unwrap();
@@ -841,6 +853,7 @@ async fn a_build_keeps_4_gib_free_unless_the_caller_says_otherwise() {
     let directory = tempfile::tempdir().unwrap();
     let mut request = request(directory.path());
     let found = nix::sys::statvfs::statvfs(directory.path()).unwrap();
+    // The counts are narrower than `u64` on some targets.
     #[allow(clippy::useless_conversion)]
     let free = u64::from(found.blocks_available()) * u64::from(found.fragment_size());
     // The merged file alone fits, with 2 GiB to spare.
@@ -927,7 +940,7 @@ async fn a_request_over_4_mib_is_refused_for_good() {
 async fn a_slow_helper_that_goes_on_is_not_ended_by_the_stall_limit() {
     let directory = tempfile::tempdir().unwrap();
     let request = request(directory.path());
-    let slow = helper("child_that_goes_on_steadily").with_stall_limit(Duration::from_secs(1));
+    let slow = helper("child_that_goes_on_steadily").with_stall_limit(Duration::from_millis(600));
 
     let outcome = slow.build(&request).await;
 
@@ -960,4 +973,194 @@ async fn a_build_whose_filesystem_runs_out_of_room_is_ended_as_no_room() {
     assert!(!directory.path().join(&request.file).exists());
     let temporary = merged_temporary_name(&request.file);
     assert!(!directory.path().join(temporary).exists());
+}
+
+/// Ends the helpers of `end` while a build of `built` waits for the lock, and
+/// gives the process of its helper, which must be reaped by then.
+async fn ended_through(locked: &mut Locked, built: &Path, end: &Path, between: impl FnOnce()) {
+    locked.request.directory = built.to_owned();
+    let waiting = helper("child_that_merges");
+    let mut build = Box::pin(waiting.build(&locked.request));
+    let pid = started(&mut build, built).await;
+    between();
+
+    let ended = async {
+        end_helper(end).await;
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    };
+    let both = async { tokio::join!(ended, &mut build) };
+    let ((), outcome) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the helper is ended");
+
+    let BuildOutcome::Failed { reason } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(reason, ENDED);
+}
+
+/// The reason of a build that must be refused without a helper.
+async fn refused_at(mut request: BuildRequest, directory: &Path) -> String {
+    request.directory = directory.to_owned();
+    // A start of this program would be answered otherwise.
+    match absent().build(&request).await {
+        BuildOutcome::Failed { reason } => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_link_and_the_folder_it_names_are_one_folder_for_an_end() {
+    for built_through_the_link in [true, false] {
+        let mut locked = Locked::new();
+        let folder = locked.directory.path().to_owned();
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("volume");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        let (built, other) = if built_through_the_link {
+            (&link, &folder)
+        } else {
+            (&folder, &link)
+        };
+
+        ended_through(&mut locked, built, other, || {}).await;
+
+        assert_eq!(refused_at(locked.request.clone(), built).await, ENDED);
+        assert_eq!(refused_at(locked.request.clone(), other).await, ENDED);
+        open_helper(built).await;
+        drop(locked.lock);
+        locked.request.directory.clone_from(other);
+        assert_built(&helper("child_that_merges").build(&locked.request).await);
+    }
+}
+
+/// The path of a running helper no longer resolves: its link is removed, or
+/// names another folder by now.
+#[tokio::test]
+async fn an_end_by_the_path_of_a_helper_ends_it_after_its_link_changed() {
+    for other_folder in [None, Some(tempfile::tempdir().unwrap())] {
+        let mut locked = Locked::new();
+        let folder = locked.directory.path().to_owned();
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("volume");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+
+        ended_through(&mut locked, &link, &link, || {
+            fs::remove_file(&link).unwrap();
+            if let Some(other) = &other_folder {
+                std::os::unix::fs::symlink(other.path(), &link).unwrap();
+            }
+        })
+        .await;
+
+        // A path that is gone is refused before the gate is asked.
+        if other_folder.is_some() {
+            assert_eq!(refused_at(locked.request.clone(), &link).await, ENDED);
+        }
+        tokio::time::timeout(Duration::from_secs(10), open_helper(&link))
+            .await
+            .expect("every helper is reaped");
+        // Neither the folder nor what the path names now stays ended.
+        for directory in [&folder, &link] {
+            let reason = refused_at(locked.request.clone(), directory).await;
+            assert_ne!(reason, ENDED, "{}", directory.display());
+        }
+    }
+}
+
+/// The folder is not there at the end, and its path goes through a link, so
+/// what it resolves to later is another spelling.
+#[tokio::test]
+async fn an_end_of_a_folder_that_is_not_there_holds_once_it_is() {
+    let parent = tempfile::tempdir().unwrap();
+    let mut request = request(parent.path());
+    let (real, link) = (parent.path().join("real"), parent.path().join("link"));
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let spelled = link.join("volume");
+
+    end_helper(&spelled).await;
+    fs::create_dir(&spelled).unwrap();
+
+    assert_eq!(refused_at(request.clone(), &spelled).await, ENDED);
+    open_helper(&spelled).await;
+    request.directory = spelled;
+    assert_ne!(refused_at(request.clone(), &request.directory).await, ENDED);
+}
+
+/// Whether there is a gate for the folder `directory`.
+fn has_gate(directory: &Path) -> bool {
+    super::gates().contains_key(&directory.canonicalize().unwrap())
+}
+
+#[tokio::test]
+async fn a_folder_keeps_a_gate_only_while_it_has_a_helper_or_is_ended() {
+    let locked = Locked::new();
+    let directory = locked.directory.path();
+    let waiting = helper("child_that_merges");
+    let mut build = Box::pin(waiting.build(&locked.request));
+    started(&mut build, directory).await;
+    assert!(has_gate(directory));
+
+    drop(locked.lock);
+    assert_built(&build.await);
+    assert!(!has_gate(directory), "after a build");
+
+    let outcome = absent().build(&locked.request).await;
+    assert!(
+        matches!(outcome, BuildOutcome::Failed { .. }),
+        "{outcome:?}"
+    );
+    assert!(!has_gate(directory), "after a start that failed");
+
+    end_helper(directory).await;
+    assert!(has_gate(directory), "while ended");
+    open_helper(directory).await;
+    assert!(!has_gate(directory), "after an open");
+}
+
+/// The place of a dropped build at the gate is free before its helper is
+/// killed. The runtime of the first build is not driven after the drop, so its
+/// helper stays for as long as the test says.
+#[test]
+fn no_helper_starts_while_one_of_a_dropped_build_is_not_reaped() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (first, second) = (runtime(), runtime());
+    let (dropped, next) = (Locked::new(), Locked::new());
+    drop(next.lock);
+    let other = Locked::new();
+    drop(other.lock);
+    let waiting = helper("child_that_merges");
+    let mut build = Box::pin(waiting.build(&dropped.request));
+    let pid = first.block_on(started(&mut build, dropped.directory.path()));
+    // A helper that runs for a build that is waited for holds up no other.
+    let beside = second.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), waiting.build(&other.request)).await
+    });
+    assert_built(&beside.expect("a second helper runs"));
+    drop(build);
+
+    let mut after = Box::pin(waiting.build(&next.request));
+    let early = second
+        .block_on(async { tokio::time::timeout(Duration::from_millis(600), &mut after).await });
+    assert!(!has_ended(pid));
+    assert!(early.is_err(), "a second helper ran: {early:?}");
+    assert!(!next.directory.path().join(&next.request.file).exists());
+
+    let outcome = std::thread::scope(|scope| {
+        let after = scope.spawn(|| second.block_on(after));
+        first.block_on(async {
+            while !after.is_finished() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        after.join().unwrap()
+    });
+    assert_built(&outcome);
+    assert!(has_ended(pid));
 }

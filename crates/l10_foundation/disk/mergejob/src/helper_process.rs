@@ -2,7 +2,7 @@
 //! and what the process does first, [`confine_helper`]. See "The helper
 //! process" in `README.md`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
@@ -11,7 +11,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use nix::sys::statvfs::statvfs;
@@ -112,9 +112,14 @@ impl Default for Room {
     }
 }
 
-/// The helpers of one volume directory.
+/// The helpers of one volume directory. It is kept while a helper of it runs
+/// or it is closed.
 #[derive(Default)]
 struct Gate {
+    /// The paths that a helper was started or ended with. A link may name
+    /// another folder later, and a folder may be gone, so such a path is not
+    /// always resolved to this folder again.
+    names: BTreeSet<PathBuf>,
     /// No helper starts.
     closed: bool,
     /// Tells the helpers that run to end. Each holds a receiver until its
@@ -122,56 +127,133 @@ struct Gate {
     end: watch::Sender<bool>,
 }
 
+/// The gates by [`directory_key`].
 fn gates() -> MutexGuard<'static, HashMap<PathBuf, Gate>> {
     static GATES: LazyLock<Mutex<HashMap<PathBuf, Gate>>> = LazyLock::new(Mutex::default);
     GATES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// One name for a folder, however its path is spelled; the path itself when it
+/// cannot be resolved. Not to be called with the gates held: the filesystem can
+/// be slow.
+fn directory_key(directory: &Path) -> PathBuf {
+    std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_owned())
+}
+
 /// Kills every helper of `directory` and returns once each is reaped. None
-/// starts there until [`open_helper`].
+/// starts there until [`open_helper`]. The folder is known by what the path
+/// resolves to, and by the path itself where a helper was started with it.
 pub async fn end_helper(directory: &Path) {
-    let end = {
+    let key = directory_key(directory);
+    let ends: Vec<_> = {
         let mut gates = gates();
-        let gate = gates.entry(directory.to_owned()).or_default();
-        gate.closed = true;
-        gate.end.send_replace(true);
-        gate.end.clone()
+        let gate = gates.entry(key.clone()).or_default();
+        gate.names.insert(directory.to_owned());
+        gates
+            .iter_mut()
+            .filter(|(at, gate)| **at == key || gate.names.contains(directory))
+            .map(|(_, gate)| {
+                gate.closed = true;
+                gate.end.send_replace(true);
+                gate.end.clone()
+            })
+            .collect()
     };
-    end.closed().await;
+    for end in ends {
+        end.closed().await;
+    }
 }
 
 /// Lets helpers of `directory` start again. When an [`end_helper`] is under
 /// way, it first waits until every helper is reaped: an end that was asked for
 /// is not taken back before its helper has seen it.
 pub async fn open_helper(directory: &Path) {
+    let key = directory_key(directory);
     loop {
         let end = {
             let mut gates = gates();
-            let Some(gate) = gates.get_mut(directory) else {
-                return;
+            let ended = |at: &PathBuf, gate: &Gate| {
+                gate.closed && (*at == key || gate.names.contains(directory))
             };
-            // An open gate is kept: a helper that runs holds a receiver of it,
-            // and a later [`end_helper`] must end that one and wait too.
-            if !*gate.end.borrow() {
-                return;
-            }
-            // Every helper of the end is reaped. The next ones get a channel
-            // of their own: an end that has yet to run again would otherwise
-            // wait for them too.
-            if gate.end.receiver_count() == 0 {
-                *gate = Gate::default();
-                return;
-            }
-            gate.end.clone()
+            // Every helper of such an end is reaped. The next ones get a
+            // channel of their own: an end that has yet to run again would
+            // otherwise wait for them too.
+            gates.retain(|at, gate| !ended(at, gate) || gate.end.receiver_count() > 0);
+            gates
+                .iter()
+                .find(|(at, gate)| ended(at, gate))
+                .map(|(_, gate)| gate.end.clone())
+        };
+        let Some(end) = end else {
+            return;
         };
         end.closed().await;
+    }
+}
+
+/// Lets a helper of `directory` start, unless it is ended. The helper holds the
+/// receiver until it is reaped.
+fn enter_gate(directory: &Path) -> Option<watch::Receiver<bool>> {
+    let key = directory_key(directory);
+    let mut gates = gates();
+    // The gate under the path itself too: an end of a folder that was not
+    // there is kept so.
+    let closed = [key.as_path(), directory]
+        .iter()
+        .any(|at| gates.get(*at).is_some_and(|gate| gate.closed));
+    if closed {
+        return None;
+    }
+    let gate = gates.entry(key).or_default();
+    gate.names.insert(directory.to_owned());
+    Some(gate.end.subscribe())
+}
+
+/// Forgets the open gates that no helper holds.
+fn retire_gates() {
+    gates().retain(|_, gate| gate.closed || gate.end.receiver_count() > 0);
+}
+
+/// A helper whose process is not reaped yet.
+struct Unreaped {
+    /// Gone once nobody waits for the build.
+    waiter: Weak<()>,
+    /// Its sender is dropped once the process is reaped.
+    reaped: watch::Receiver<()>,
+}
+
+fn unreaped() -> MutexGuard<'static, Vec<Unreaped>> {
+    static UNREAPED: Mutex<Vec<Unreaped>> = Mutex::new(Vec::new());
+    UNREAPED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits until no helper of a dropped build is left. Such a build has freed its
+/// place at the gate while its process may still run, so a helper that starts
+/// then would be one more than the gate lets run.
+async fn reaped_the_dropped() {
+    loop {
+        let dropped = {
+            let mut unreaped = unreaped();
+            unreaped.retain(|helper| helper.reaped.has_changed().is_ok());
+            unreaped
+                .iter()
+                .find(|helper| helper.waiter.strong_count() == 0)
+                .map(|helper| helper.reaped.clone())
+        };
+        let Some(mut reaped) = dropped else {
+            return;
+        };
+        // Nothing is sent: it ends when the sender is dropped.
+        let _ = reaped.changed().await;
     }
 }
 
 /// Builds in a new process: `program args.. merge-layers`, which is to call
 /// [`confine_helper`] before it reads the request. It starts with `env` and
 /// nothing else of this process's environment. Its stderr goes to the log.
-/// Dropping the future, or [`end_helper`], kills it and reaps it.
+/// Dropping the future, or [`end_helper`], kills it and reaps it. While a
+/// helper of a dropped future is not reaped, no other one starts in this
+/// process.
 #[derive(Clone)]
 pub struct HelperProcess {
     program: PathBuf,
@@ -295,12 +377,8 @@ impl HelperProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let ends = {
-            let mut gates = gates();
-            let gate = gates.entry(request.directory.clone()).or_default();
-            (!gate.closed).then(|| gate.end.subscribe())
-        };
-        let Some(ends) = ends else {
+        reaped_the_dropped().await;
+        let Some(ends) = enter_gate(&request.directory) else {
             return Ok(BuildOutcome::Failed {
                 reason: ENDED.to_owned(),
             });
@@ -309,7 +387,17 @@ impl HelperProcess {
         // nobody waits for the build any more.
         let (answer, answered) = oneshot::channel();
         let (helper, request) = (self.clone(), request.clone());
-        tokio::spawn(async move { helper.watch(command, input, request, ends, answer).await });
+        // Dropped with this future, and so before the act frees its place.
+        let waiter = Arc::new(());
+        let (reaped, seen) = watch::channel(());
+        unreaped().push(Unreaped {
+            waiter: Arc::downgrade(&waiter),
+            reaped: seen,
+        });
+        tokio::spawn(async move {
+            let _reaped = reaped;
+            helper.watch(command, input, request, ends, answer).await;
+        });
         answered
             .await
             .map_err(|_| io::Error::other("the task of the helper is gone"))?
@@ -339,6 +427,7 @@ impl HelperProcess {
         };
         // Before the answer: a caller that has it may count the helper as gone.
         drop(ends);
+        retire_gates();
         let _ = answer.send(outcome);
     }
 
@@ -438,6 +527,8 @@ fn remove_temporary(request: &BuildRequest) {
 /// The blocks that a process without privilege may take.
 fn free_bytes(directory: &Path) -> io::Result<u64> {
     let found = statvfs(directory)?;
+    // The counts are `u64` on x86-64 Linux, and narrower on some targets, so
+    // the conversion that clippy calls useless here is needed there.
     #[allow(clippy::useless_conversion)]
     Ok(u64::from(found.blocks_available()).saturating_mul(u64::from(found.fragment_size())))
 }
@@ -627,10 +718,10 @@ fn outcome(status: ExitStatus, answer: &[u8], said: &Said) -> BuildOutcome {
 }
 
 /// The first thing that the helper process does, before it reads the request.
-/// The process then ends with the one that started it, the host kills it first
-/// when memory is short, its data memory is limited, and it holds the lock of
-/// the volume directory for as long as it lives. It waits for that lock, so it
-/// does not work beside an older helper of the directory.
+/// The process then ends with the one that started it, it asks the host to kill
+/// it first when memory is short, its data memory is limited, and it holds the
+/// lock of the volume directory for as long as it lives. It waits for that
+/// lock, so it does not work beside an older helper of the directory.
 ///
 /// An `Err` says why it could not; the process must then end as failed, with
 /// nothing built. The caller must not lock the directory itself.

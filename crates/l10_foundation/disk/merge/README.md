@@ -32,6 +32,8 @@ There are two starts. The count comes first: a list of more than `start_above` l
 - R5. If no run of 2 or more layers exists, there is no run.
 - R6. When `mappings` is set and all mappings of a list of `start_above` layers or fewer sum to more than `mappings.start_above`, the size rule is off. The run with the most mappings wins, then the run with more layers, then the newer run.
 
+`decide` adds one rule, as `pick_run` does not know the ids: no run has as its newest layer one that already answers to 15 other ids. The merged layer answers to that layer's id and to each of those, and a layer file holds at most 15. Such a layer can still be in a run below its newest layer.
+
 A list of more than 255 layers, an id that is in the list twice, mappings that sum past a `u64`, and bad settings are errors.
 
 ### A run that gains too little

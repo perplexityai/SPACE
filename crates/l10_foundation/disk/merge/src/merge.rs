@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use pplx_space_disk_engine::lsmt_file::MAX_STAND_INS;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -18,7 +19,7 @@ use crate::job::{
     self, Built, JOB_FILE, JOB_TEMPORARY_FILE, Job, Stage, State, merged_file_name,
     merged_temporary_name,
 };
-use crate::pick::{Layer, PickError, Settings, pick_run};
+use crate::pick::{Layer, PickError, Settings, pick_run_where};
 use crate::ports::{
     BuildOutcome, BuildRequest, LayerIds, LeastGain, RegisterOutcome, RegistryOutcome, SourceLayer,
     UploadOutcome, UploadRequest,
@@ -956,7 +957,13 @@ impl VolumeMerge {
         }
         check_sources(list)?;
         let mut layers: Vec<Layer> = list.iter().map(Layer::from).collect();
-        let Some(run) = pick_run(&layers, &self.config.pick)? else {
+        // The merged layer answers to the newest layer of its run and to every
+        // id of that one.
+        let room = |newest: usize| {
+            list.get(newest)
+                .is_some_and(|layer| layer.stands_for.len() < MAX_STAND_INS)
+        };
+        let Some(run) = pick_run_where(&layers, &self.config.pick, room)? else {
             // Would the pick find a run if every layer had its proof?
             let unproven: Vec<Uuid> = layers
                 .iter()
@@ -966,7 +973,7 @@ impl VolumeMerge {
             for layer in &mut layers {
                 layer.unproven = false;
             }
-            let stopped: Vec<Uuid> = pick_run(&layers, &self.config.pick)?
+            let stopped: Vec<Uuid> = pick_run_where(&layers, &self.config.pick, room)?
                 .map(|run| run.ids)
                 .unwrap_or_default()
                 .into_iter()

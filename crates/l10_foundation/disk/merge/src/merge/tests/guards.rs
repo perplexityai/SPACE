@@ -16,6 +16,7 @@ use crate::{
     ActKind, BuildOutcome, BuildRequest, Committed, Decision, Discarded, Error, Helper, HelperGate,
     JOB_FILE, Stage, VolumeMerge, discard, merged_file_name, merged_temporary_name,
 };
+use pplx_space_disk_engine::lsmt_file::{MAX_STAND_INS, StandIns};
 
 const SOURCE: &[u8] = b"a source layer";
 
@@ -271,4 +272,45 @@ async fn an_offer_given_back_that_had_landed_is_adopted_at_the_next_decide() {
     assert_eq!(format!("{got:?}"), format!("Ok(Adopted({merged}))"));
     assert_eq!(v.merge().job(), None);
     assert_eq!(v.files(), [merged_file_name(merged)].into());
+}
+
+/// The merged layer answers to the newest layer of its run and to every id of
+/// that one, and a layer file holds at most `MAX_STAND_INS` of them. Such a
+/// layer may still be in a run below its newest.
+#[test]
+fn no_run_ends_at_a_layer_whose_ids_fill_a_merged_layer() {
+    // The pick takes the layers 2 to 5 of the six.
+    for (full, held, run) in [
+        (4, MAX_STAND_INS - 1, 2..=5),
+        (4, MAX_STAND_INS, 2..=4),
+        (2, MAX_STAND_INS, 2..=5),
+    ] {
+        let context = format!("layer {} answers to {held} more", full + 1);
+        let mut v = Volume::new(six());
+        v.list[full].stands_for = (0..held as u128).map(|n| id(100 + n)).collect();
+
+        let act = v.decide().unwrap();
+
+        let ActKind::Build(request) = act.kind() else {
+            panic!("{:?}", act.kind());
+        };
+        let picked: Vec<_> = request.run.iter().map(|layer| layer.id).collect();
+        assert_eq!(picked, run.map(id).collect::<Vec<_>>(), "{context}");
+        let ids = StandIns::new(&request.stands_for);
+        assert!(ids.is_ok(), "{context}: {ids:?}");
+    }
+}
+
+/// The proof of a layer is no reason to have no run, when the only run that
+/// would take it ends at a layer whose ids fill a merged layer.
+#[test]
+fn a_run_that_cannot_end_at_a_layer_is_not_reported_as_unproven() {
+    let mut v = Volume::new(six());
+    v.list[1].digest = None;
+    v.list[2].stands_for = (0..MAX_STAND_INS as u128).map(|n| id(100 + n)).collect();
+    v.list[3].holds_point = true;
+
+    let got = v.decision();
+
+    assert!(matches!(got, Decision::NoRun), "{got:?}");
 }
