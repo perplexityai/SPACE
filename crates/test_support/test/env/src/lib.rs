@@ -125,9 +125,11 @@ fn run_test(name: &str, vars: &[(&str, Option<&OsStr>)]) {
     );
 }
 
-/// Policy for `root_or_skip`. Unset, empty or `0` permits local skips without
-/// root. `1` requires root. `unprivileged` forbids reaching a root-only test,
-/// even as uid 0 in an ordinary container without the required capabilities.
+/// Policy for `root_or_skip` and `unprivileged_or_skip`. Unset, empty or `0`
+/// permits local skips. `1` requires root for root-only tests. `unprivileged`
+/// forbids reaching a root-only test, even as uid 0 in an ordinary container
+/// without the required capabilities, and forbids skipping a test that needs a
+/// non-root user.
 pub const REQUIRE_TEST_PRIVILEGE: &str = "SPACE_CI_REQUIRE_TEST_PRIVILEGE";
 
 /// Check [`REQUIRE_TEST_PRIVILEGE`] before trusting the effective uid.
@@ -167,14 +169,29 @@ fn check_root(requirement: &str, root: bool, policy: Option<&OsStr>) -> bool {
 /// Whether a test that needs an ordinary user can run: root bypasses
 /// permission checks, so a test of what an unprivileged caller is refused
 /// passes as root without testing anything. Returns true when not root, and
-/// otherwise reports the skip on stderr and returns false. CI runs such tests
-/// in its unprivileged step. Return from the test when this returns false.
+/// otherwise reports the skip on stderr and returns false. As root in the
+/// `unprivileged` partition it panics instead: nothing else would run the test
+/// there. Return from the test when this returns false.
 #[cfg(unix)]
 #[must_use = "return from the test when this returns false"]
 pub fn unprivileged_or_skip(requirement: &str) -> bool {
-    if !nix::unistd::geteuid().is_root() {
+    check_unprivileged(
+        requirement,
+        nix::unistd::geteuid().is_root(),
+        std::env::var_os(REQUIRE_TEST_PRIVILEGE).as_deref(),
+    )
+}
+
+#[cfg(unix)]
+fn check_unprivileged(requirement: &str, root: bool, policy: Option<&OsStr>) -> bool {
+    if !root {
         return true;
     }
+    assert!(
+        policy != Some(OsStr::new("unprivileged")),
+        "requires unprivileged user to {requirement}, but runs as root in the unprivileged \
+         partition: run this test target as a non-root user"
+    );
     eprintln!("SKIPPED: requires a non-root user to {requirement}");
     false
 }

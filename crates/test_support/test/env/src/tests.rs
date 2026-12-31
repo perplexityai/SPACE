@@ -22,6 +22,21 @@ fn unlisted_root_test_fails_even_as_container_root() {
     assert!(panic_message(&failure).contains("requires root to mount a fixture"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_root_run_of_the_unprivileged_partition_cannot_skip() {
+    let unprivileged = Some(OsStr::new("unprivileged"));
+    let failure =
+        std::panic::catch_unwind(|| check_unprivileged("be refused a file", true, unprivileged))
+            .unwrap_err();
+    assert!(panic_message(&failure).contains("requires unprivileged user to be refused a file"));
+    assert!(check_unprivileged("be refused a file", false, unprivileged));
+    // Privileged targets run their whole binary as root and skip these.
+    for policy in [None, Some(OsStr::new("1"))] {
+        assert!(!check_unprivileged("be refused a file", true, policy));
+    }
+}
+
 #[test]
 fn configuration_values_are_owned_and_preserve_non_unicode() {
     let mut first = TestEnv::default();

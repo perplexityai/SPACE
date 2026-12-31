@@ -133,6 +133,8 @@ space_rust_test(
     crate_name = "pplx_space_ublk_transport",
     crate_root = "src/lib.rs",
     edition = "2024",
+    # Tests of what a non-root user is refused cannot run as the image's root.
+    exec_properties = {"test.dockerUser": "buildbuddy"},
     visibility = ["//crates/l10_foundation/ublk/transport:__pkg__"],
     deps = [
         "//crates/l10_foundation/ublk/uapi:lib",

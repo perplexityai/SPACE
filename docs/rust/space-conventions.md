@@ -490,7 +490,9 @@ privilege only for an incidental step should lose that step instead.
 A test of what an unprivileged caller is refused has the opposite need, since
 root bypasses permission checks: call
 `pplx_space_test_env::unprivileged_or_skip(...)` and return when it returns
-false, so a root run prints a SKIPPED line instead of passing silently. A
+false, so a root run prints a SKIPPED line instead of passing silently. In
+the ordinary partition it panics as root, so give the target a non-root user
+(`exec_properties = {"test.dockerUser": "buildbuddy"}`). A
 privileged target runs as root, where such a test prints SKIPPED, and its
 `nonroot_<name>` companion runs it as a non-root user. `/tmp` may be a tmpfs,
 which buffers O_DIRECT without checking alignment. A test whose meaning depends on the filesystem enforcing

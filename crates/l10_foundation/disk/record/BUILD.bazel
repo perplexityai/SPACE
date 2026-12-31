@@ -52,6 +52,8 @@ space_rust_test(
     crate_name = "pplx_space_disk_record",
     crate_root = "src/lib.rs",
     edition = "2024",
+    # Tests of what a non-root user is refused cannot run as the image's root.
+    exec_properties = {"test.dockerUser": "buildbuddy"},
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/atomic/file:lib",
