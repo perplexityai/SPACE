@@ -254,8 +254,8 @@ pub fn admit_guest_config(
     config: &GuestConfigV1,
     environment: GuestConfigEnvironment<'_>,
 ) -> Result<(), GuestConfigAdmissionError> {
-    if let Some(profile) = &config.confinement {
-        if !profile.is_valid() {
+    if config.has_confinement() {
+        if !config.valid_confinement() {
             return Err(GuestConfigAdmissionError::InvalidConfinement);
         }
         if environment.isolation != IsolationClass::HardwareVm

@@ -573,8 +573,9 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         }))
         .await;
     assert!(matches!(pending, Err(e) if e.code() == tonic::Code::FailedPrecondition));
-    let install =
-        |profile, generation| service.install_confinement(profile, generation, "guest".into());
+    let install = |profile, generation| {
+        service.install_confinement(profile, None, generation, "guest".into())
+    };
     if expected == ConfinementLevel::RpcOnly {
         assert_eq!(
             install(ConfinementProfile::default(), 7)
@@ -600,7 +601,9 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         tonic::Code::FailedPrecondition
     );
     let ack = service.confinement_ack().unwrap();
-    wire(&limits).verify_ack(Some(&ack), 7, "guest").unwrap();
+    wire(&limits)
+        .verify_ack(None, Some(&ack), 7, "guest")
+        .unwrap();
     assert_eq!(
         service.confinement_state(),
         ConfinementState::Active(expected)

@@ -632,11 +632,12 @@ impl Meta for MockBridgeGuest {
                     .config
                     .as_ref()
                     .and_then(|config| config.confinement.as_ref())
-                    .map(|_| {
+                    .map(|profile| {
                         use pplx_space_spaced_guest_protocol::proto::operations::{
                             ConfinementAck, ConfinementLevel,
                         };
                         ConfinementAck {
+                            profile_digest: profile.profile_digest(None).unwrap(),
                             generation: request.get_ref().generation,
                             service_generation: "mock-gen".into(),
                             level: ConfinementLevel::RpcOnly as i32,

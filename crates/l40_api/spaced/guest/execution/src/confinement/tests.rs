@@ -51,20 +51,32 @@ async fn only_the_selected_child_gets_execute() {
         CancellationToken::new(),
         ExecutionServiceConfig {
             default_operation_user: user.clone(),
-            worker_executable: Some(pin.clone()),
+            worker_executable: Some(pin),
             confinement: ConfinementMode::HostManaged,
             ..Default::default()
         },
     )
     .unwrap();
-    service
-        .install_confinement(
-            ConfinementProfile {
-                read_only: vec![path.display().to_string()],
-                ..Default::default()
-            },
+    let normal = ConfinementProfile {
+        read_only: vec![path.display().to_string()],
+        ..Default::default()
+    };
+    let maximum = ConfinementProfile {
+        execute: vec![path.display().to_string()],
+        ..normal.clone()
+    };
+    let install =
+        |profile, ceiling| service.install_confinement(profile, Some(ceiling), 1, "fixture".into());
+    install(maximum.clone(), normal.clone()).unwrap_err();
+    assert_eq!(service.confinement_state(), ConfinementState::Pending);
+    install(normal.clone(), maximum.clone()).unwrap();
+    install(normal.clone(), normal.clone()).unwrap_err();
+    normal
+        .verify_ack(
+            Some(&maximum),
+            service.confinement_ack().as_ref(),
             1,
-            "fixture".into(),
+            "fixture",
         )
         .unwrap();
     let ordinary = |key: &'static str| {
@@ -120,16 +132,10 @@ async fn only_the_selected_child_gets_execute() {
             .matching_decision(Action::Execute, &path),
         Ok(None)
     );
-    let maximum = [Anchor {
-        file: std::fs::File::open(pin.path()).unwrap(),
-        path: program.clone(),
-        target: Target::Exact,
-        rights: READ | EXECUTE,
-    }];
     let mut profile = Confinement::from(active.profile.clone());
     profile.execute.push(program.clone());
     let rules = profile
-        .compile_from(user.clone(), Source::Wire(&maximum))
+        .compile_from(user.clone(), Source::Wire(&active.anchors))
         .unwrap();
     let mut request = Request::new(StartRequest {
         command: vec![

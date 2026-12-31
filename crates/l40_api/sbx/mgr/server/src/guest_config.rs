@@ -70,7 +70,7 @@ fn managed_profile(config: &GuestConfigV1) -> Result<Option<ConfinementProfile>,
     let Some(profile) = &config.confinement else {
         return Ok(None);
     };
-    if !profile.is_valid()
+    if !config.valid_confinement()
         || config.privilege_elevation() != Some(PrivilegeElevation::Disabled)
         || config.ssh() != Some(pplx_space_guest_config::SshAccessPolicy::disabled())
     {
@@ -78,13 +78,17 @@ fn managed_profile(config: &GuestConfigV1) -> Result<Option<ConfinementProfile>,
             "invalid confined guest configuration",
         ));
     }
-    Ok(Some(ConfinementProfile {
+    Ok(Some(wire_profile(profile)))
+}
+
+fn wire_profile(profile: &pplx_space_guest_config::SandboxConfinement) -> ConfinementProfile {
+    ConfinementProfile {
         read_only: profile.read_only.clone(),
         read_write: profile.read_write.clone(),
         execute: profile.execute.clone(),
         execute_roots: profile.execute_roots.clone(),
         allow_rpc_only: ConfinementLevel::RpcOnly.satisfies(profile.minimum_level),
-    }))
+    }
 }
 
 pub(crate) fn validate_transition(
@@ -92,6 +96,11 @@ pub(crate) fn validate_transition(
     config: &GuestConfigV1,
     generation: u64,
 ) -> Result<(), tonic::Status> {
+    if config.maximum_confinement.is_some() && config.confinement.is_none() {
+        return Err(tonic::Status::invalid_argument(
+            "maximum requires a normal profile",
+        ));
+    }
     if config.confinement.is_some() {
         if generation == 0 {
             return Err(tonic::Status::invalid_argument(
@@ -104,7 +113,9 @@ pub(crate) fn validate_transition(
         let old: GuestConfigV1 = serde_json::from_str(previous).map_err(|_| {
             tonic::Status::failed_precondition("invalid stored guest configuration")
         })?;
-        if old.confinement != config.confinement {
+        if old.confinement != config.confinement
+            || old.maximum_confinement != config.maximum_confinement
+        {
             return Err(tonic::Status::failed_precondition(
                 "sandbox confinement is immutable",
             ));
@@ -282,7 +293,11 @@ pub(crate) async fn install_confinement(
         .ok_or_else(|| tonic::Status::invalid_argument("missing confinement profile"))?;
     let ack = tokio::time::timeout(
         GUEST_CONFIG_RPC_TIMEOUT,
-        client.configure_confined_guest(profile, PROFILE_REVISION),
+        client.configure_confined_guest(
+            profile,
+            config.maximum_confinement.as_ref().map(wire_profile),
+            PROFILE_REVISION,
+        ),
     )
     .await
     .map_err(|_| tonic::Status::deadline_exceeded("guest confinement timed out"))??;
@@ -600,6 +615,14 @@ mod tests {
             .for_create_at(std::time::SystemTime::UNIX_EPOCH.into())
         };
         let best_effort = config(ConfinementLevel::RpcOnly);
+        let mut split = config(ConfinementLevel::ProcessTree);
+        split.maximum_confinement = split.confinement.clone();
+        split.confinement.as_mut().unwrap().execute.clear();
+        let stored = serde_json::to_string(&split).unwrap();
+        validate_transition(Some(&stored), &split, 5).unwrap();
+        assert!(managed_profile(&split).unwrap().unwrap().execute.is_empty());
+        split.maximum_confinement = None;
+        validate_transition(Some(&stored), &split, 5).unwrap_err();
         let wire = managed_profile(&best_effort).unwrap().unwrap();
         assert!(wire.allow_rpc_only);
         assert_eq!(wire.execute, ["/bin/tool"]);

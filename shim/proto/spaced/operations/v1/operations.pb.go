@@ -4244,8 +4244,11 @@ type ConfinementAck struct {
 	Generation        uint64                 `protobuf:"varint,1,opt,name=generation,proto3" json:"generation,omitempty"`
 	ServiceGeneration string                 `protobuf:"bytes,2,opt,name=service_generation,json=serviceGeneration,proto3" json:"service_generation,omitempty"`
 	Level             ConfinementLevel       `protobuf:"varint,3,opt,name=level,proto3,enum=space.spaced.operations.v1.ConfinementLevel" json:"level,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// SHA-256 of the normal profile encoding followed by the maximum if set.
+	// Prefix each encoding with its uint64 big-endian length.
+	ProfileDigest []byte `protobuf:"bytes,4,opt,name=profile_digest,json=profileDigest,proto3" json:"profile_digest,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ConfinementAck) Reset() {
@@ -4297,6 +4300,13 @@ func (x *ConfinementAck) GetLevel() ConfinementLevel {
 		return x.Level
 	}
 	return ConfinementLevel_CONFINEMENT_LEVEL_UNSPECIFIED
+}
+
+func (x *ConfinementAck) GetProfileDigest() []byte {
+	if x != nil {
+		return x.ProfileDigest
+	}
+	return nil
 }
 
 type LaunchConfinement struct {
@@ -4684,13 +4694,14 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"read_write\x18\x02 \x03(\tR\treadWrite\x12\x18\n" +
 	"\aexecute\x18\x03 \x03(\tR\aexecute\x12$\n" +
 	"\x0eallow_rpc_only\x18\x04 \x01(\bR\fallowRpcOnly\x12#\n" +
-	"\rexecute_roots\x18\x05 \x03(\tR\fexecuteRoots\"\xa3\x01\n" +
+	"\rexecute_roots\x18\x05 \x03(\tR\fexecuteRoots\"\xca\x01\n" +
 	"\x0eConfinementAck\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x01 \x01(\x04R\n" +
 	"generation\x12-\n" +
 	"\x12service_generation\x18\x02 \x01(\tR\x11serviceGeneration\x12B\n" +
-	"\x05level\x18\x03 \x01(\x0e2,.space.spaced.operations.v1.ConfinementLevelR\x05level\"\xa3\x01\n" +
+	"\x05level\x18\x03 \x01(\x0e2,.space.spaced.operations.v1.ConfinementLevelR\x05level\x12%\n" +
+	"\x0eprofile_digest\x18\x04 \x01(\fR\rprofileDigest\"\xa3\x01\n" +
 	"\x11LaunchConfinement\x12F\n" +
 	"\bexpected\x18\x01 \x01(\v2*.space.spaced.operations.v1.ConfinementAckR\bexpected\x12F\n" +
 	"\x06limits\x18\x02 \x01(\v2..space.spaced.operations.v1.ConfinementProfileR\x06limits*~\n" +

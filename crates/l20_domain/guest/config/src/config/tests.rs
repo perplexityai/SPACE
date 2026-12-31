@@ -531,20 +531,23 @@ fn stored_ssh_setting_that_cannot_be_read_is_disabled_and_keeps_the_rest() {
 #[test]
 fn stored_unknown_confinement_survives_access_edits_but_is_not_a_request() {
     use serde_json::json;
-    for profile in [json!("legacy"), json!({"read_only":["/bin"],"future":true})] {
-        let document = json!({"confinement":profile,"template_revision":7,
+    let unknown = json!({"read_only":["/bin"],"future":true});
+    for (key, profile) in [
+        ("confinement", json!("invalid")),
+        ("confinement", unknown.clone()),
+        ("maximum_confinement", unknown),
+    ] {
+        let mut document = json!({"confinement":{},"template_revision":7,
             "access":{"privilege_elevation":"enabled","privilege_elevation_expires_at":"1970-01-01T00:00:00Z"}});
+        document[key] = profile.clone();
         serde_json::from_value::<GuestConfigV1>(document.clone()).unwrap_err();
         let mut stored = serde_json::from_value::<crate::StoredGuestConfigV1>(document)
             .expect("one unknown profile must not block a batch")
             .0;
         assert!(stored.has_confinement());
-        assert!(stored.confinement.is_none());
+        assert!(!stored.valid_confinement());
         assert!(stored.revoke_expired_escalations(OffsetDateTime::UNIX_EPOCH));
         assert_eq!(stored.template_revision, Some(7));
-        assert_eq!(
-            serde_json::to_value(stored).unwrap()["confinement"],
-            profile
-        );
+        assert_eq!(serde_json::to_value(stored).unwrap()[key], profile);
     }
 }

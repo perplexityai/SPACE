@@ -414,6 +414,9 @@ message ConfinementAck {
   uint64 generation = 1;
   string service_generation = 2;
   ConfinementLevel level = 3;
+  // SHA-256 of the normal profile encoding followed by the maximum if set.
+  // Prefix each encoding with its uint64 big-endian length.
+  bytes profile_digest = 4;
 }
 
 message LaunchConfinement {

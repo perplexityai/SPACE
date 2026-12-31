@@ -484,12 +484,18 @@ pub struct GuestConfigV1 {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub access: Option<GuestAccessConfigV1>,
-    /// Create-only sandbox ceiling. Never inherited from a template.
+    /// Ordinary sandbox authority. Never inherited from a template.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub confinement: Option<SandboxConfinement>,
+    /// Optional create-only ceiling. Omission fixes authority at the normal profile.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub maximum_confinement: Option<SandboxConfinement>,
     #[cfg(feature = "serde")]
     #[serde(
         flatten,
@@ -560,14 +566,31 @@ impl GuestConfigV1 {
     /// An unreadable stored ceiling still excludes access changes and forks.
     pub fn has_confinement(&self) -> bool {
         #[cfg(feature = "serde")]
-        if self.extra.contains_key("confinement") {
+        if self.extra.contains_key("confinement") || self.extra.contains_key("maximum_confinement")
+        {
             return true;
         }
-        self.confinement.is_some()
+        self.confinement.is_some() || self.maximum_confinement.is_some()
+    }
+
+    pub fn valid_confinement(&self) -> bool {
+        use crate::registry::ConfinementLevel::ProcessTree;
+        #[cfg(feature = "serde")]
+        if self.extra.contains_key("maximum_confinement") {
+            return false;
+        }
+        self.confinement.as_ref().is_some_and(|normal| {
+            normal.is_valid()
+                && self.maximum_confinement.as_ref().is_none_or(|maximum| {
+                    normal.minimum_level == ProcessTree
+                        && maximum.minimum_level == ProcessTree
+                        && maximum.is_valid()
+                })
+        })
     }
 
     pub fn is_empty(&self) -> bool {
-        if self.confinement.is_some() {
+        if self.has_confinement() {
             return false;
         }
         #[cfg(feature = "serde")]
@@ -799,9 +822,11 @@ impl TryFrom<serde_json::Value> for StoredGuestConfigV1 {
     type Error = serde_json::Error;
 
     fn try_from(mut document: serde_json::Value) -> Result<Self, Self::Error> {
-        let profile = document
-            .as_object_mut()
-            .and_then(|fields| fields.remove("confinement"));
+        let [normal, maximum] = ["confinement", "maximum_confinement"].map(|key| {
+            document
+                .as_object_mut()
+                .and_then(|fields| fields.remove(key))
+        });
         let mut config = if let Ok(mut config) = GuestConfigV1::deserialize(&document) {
             // Longer than the 15 digits that the store's queries accept.
             config
@@ -818,11 +843,19 @@ impl TryFrom<serde_json::Value> for StoredGuestConfigV1 {
             }
             serde_json::from_value(document)?
         };
-        if let Some(raw) = profile {
+        for (key, raw, destination) in [
+            ("confinement", normal, &mut config.confinement),
+            (
+                "maximum_confinement",
+                maximum,
+                &mut config.maximum_confinement,
+            ),
+        ] {
+            let Some(raw) = raw else { continue };
             match Option::<SandboxConfinement>::deserialize(&raw) {
-                Ok(profile) => config.confinement = profile,
+                Ok(profile) => *destination = profile,
                 Err(_) => {
-                    config.extra.insert("confinement".into(), raw);
+                    config.extra.insert(key.into(), raw);
                 }
             }
         }

@@ -111,6 +111,7 @@ impl ExecutionService {
     pub fn install_confinement(
         &self,
         profile: ConfinementProfile,
+        maximum: Option<ConfinementProfile>,
         generation: u64,
         service_generation: String,
     ) -> Result<(), Status> {
@@ -120,16 +121,24 @@ impl ExecutionService {
         if generation == 0 || service_generation.is_empty() {
             return Err(Status::invalid_argument("missing confinement generation"));
         }
-        profile.validate()?;
+        let profile_digest = profile.profile_digest(maximum.as_ref())?;
         let active = if let Some(active) = slot.get() {
             active
         } else {
             let mut anchors = Vec::new();
+            let user = self.inner.default_operation_user.clone();
+            let source = if let Some(maximum) = maximum {
+                // Only the normal subset becomes active. Resolve it against
+                // pinned objects rather than reopening names from the guest.
+                Confinement::from(maximum)
+                    .compile_from(user.clone(), Source::Install(&mut anchors))
+                    .map_err(|_| Status::failed_precondition("cannot pin confinement maximum"))?;
+                Source::Wire(&anchors)
+            } else {
+                Source::Install(&mut anchors)
+            };
             let rules = Confinement::from(profile.clone())
-                .compile_from(
-                    self.inner.default_operation_user.clone(),
-                    Source::Install(&mut anchors),
-                )
+                .compile_from(user, source)
                 .map_err(|e| {
                     Status::failed_precondition(format!("cannot install confinement: {e}"))
                 })?;
@@ -141,6 +150,7 @@ impl ExecutionService {
                 profile: profile.clone(),
                 anchors,
                 ack: ConfinementAck {
+                    profile_digest: profile_digest.clone(),
                     generation,
                     service_generation: service_generation.clone(),
                     level: level as i32,
@@ -149,6 +159,7 @@ impl ExecutionService {
             })
         };
         if active.profile != profile
+            || active.ack.profile_digest != profile_digest
             || active.ack.generation != generation
             || active.ack.service_generation != service_generation
         {
