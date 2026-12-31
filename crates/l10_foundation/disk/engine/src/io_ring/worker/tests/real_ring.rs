@@ -604,7 +604,6 @@ fn an_entry_that_a_submit_leaves_queued_is_submitted_again() {
     // SAFETY: a no-op has no address in it.
     let sent = unsafe { handle.send_io_with(Nop::new().build(), (), send_both) };
     assert!(sent.is_ok(), "{sent:?}");
-    drop(handle);
 
     assert_eq!(next_done(&rx), Vec::<u8>::new());
     assert!(rx.try_recv().is_err(), "the read has no byte yet");
@@ -613,6 +612,8 @@ fn an_entry_that_a_submit_leaves_queued_is_submitted_again() {
         Ok(Got::Done(1, byte)) => assert_eq!(byte, [7]),
         other => panic!("not one byte in the limit: {other:?}"),
     }
+    // Only now: a closed channel would wake the worker for one more submit.
+    drop(handle);
     ended_ok(thread);
 }
 
@@ -1175,10 +1176,10 @@ fn a_read_completes_while_a_local_task_keeps_yielding() {
     ended_ok(thread);
 }
 
-/// The kernel stops a submit behind an entry that it refuses, so the read
-/// is left in the queue for another submit.
+/// The kernel refuses the entry before the read, and takes the read all the
+/// same.
 #[test]
-fn a_read_behind_a_short_submit_completes_while_a_task_keeps_yielding() {
+fn a_read_behind_a_refused_entry_completes_while_a_task_keeps_yielding() {
     let (handle, thread) = worker::<Entry>();
     let zero = Arc::new(File::open("/dev/zero").expect("open /dev/zero"));
     let (bad_report, bad_rx) = reporter();
@@ -1205,6 +1206,63 @@ fn a_read_behind_a_short_submit_completes_while_a_task_keeps_yielding() {
     );
     drop(handle);
     ended_ok(thread);
+}
+
+/// The kernel takes every entry behind one that it refuses, so a burst of
+/// refused entries does not cost the cancel behind it a submit for each.
+#[test]
+fn a_cancel_behind_refused_entries_takes_no_submit_for_each() {
+    let (handle, request_rx) = channel_handle(128);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let (_ring_fd, thread) = worker_with_submit(request_rx, |uring| {
+        let submit = logged_submit(uring, 3);
+        Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            submit();
+        })
+    });
+    let (reader, writer) = pipe().expect("make a pipe");
+    let reader = Arc::new(File::from(OwnedFd::from(reader)));
+    let (report, read_rx) = reporter();
+    let sent = handle.read_at(reader, vec![0u8; 1], 0, report);
+    assert!(sent.is_ok(), "{sent:?}");
+
+    let (bad_tx, bad_rx) = channel();
+    let (report, cancel_rx) = reporter();
+    let (before_tx, before_rx) = channel();
+    let (next, counted) = (handle.clone(), calls.clone());
+    // Runs on the worker thread, so the worker finds all 65 requests queued.
+    let send_all = move |_: Completion<()>| {
+        let _test_gone = before_tx.send(counted.load(Ordering::SeqCst));
+        for _ in 0..64 {
+            let flags = io_uring::types::FsyncFlags::from_bits_retain(2);
+            let bad = Fsync::new(Fd(-1)).flags(flags).build();
+            // SAFETY: a sync has no address in it.
+            let sent = unsafe { next.send_io_with(bad, (), report_to(bad_tx.clone())) };
+            assert!(sent.is_ok(), "{sent:?}");
+        }
+        // SAFETY: a cancel of every request has no address in it.
+        let sent = unsafe { next.send_io_with(cancel_all(), (), report) };
+        assert!(sent.is_ok(), "{sent:?}");
+    };
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(Nop::new().build(), (), send_all) };
+    assert!(sent.is_ok(), "{sent:?}");
+
+    assert_canceled(&read_rx);
+    assert_eq!(cancel_rx.recv_timeout(LIMIT), Ok(Got::Done(1, ())));
+    let before = before_rx.recv_timeout(LIMIT).expect("the burst was sent");
+    let submits = calls.load(Ordering::SeqCst) - before;
+    // The worker submits after each batch of at most 32 requests.
+    assert!(submits <= 3, "{submits} submits for 65 entries");
+    for _ in 0..64 {
+        let bad = bad_rx.recv_timeout(LIMIT);
+        assert_eq!(bad, Ok(Got::Done(-libc::EINVAL, ())));
+    }
+    drop(handle);
+    ended_ok(thread);
+    drop(writer);
 }
 
 /// A cancel of every request of the ring.

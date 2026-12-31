@@ -364,6 +364,9 @@ impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
         let ring = IoUring::builder()
             .setup_coop_taskrun()
             .setup_single_issuer()
+            // An entry that the kernel refuses does not stop the submit, so
+            // the entries behind it do not wait for another one.
+            .setup_submit_all()
             .setup_cqsize(self.cqe_entries as u32)
             .build(self.sqe_entries as u32)
             .map_err(Error::kernel("create io uring"))?;
