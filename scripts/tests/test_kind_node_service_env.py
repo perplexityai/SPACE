@@ -168,9 +168,16 @@ def _render_guest_egress(allow: list[str], deny: list[str]) -> list[dict]:
         (["01.0.0.1:443"], []),
         (["10.0.0.1:0"], []),
         (["10.0.0.1:65536"], []),
+        (["10.0.0.1:443", "10.0.0.1:443"], []),
+        (["10.0.0.1:0443", "10.0.0.1:443"], []),
         ([], ["300.0.0.0/8"]),
         ([], ["10.0.0.0/0"]),
         ([], ["10.0.0.0/33"]),
+        ([], ["10.0.0.1/24"]),
+        ([], ["100.65.0.0/10"]),
+        ([], ["128.0.0.1/1"]),
+        ([], ["10.0.0.0/24", "10.0.0.0/24"]),
+        ([], ["10.0.0.0/08", "10.0.0.0/8"]),
     ],
 )
 def test_node_manager_guest_egress_out_of_range_fails_the_render(allow, deny):
@@ -181,9 +188,14 @@ def test_node_manager_guest_egress_out_of_range_fails_the_render(allow, deny):
 
 
 def test_node_manager_guest_egress_range_edges_render():
-    env = _rendered_env_values(_render_guest_egress(["10.0.0.5:65535", "10.0.0.6:1"], ["10.0.0.0/32", "100.64.0.0/10"]))
+    env = _rendered_env_values(
+        _render_guest_egress(
+            ["10.0.0.5:65535", "10.0.0.6:1"],
+            ["10.0.0.0/32", "100.64.0.0/10", "128.0.0.0/1"],
+        )
+    )
     assert env["SPACE_NODEMGR_GUEST_EGRESS_ALLOW_DESTINATIONS"] == "10.0.0.5:65535,10.0.0.6:1"
-    assert env["SPACE_NODEMGR_GUEST_EGRESS_DENY_CIDRS"] == "10.0.0.0/32,100.64.0.0/10"
+    assert env["SPACE_NODEMGR_GUEST_EGRESS_DENY_CIDRS"] == "10.0.0.0/32,100.64.0.0/10,128.0.0.0/1"
 
 
 def _rendered_env_values(manifests: list[dict]) -> dict[str, str]:
