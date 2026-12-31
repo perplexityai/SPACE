@@ -415,7 +415,7 @@ pub async fn revoke_live_session<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_as::<_, Session>(sql!(
+    let revoked = sqlx::query_as::<_, Session>(sql!(
         "UPDATE data_plane_sessions
              SET revocation_epoch = CASE WHEN $5::BOOL THEN revocation_epoch + 1 ELSE revocation_epoch END,
                  revocation_status = 'revoked',
@@ -449,8 +449,18 @@ where
     .bind(session_id)
     .bind(reason)
     .bind(advance_epoch)
-    .fetch_optional(tx.into_sqlx())
-    .await?)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
+    if revoked.is_some() {
+        sqlx::query(sql!(
+            "UPDATE sandbox_policy_grants SET revoked_at = clock_timestamp()
+             WHERE session_id = $1 AND revoked_at IS NULL"
+        ))
+        .bind(session_id)
+        .execute(tx.into_sqlx())
+        .await?;
+    }
+    Ok(revoked)
 }
 
 /// Give the session `session_id` a new attach token, and report whether it
@@ -509,6 +519,8 @@ pub async fn bind_session_process(
              WHERE session_id = $1
                AND ($2::TEXT IS NULL OR protocol_session_id = $2)
                AND kind IN ('terminal', 'process')
+               AND (backend_process_id = session_id OR NOT EXISTS
+                    (SELECT 1 FROM sandbox_policy_grants WHERE session_id = $1))
                AND (expires_at IS NULL OR expires_at > NOW())
                AND (backend_process_id IS NULL OR backend_process_id = $3)
              FOR UPDATE

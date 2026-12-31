@@ -4,6 +4,7 @@ space_rust_library(
     name = "lib",
     srcs = [
         "src/direct.rs",
+        "src/direct/grants.rs",
         "src/lib.rs",
         "src/test_support.rs",
     ],
@@ -28,6 +29,7 @@ space_rust_library(
         "//crates/l20_domain/accounts:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l30_storage/postgres/pool:lib",
+        "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
         "@crates//:sqlx-0.9.0",
         "@crates//:time-0.3.55",
@@ -38,6 +40,7 @@ space_rust_test(
     name = "unit_test",
     srcs = [
         "src/direct.rs",
+        "src/direct/grants.rs",
         "src/direct/tests.rs",
         "src/lib.rs",
         "src/test_support.rs",
@@ -72,6 +75,7 @@ space_rust_test(
         "//crates/l30_storage/postgres/pool:lib",
         "//crates/test_support/db/test/fixtures:lib",
         "//crates/test_support/test/env:lib",
+        "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
         "@crates//:sqlx-0.9.0",
         "@crates//:time-0.3.55",
