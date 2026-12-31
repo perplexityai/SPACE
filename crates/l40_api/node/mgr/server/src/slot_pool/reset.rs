@@ -1142,21 +1142,25 @@ fn validate_slot_network(
             "namespace sandbox nft rules are missing".to_string(),
         ));
     }
-    crate::firewall::validate_namespace_firewall_config(&ns, &net.vpeer(), net::GUEST_IP).map_err(
-        |error| match error {
-            crate::firewall::FirewallValidationError::Inspect(source) => {
-                SlotValidationError::Probe(net::NetworkProbeError::Nft {
-                    detail: source.to_string(),
-                })
-            }
-            crate::firewall::FirewallValidationError::Missing(message) => {
-                SlotValidationError::Invalid(message)
-            }
-            crate::firewall::FirewallValidationError::PackagedPolicy(source) => {
-                SlotValidationError::PackagedPolicy(source)
-            }
-        },
-    )?;
+    // Only a new lease needs the current rules; see the reusable check.
+    let validate_firewall = if require_tap_ownership {
+        crate::firewall::validate_reusable_namespace_firewall_config
+    } else {
+        crate::firewall::validate_namespace_firewall_config
+    };
+    validate_firewall(&ns, &net.vpeer(), net::GUEST_IP).map_err(|error| match error {
+        crate::firewall::FirewallValidationError::Inspect(source) => {
+            SlotValidationError::Probe(net::NetworkProbeError::Nft {
+                detail: source.to_string(),
+            })
+        }
+        crate::firewall::FirewallValidationError::Missing(message) => {
+            SlotValidationError::Invalid(message)
+        }
+        crate::firewall::FirewallValidationError::PackagedPolicy(source) => {
+            SlotValidationError::PackagedPolicy(source)
+        }
+    })?;
     if !net::try_ns_sysctl_check(&ns, "net.ipv4.icmp_ratemask", net::NAMESPACE_ICMP_RATEMASK)? {
         return Err(SlotValidationError::Invalid(
             "namespace ICMP rate mask differs from packaged policy".to_string(),

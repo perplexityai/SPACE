@@ -1,8 +1,12 @@
 //! Namespace rule installation against nftables in a disposable network
 //! namespace. Needs root, iproute2 and nftables; listed in the nextest
 //! privileged group.
+use std::io::ErrorKind;
+use std::net::UdpSocket;
+use std::time::Duration;
+
 use super::super::*;
-use crate::netns_tests::TestNamespace;
+use crate::netns_tests::{TestNamespace, inside, link_guest};
 
 const VPEER: &str = "vpeer-000001";
 const VPEER_IP: &str = "10.12.0.1";
@@ -102,4 +106,54 @@ add table ip unrelated
 
     // A slot whose tables are already gone scrubs cleanly.
     scrub_namespace_tables(namespace.name()).unwrap();
+}
+
+// Catches a packaged policy that does not drop untracked guest packets.
+#[test]
+fn packaged_policy_drops_untracked_guest_packets() {
+    if !pplx_space_test_env::root_or_skip("create network namespaces and nftables tables") {
+        return;
+    }
+    let target = TestNamespace::create();
+    let guest = TestNamespace::create();
+    link_guest(&target, &guest);
+    let listener = inside(target.name(), || UdpSocket::bind("10.0.0.1:53").unwrap());
+    listener
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let sender = inside(guest.name(), || UdpSocket::bind("10.0.0.2:0").unwrap());
+    let mut buffer = [0; 16];
+
+    // The path works before installation.
+    sender.send_to(b"before", "10.0.0.1:53").unwrap();
+    assert_eq!(listener.recv(&mut buffer).unwrap(), 6);
+
+    let ns = Some(target.name());
+    apply_nft_json(
+        &namespace_rules_json(
+            VPEER,
+            VPEER_IP,
+            "10.0.0.2",
+            super::packaged_pre_tproxy_guardrails_policy(),
+        ),
+        ns,
+    )
+    .unwrap();
+    apply_nft_script(
+        "add table ip untracked
+add chain ip untracked prerouting { type filter hook prerouting priority -300; }
+add rule ip untracked prerouting iifname tap0 notrack
+",
+        ns,
+    )
+    .unwrap();
+
+    sender.send_to(b"untracked", "10.0.0.1:53").unwrap();
+    listener
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    assert_eq!(
+        listener.recv(&mut buffer).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
 }

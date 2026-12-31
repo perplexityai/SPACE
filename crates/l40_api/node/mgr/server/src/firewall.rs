@@ -829,6 +829,47 @@ pub fn validate_namespace_firewall_config(
     validate_pre_tproxy_guardrails_chain(&pre_tproxy_guardrails, guest_ip, &packaged)
 }
 
+/// The check for a namespace about to take a new lease: everything
+/// [`validate_namespace_firewall_config`] requires, plus the drop of guest
+/// packets that conntrack cannot track. A live lease keeps the rules it
+/// started with until its slot resets, so an upgrade does not mark it degraded.
+pub(crate) fn validate_reusable_namespace_firewall_config(
+    ns: &str,
+    vpeer: &str,
+    guest_ip: &str,
+) -> Result<(), FirewallValidationError> {
+    validate_namespace_firewall_config(ns, vpeer, guest_ip)?;
+    let chain = nft_chain_json(Some(ns), "ip", SANDBOX_TABLE, PRE_TPROXY_GUARDRAILS_CHAIN)?;
+    validate_untracked_guest_drop(chain.as_ref())
+}
+
+fn validate_untracked_guest_drop(
+    chain: Option<&serde_json::Value>,
+) -> Result<(), FirewallValidationError> {
+    let drop = [
+        serde_json::json!({
+            "match": { "left": { "meta": { "key": "iifname" } }, "right": "tap0", "op": "==" }
+        }),
+        serde_json::json!({
+            "match": {
+                "left": { "ct": { "key": "state" } },
+                "right": { "set": ["invalid", "untracked"] },
+                "op": "in"
+            }
+        }),
+        serde_json::json!({ "drop": null }),
+    ];
+    chain
+        .and_then(|chain| nft_chain_rule_position(chain, &drop))
+        .map(|_| ())
+        .ok_or_else(|| {
+            FirewallValidationError::Missing(
+                "namespace pre-TPROXY guardrails chain is missing tap0 invalid/untracked drop"
+                    .to_string(),
+            )
+        })
+}
+
 fn validate_guest_l2_ingress_chain(
     chain: &serde_json::Value,
 ) -> Result<(), FirewallValidationError> {
