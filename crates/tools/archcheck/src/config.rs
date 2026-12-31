@@ -56,6 +56,9 @@ pub struct RulesConfig {
     /// `[rules.lint_suppressions]`; the rule checks nothing when absent.
     #[serde(default)]
     pub lint_suppressions: Option<LintSuppressionsConfig>,
+    /// `[rules.test_early_return]`; the rule checks nothing when absent.
+    #[serde(default)]
+    pub test_early_return: Option<TestEarlyReturnConfig>,
     /// `[rules.external_sources]`; the check does nothing when absent.
     #[serde(default)]
     pub external_sources: Option<ExternalSourcesConfig>,
@@ -81,6 +84,26 @@ pub struct LintSuppressionsConfig {
     pub expires: String,
     pub reason: BehaviourConfig,
     pub lints_opt_in: BehaviourConfig,
+    pub no_crossing: BehaviourConfig,
+    pub no_new_entries: BehaviourConfig,
+    pub stale_entries: BehaviourConfig,
+}
+
+/// `[rules.test_early_return]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestEarlyReturnConfig {
+    /// Gates a test returns from when they are false, by full path.
+    pub unless: Vec<String>,
+    /// Gates a test returns from when they are true, by full path.
+    pub when: Vec<String>,
+    /// Gates returning `None` where a test is not to run, by full path.
+    pub fixtures: Vec<String>,
+    /// Functions whose `?` fails a run that needs a dependency it lacks.
+    pub reports: Vec<String>,
+    /// Who answers for the listed exceptions, and until when.
+    pub owner: String,
+    pub expires: String,
     pub no_crossing: BehaviourConfig,
     pub no_new_entries: BehaviourConfig,
     pub stale_entries: BehaviourConfig,

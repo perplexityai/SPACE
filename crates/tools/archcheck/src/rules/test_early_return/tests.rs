@@ -1,0 +1,280 @@
+use super::early_returns;
+use crate::config::{BehaviourConfig, Mode, TestEarlyReturnConfig};
+
+fn config() -> TestEarlyReturnConfig {
+    let gates = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    let required = BehaviourConfig {
+        mode: Mode::Required,
+    };
+    TestEarlyReturnConfig {
+        unless: gates(&["env::enter_test_process", "env::root_or_skip"]),
+        when: gates(&["env::ran_as_another_user"]),
+        fixtures: gates(&["db::try_db"]),
+        reports: gates(&["db::report"]),
+        owner: "owner".to_owned(),
+        expires: "2027-03-31".to_owned(),
+        no_crossing: required,
+        no_new_entries: required,
+        stale_entries: required,
+    }
+}
+
+/// The identities found in `files`, each a module path and its source.
+fn found(files: &[(&str, &str)]) -> Vec<String> {
+    let files = files
+        .iter()
+        .map(|&(module, source)| {
+            let parts = module.split("::").map(str::to_owned).collect();
+            (module, parts, source)
+        })
+        .collect();
+    early_returns(files, &config())
+        .into_iter()
+        .map(|violation| violation.identity)
+        .collect()
+}
+
+#[test]
+fn a_test_that_returns_on_a_probe_is_reported() {
+    let source = r#"
+        #[test]
+        fn mode_is_refused() {
+            if File::open(&path).is_ok() {
+                return;
+            }
+            assert!(refused());
+        }
+
+        #[tokio::test]
+        async fn shared_tmp_is_refused() {
+            if metadata("/tmp").unwrap().uid() == own_uid() {
+                return;
+            }
+            let Some(root) = std::env::var_os("ROOT") else {
+                return;
+            };
+            match probe() {
+                Err(_) => return,
+                Ok(()) => {}
+            }
+            assert!(refused(root));
+        }
+    "#;
+
+    assert_eq!(
+        found(&[("m", source)]),
+        [
+            "mode_is_refused: return under `if File::open(&path).is_ok()`",
+            "shared_tmp_is_refused: return under \
+             `if metadata(\"/tmp\").unwrap().uid()==own_uid()`",
+            "shared_tmp_is_refused: return in the else of \
+             `let Some(root)=std::env::var_os(\"ROOT\")`",
+            "shared_tmp_is_refused: return in the `Err(_)` arm of `match probe()`",
+        ]
+    );
+}
+
+#[test]
+fn a_return_that_cannot_pass_a_test_early_is_quiet() {
+    let source = r#"
+        use env::{enter_test_process, ran_as_another_user};
+
+        fn helper(found: bool) {
+            if found {
+                return;
+            }
+        }
+
+        #[test]
+        fn gated() {
+            if ran_as_another_user() {
+                return;
+            }
+            if !enter_test_process(&[]) {
+                return;
+            }
+            if !env::root_or_skip("mount") || !enter_test_process(&[]) {
+                return;
+            }
+            let Some(db) = db::try_db().await.unwrap() else {
+                return;
+            };
+            let only = items().filter(|item| { if item.is_none() { return false; } true });
+            spawn(async move { if done() { return; } });
+            assert!(only.count() > 0);
+        }
+
+        #[test]
+        #[should_panic]
+        fn refuses() {
+            if probe() {
+                return;
+            }
+            refuse();
+        }
+
+        #[test]
+        fn ends_in_a_return() -> Result<(), Error> {
+            if broken() {
+                return Err(Error);
+            }
+            assert!(works());
+            return Ok(());
+        }
+    "#;
+
+    assert_eq!(found(&[("m", source)]), Vec::<String>::new());
+}
+
+#[test]
+fn a_gate_answers_only_in_its_own_direction_and_name() {
+    let source = r#"
+        fn enter_test_process() -> bool {
+            true
+        }
+
+        #[test]
+        fn inverted() {
+            if env::enter_test_process(&[]) {
+                return;
+            }
+            if !env::ran_as_another_user() {
+                return;
+            }
+            assert!(works());
+        }
+
+        #[test]
+        fn another_function_of_the_name() {
+            if !enter_test_process() {
+                return;
+            }
+            if !env::root_or_skip("mount") && flag() || probe() {
+                return;
+            }
+            assert!(works());
+        }
+    "#;
+
+    assert_eq!(found(&[("m", source)]).len(), 4);
+}
+
+#[test]
+fn a_block_that_block_on_runs_is_the_test() {
+    let source = r#"
+        #[test]
+        fn blocks() {
+            runtime().block_on(async {
+                if probe() {
+                    return;
+                }
+                assert!(works());
+            });
+        }
+    "#;
+
+    assert_eq!(
+        found(&[("m", source)]),
+        ["blocks: return under `if probe()`"]
+    );
+}
+
+#[test]
+fn a_wrapper_is_a_gate_when_it_can_only_pass_one_on() {
+    let support = r"
+        pub fn isolated() -> bool {
+            let mut vars = Vec::new();
+            for name in NAMES {
+                vars.push(name);
+            }
+            env::enter_test_process(&vars)
+        }
+
+        pub async fn fixture() -> Result<Option<Fixture>, Error> {
+            let Some(db) = db::try_db().await? else {
+                return Ok(None);
+            };
+            seeded(db).await
+        }
+
+        async fn seeded(db: Db) -> Result<Option<Fixture>, Error> {
+            Ok(Some(Fixture { db, extra: None }))
+        }
+
+        pub async fn started() -> Result<Option<Fixture>, Error> {
+            let server = match start().await {
+                Ok(server) => server,
+                Err(error) => {
+                    db::report(&error)?;
+                    return Ok(None);
+                }
+            };
+            Ok(Some(Fixture::from(server)))
+        }
+    ";
+    let source = r"
+        use crate::support::{fixture, isolated, started};
+
+        #[test]
+        fn wrapped() {
+            if !isolated() {
+                return;
+            }
+            let Some(fixture) = fixture().await? else {
+                return;
+            };
+            let Some(server) = started().await? else {
+                return;
+            };
+            assert!(works(fixture, server));
+        }
+    ";
+
+    assert_eq!(
+        found(&[("x::support", support), ("x::tests", source)]),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_wrapper_that_can_skip_on_its_own_is_not_a_gate() {
+    let source = r#"
+        fn isolated() -> bool {
+            if std::env::var_os("SKIP").is_some() {
+                return false;
+            }
+            env::enter_test_process(&[])
+        }
+
+        async fn fixture() -> Result<Option<Fixture>, Error> {
+            if std::env::var_os("SKIP").is_some() {
+                return Ok(None);
+            }
+            let Some(db) = db::try_db().await? else {
+                return Ok(None);
+            };
+            Ok(Some(Fixture { db }))
+        }
+
+        fn directory() -> Option<Fixture> {
+            let root = fixture_dir()?;
+            Some(Fixture { root })
+        }
+
+        #[test]
+        fn wrapped() {
+            if !isolated() {
+                return;
+            }
+            let Some(fixture) = fixture().await? else {
+                return;
+            };
+            let Some(directory) = directory() else {
+                return;
+            };
+            assert!(works(fixture, directory));
+        }
+    "#;
+
+    assert_eq!(found(&[("m", source)]).len(), 3);
+}

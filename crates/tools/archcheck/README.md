@@ -1082,6 +1082,17 @@ so a new table is declared by its owner before its migration lands (see
 Test files, `#[cfg(test)]` items, items behind a `test-*` feature, `test_support` packages and the wrappers of generated code need only the reason.
 A test-only module declared in another file (`#[cfg(test)] mod test_support;`) is read as production code unless its path is a test path.
 
+## test_early_return
+
+`test_early_return` keeps a test from passing by returning before it asserts anything.
+Every `return` that leaves a test early needs a gate or an entry.
+
+- A gate is named by full path in `[rules.test_early_return]`: `unless` (`if !gate()`), `when` (`if gate()`), `fixtures` (`let Some(x) = gate() else`) and `reports` (`gate()?;` earlier in the block). Name a function only if it fails, rather than skips, in the CI lane that provides what it asks for.
+- A workspace function is a gate too when it can only pass one on: a `bool` function ending in a gate's call, or one returning an `Option` that asks a fixture gate and gives `None` only where a gate allows a return.
+- The last statement of a test, `return Err(…)` and `#[should_panic]` tests are never reported.
+- Not seen: `if probe { … }` with no `return`, returns a macro's expansion adds, and a gate re-exported through a module path the rule cannot follow.
+- `no_crossing`, `no_new_entries`, `stale_entries`: an entry in `[test_early_return]` of `architecture-baseline.toml` names the file, test and condition. The list only shrinks: `--write-baseline=test_early_return` drops stale entries and adds none. The owner and expiry date are in `ARCHITECTURE.toml`; nothing fails when the date passes.
+
 ## External sources
 
 `external_sources` lists where outside code comes from in `external-sources.txt`, which a person approves, and fails when the tree differs from it. It reads, without evaluating anything: calls in `MODULE.bazel` files that name a URL, checksum, registry, override or lock file; download calls and URLs in `.bzl` files; non-crates.io packages in every `Cargo.lock`; `FROM` lines, URLs, checksums and version pins in Dockerfiles; and the URLs, checksums and version pins of shell, Python and workflow files that download from a literal URL. Regenerate the list with `cargo arch --write-external-sources`.

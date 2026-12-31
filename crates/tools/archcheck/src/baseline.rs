@@ -29,7 +29,9 @@ use toml::{
 
 use crate::{
     context::{LoadError, parse_toml_with_text, read},
-    rules::{self, CountRule, CrateNames, Layers, LintSuppressions, PatternRatchet},
+    rules::{
+        self, CountRule, CrateNames, Layers, LintSuppressions, PatternRatchet, TestEarlyReturn,
+    },
 };
 
 #[cfg(test)]
@@ -61,14 +63,14 @@ const LAYERS_COMMENT: &str = "\
 
 /// Written above the identity tables, which follow the layers tables.
 const IDENTITY_COMMENT: &str = "\
-# [lint_suppressions] lists each tolerated violation of that rule by file and
-# identity, so that removing one makes no room for another. Its owner and expiry
-# are in ARCHITECTURE.toml. Only remove entries: a pull request that adds one is
-# reported.
+# [lint_suppressions] and [test_early_return] list each tolerated violation of
+# those rules by file and identity, so that removing one makes no room for
+# another. Their owners and expiry dates are in ARCHITECTURE.toml. Only remove
+# entries: a pull request that adds one is reported.
 ";
 
 /// The rules that list violations by identity.
-const IDENTITY_RULES: [&str; 1] = [LintSuppressions::NAME];
+const IDENTITY_RULES: [&str; 2] = [LintSuppressions::NAME, TestEarlyReturn::NAME];
 
 /// Written above `[crate_names]`, which follows the other tables.
 const CRATE_NAMES_COMMENT: &str = "\
@@ -182,6 +184,8 @@ struct BaselineFile {
     layers: BTreeMap<String, BTreeMap<Spanned<String>, Vec<Spanned<String>>>>,
     #[serde(default)]
     lint_suppressions: Option<BTreeMap<Spanned<String>, Vec<Spanned<String>>>>,
+    #[serde(default)]
+    test_early_return: Option<BTreeMap<Spanned<String>, Vec<Spanned<String>>>>,
 }
 
 /// The base branch's baseline, given with `--base-baseline`.
@@ -414,10 +418,13 @@ impl Baseline {
             .into_iter()
             .map(|(check, entries)| (check, edge_table(text, entries)))
             .collect();
-        let identities = [(LintSuppressions::NAME, file.lint_suppressions)]
-            .into_iter()
-            .filter_map(|(rule, entries)| Some((rule, edge_table(text, entries?))))
-            .collect();
+        let identities = [
+            (LintSuppressions::NAME, file.lint_suppressions),
+            (TestEarlyReturn::NAME, file.test_early_return),
+        ]
+        .into_iter()
+        .filter_map(|(rule, entries)| Some((rule, edge_table(text, entries?))))
+        .collect();
         Self {
             tables,
             crate_names: crate_names.caps,

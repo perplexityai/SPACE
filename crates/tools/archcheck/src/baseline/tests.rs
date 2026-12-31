@@ -80,8 +80,14 @@ fn config() -> ArchitectureConfig {
     .iter()
     .map(|behaviour| format!("[rules.lint_suppressions.{behaviour}]\nmode = \"advisory\"\n"))
     .collect();
+    let early_returns: String = ["no_crossing", "no_new_entries", "stale_entries"]
+        .iter()
+        .map(|behaviour| format!("[rules.test_early_return.{behaviour}]\nmode = \"advisory\"\n"))
+        .collect();
     let text = format!(
         "{}{}\
+         [rules.test_early_return]\nunless = []\nwhen = []\nfixtures = []\nreports = []\n\
+         owner = \"o\"\nexpires = \"2027-03-31\"\n{early_returns}\
          [rules.crate_names]\nbanned_tokens = [\"common\"]\nallow = []\n{crate_names}{layers}\
          [rules.lint_suppressions]\ntest_support = []\nowner = \"o\"\nexpires = \"2027-03-31\"\n\
          {suppressions}",
@@ -115,6 +121,9 @@ fn every_configured_table_is_read_from_a_base_copy() {
             None if table == LintSuppressions::NAME => {
                 format!("[{table}]\n\"{table}.rs\" = [\"{table}\"]\n")
             }
+            None if table == TestEarlyReturn::NAME => {
+                format!("[{table}]\n\"{table}.rs\" = [\"{table}\"]\n")
+            }
             None => format!("[{table}]\n\"{table}.rs\" = {cap}\n"),
         })
         .collect();
@@ -140,6 +149,11 @@ fn every_configured_table_is_read_from_a_base_copy() {
             continue;
         }
         if table == LintSuppressions::NAME {
+            let listed = BTreeMap::from([(format!("{table}.rs"), BTreeSet::from([table.clone()]))]);
+            assert_eq!(base.identities(table).ok(), Some(Some(&listed)), "{table}");
+            continue;
+        }
+        if table == TestEarlyReturn::NAME {
             let listed = BTreeMap::from([(format!("{table}.rs"), BTreeSet::from([table.clone()]))]);
             assert_eq!(base.identities(table).ok(), Some(Some(&listed)), "{table}");
             continue;

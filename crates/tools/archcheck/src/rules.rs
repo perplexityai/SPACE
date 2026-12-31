@@ -7,6 +7,7 @@ mod lex;
 mod lint_suppressions;
 mod pattern_ratchet;
 mod ratchet;
+mod test_early_return;
 mod test_features;
 
 pub(crate) use crate_names::CrateNames;
@@ -14,6 +15,7 @@ pub(crate) use layers::Layers;
 pub(crate) use lint_suppressions::LintSuppressions;
 pub(crate) use pattern_ratchet::PatternRatchet;
 pub(crate) use ratchet::CountRule;
+pub(crate) use test_early_return::TestEarlyReturn;
 pub(crate) use test_features::TestFeatures;
 
 use crate::{baseline::Baseline, config::RulesConfig, context::Context, finding::Finding};
@@ -101,5 +103,6 @@ pub fn registered() -> Vec<Box<dyn Rule>> {
         Box::new(Layers),
         Box::new(TestFeatures),
         Box::new(LintSuppressions),
+        Box::new(TestEarlyReturn),
     ]
 }
