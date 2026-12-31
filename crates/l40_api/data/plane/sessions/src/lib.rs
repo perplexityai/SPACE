@@ -4,6 +4,7 @@
 //! re-exports this crate at its old path, `public_sessions`.
 
 use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_data_plane_session_store::direct::grants;
 use pplx_space_data_plane_session_store::{
     self as data_plane_session_store, Session as PublicSessionRow,
 };
@@ -137,7 +138,46 @@ impl PublicSessionStore {
         input: CreatePublicSession<'_>,
         admit: impl FnOnce() -> Result<(), E>,
     ) -> Result<Result<PublicSession, E>, PublicSessionStoreError> {
-        let fingerprint = request_fingerprint(input.fingerprint_payload)?;
+        self.create_with_reservation(input, None, admit).await
+    }
+
+    /// The reservation comes from the trusted resolver, never from command JSON.
+    pub async fn create_with_reservation<E>(
+        &self,
+        mut input: CreatePublicSession<'_>,
+        grant: Option<&grants::Reservation>,
+        admit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Result<PublicSession, E>, PublicSessionStoreError> {
+        let fingerprint = if let Some(g) = grant {
+            if input.kind != SessionKind::Process
+                || input.actor_user_id != Some(g.actor_id)
+                || input.org_id != g.org_id
+                || g.sandbox_id != input.sandbox_id.into()
+            {
+                return Err(PublicSessionStoreError::IdempotencyConflict);
+            }
+            // No runnable command in the route. A missing claim must never
+            // fall through to the ordinary command decoder on reconnect.
+            input.adapter_state = serde_json::json!({"operation_id": g.operation_id.to_string(), "dispatch_id": Uuid::now_v7().to_string()});
+            request_fingerprint(&serde_json::json!([
+                input.fingerprint_payload,
+                g.request_id.to_string(),
+                g.operation_id.to_string(),
+                g.actor_id.to_string(),
+                g.node_id.to_string(),
+                g.activation_id.to_string(),
+                g.execution_generation.get(),
+                g.revision,
+                g.daemon_id,
+                g.launch_digest,
+                g.specification,
+                g.start_by.unix_timestamp_nanos(),
+                g.recover_by.unix_timestamp_nanos(),
+                g.expires_at.unix_timestamp_nanos()
+            ]))?
+        } else {
+            request_fingerprint(input.fingerprint_payload)?
+        };
         let mut tx = self.db.begin().await?;
 
         lock_idempotency_key(&mut tx, input.org_id, input.idempotency.clone()).await?;
@@ -208,6 +248,11 @@ impl PublicSessionStore {
         )
         .await?;
 
+        if let Some(grant) = grant
+            && !grants::reserve(&mut tx, &session_id_string, grant).await?
+        {
+            return Err(PublicSessionStoreError::IdempotencyConflict);
+        }
         if self.response_only_idempotency {
             insert_response_idempotency_record_tx(
                 &mut tx,

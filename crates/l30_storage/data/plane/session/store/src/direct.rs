@@ -22,6 +22,8 @@ use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
 use time::OffsetDateTime;
 
+pub mod grants;
+
 #[cfg(test)]
 mod tests;
 

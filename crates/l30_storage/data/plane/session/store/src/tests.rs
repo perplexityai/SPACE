@@ -5,7 +5,7 @@ use pplx_space_test_env::TestResult;
 
 use super::*;
 
-fn new_session<'a>(
+pub(super) fn new_session<'a>(
     session_id: &'a str,
     sandbox_id: SandboxId,
     scopes: &'a [String],
@@ -158,7 +158,7 @@ async fn insert(
     .map_err(sqlx::Error::from)
 }
 
-async fn expire(pool: &sqlx::PgPool, session_id: &str) -> Result<(), sqlx::Error> {
+pub(super) async fn expire(pool: &sqlx::PgPool, session_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query(sql!(
         "UPDATE data_plane_sessions
          SET expires_at = NOW() - INTERVAL '1 minute'

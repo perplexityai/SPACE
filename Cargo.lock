@@ -6655,6 +6655,7 @@ dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
+ "serde",
  "serde_json",
  "sqlx",
  "time",
