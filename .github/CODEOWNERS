@@ -2,8 +2,10 @@
 # them. The last matching line wins.
 /external-sources.txt      @perplexityai/space
 MODULE.bazel*              @perplexityai/space
-/bazel/*.bzl               @perplexityai/space
+/bazel/**/*.bzl            @perplexityai/space
+*.MODULE.bazel             @perplexityai/space
 Dockerfile*                @perplexityai/space
+*.Dockerfile               @perplexityai/space
 /.bazelrc                  @perplexityai/space
 /.coderabbit.yaml          @perplexityai/space
 /.github/CODEOWNERS        @perplexityai/space
