@@ -7919,6 +7919,7 @@ dependencies = [
  "tonic-prost-build",
  "tower",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

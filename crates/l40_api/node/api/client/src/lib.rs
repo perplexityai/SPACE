@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use pplx_space_bearer_token::{SpaceBearerToken, insert_space_bearer_token};
 use pplx_space_common_grpc::{
-    DEFAULT_TCP_GRPC_CONNECT_RETRY_POLICY, GrpcClient, GrpcRetryContext, GrpcRetryPolicy,
-    should_reconnect_status,
+    DEFAULT_TCP_GRPC_CONNECT_RETRY_POLICY, ExpectedGrpcStatus, GrpcClient, GrpcRetryContext,
+    GrpcRetryPolicy, should_reconnect_status,
 };
 use pplx_space_common_grpc::{
     GrpcClientTrace, trace_grpc_client_transport as wrap_grpc_client_channel,
@@ -672,6 +672,7 @@ macro_rules! node_ctl_lazy_unary_methods {
                 self.call_unary(
                     stringify!($method),
                     request,
+                    None,
                     |mut client, request| async move { client.$method(request).await },
                 )
                 .await
@@ -691,6 +692,7 @@ impl NodeCtlLazyClient {
         &self,
         command: &'static str,
         request: impl tonic::IntoRequest<Request>,
+        expected: Option<ExpectedGrpcStatus>,
         mut operation: Op,
     ) -> Result<tonic::Response<Response>, tonic::Status>
     where
@@ -719,6 +721,9 @@ impl NodeCtlLazyClient {
                     let last_client = operation_last_client.clone();
                     let mut request = tonic::Request::new(message.clone());
                     *request.metadata_mut() = metadata.clone();
+                    if let Some(expected) = expected {
+                        expected.mark(&mut request);
+                    }
                     let response = operation(client.client.clone(), request);
                     async move {
                         *last_client.lock().await = Some(client.clone());
@@ -748,7 +753,20 @@ impl NodeCtlLazyClient {
         trigger_state_reconciliation, proto::TriggerStateReconciliationRequest, proto::TriggerStateReconciliationResponse;
         mark_facet_dirty, proto::MarkFacetDirtyRequest, proto::MarkFacetDirtyResponse;
         set_facet_sync_disabled, proto::SetFacetSyncDisabledRequest, proto::SetFacetSyncDisabledResponse;
-        report_volume_capability, proto::ReportVolumeCapabilityRequest, proto::ReportVolumeCapabilityResponse;
+    }
+
+    pub async fn report_volume_capability(
+        &mut self,
+        request: impl tonic::IntoRequest<proto::ReportVolumeCapabilityRequest>,
+    ) -> Result<tonic::Response<proto::ReportVolumeCapabilityResponse>, tonic::Status> {
+        self.call_unary(
+            "report_volume_capability",
+            request,
+            // A node-ctl built before this RPC answers UNIMPLEMENTED.
+            Some(ExpectedGrpcStatus::new(tonic::Code::Unimplemented)),
+            |mut client, request| async move { client.report_volume_capability(request).await },
+        )
+        .await
     }
 }
 

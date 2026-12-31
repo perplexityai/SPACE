@@ -1,4 +1,5 @@
 use super::*;
+use pplx_space_observability::test_capture::{CapturedEventsLayer, field_value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
@@ -122,6 +123,69 @@ async fn node_ctl_lazy_allows_concurrent_requests() {
     );
     concurrent_response.unwrap().unwrap();
     stop_node_ctl_server(server).await;
+}
+
+/// A node-ctl built before the volume report answers UNIMPLEMENTED, which
+/// node-api expects. No other call, and no other status, is expected.
+#[tokio::test]
+async fn only_an_unimplemented_volume_report_is_no_client_error() {
+    let layer = CapturedEventsLayer::new()
+        .with_target("grpc.client")
+        .with_event_filter(|event| field_value(event, "grpc_code").is_some());
+    let events = layer.events();
+    let _capture = tracing::subscriber::set_default(
+        tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer),
+    );
+    let error_codes = || -> Vec<String> {
+        events
+            .events()
+            .iter()
+            .filter_map(|event| field_value(event, "grpc_code").map(str::to_owned))
+            .collect()
+    };
+    let report = || Request::new(proto::ReportVolumeCapabilityRequest::default());
+
+    // A server without the NodeCtl service, as an older one is without the RPC.
+    let (_older_dir, older_socket) = test_socket_path();
+    let (_health, health_service) = tonic_health::server::health_reporter();
+    let listener = tokio::net::UnixListener::bind(&older_socket).unwrap();
+    let older = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(health_service)
+            .serve_with_incoming(UnixListenerStream::new(listener)),
+    );
+    let mut client = node_ctl_test_client(older_socket, Arc::new(AtomicUsize::new(0)));
+
+    let status = client.report_volume_capability(report()).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    assert_eq!(error_codes(), Vec::<String>::new());
+
+    let status = client
+        .mark_facet_dirty(Request::new(proto::MarkFacetDirtyRequest::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    let unimplemented = (tonic::Code::Unimplemented as i32).to_string();
+    assert_eq!(error_codes(), std::slice::from_ref(&unimplemented));
+    older.abort();
+
+    let (_refusing_dir, refusing_socket) = test_socket_path();
+    let listener = tokio::net::UnixListener::bind(&refusing_socket).unwrap();
+    let refusing = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(proto::node_ctl_server::NodeCtlServer::with_interceptor(
+                TestNodeCtl::block_mark_facet_dirty(Arc::default()),
+                |_: Request<()>| Err(Status::internal("refused")),
+            ))
+            .serve_with_incoming(UnixListenerStream::new(listener)),
+    );
+    let mut client = node_ctl_test_client(refusing_socket, Arc::new(AtomicUsize::new(0)));
+
+    let status = client.report_volume_capability(report()).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Internal);
+    let internal = (tonic::Code::Internal as i32).to_string();
+    assert_eq!(error_codes(), [unimplemented, internal]);
+    refusing.abort();
 }
 
 async fn spawn_node_ctl_server<T>(socket_path: &Path, service: T) -> tokio::task::JoinHandle<()>
