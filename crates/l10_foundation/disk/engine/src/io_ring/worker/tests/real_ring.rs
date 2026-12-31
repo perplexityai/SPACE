@@ -981,11 +981,18 @@ fn a_write_keeps_its_file_when_the_caller_drops_it() {
     drop(file);
     let _other = File::create(&second).expect("create the second file");
     put_fd(&saved, ring_fd);
+    let (result, bytes): (i32, &[u8]) = if kernel_takes_noappend() {
+        (4, b"data")
+    } else {
+        (-libc::EOPNOTSUPP, b"")
+    };
     match rx.recv_timeout(LIMIT) {
-        Ok(Got::Done(4, (_, buf))) => assert_eq!(buf, b"data"),
-        other => panic!("not four bytes written in the limit: {other:?}"),
+        Ok(Got::Done(got, (_, buf))) => {
+            assert_eq!((got, buf.as_slice()), (result, &b"data"[..]));
+        }
+        other => panic!("no result in the limit: {other:?}"),
     }
-    assert_eq!(std::fs::read(&first).expect("read the first file"), b"data");
+    assert_eq!(std::fs::read(&first).expect("read the first file"), bytes);
     assert_eq!(std::fs::read(&second).expect("read the second file"), b"");
     drop(handle);
     ended_ok(thread);
@@ -1021,11 +1028,18 @@ fn a_write_at_an_offset_lands_at_the_offset() {
     let (report, rx) = reporter();
     let sent = handle.write_at(file, b"xy".to_vec(), 3, report);
     assert!(sent.is_ok(), "{sent:?}");
+    let (result, bytes) = if kernel_takes_noappend() {
+        (2, b"abcxyf")
+    } else {
+        (-libc::EOPNOTSUPP, b"abcdef")
+    };
     match rx.recv_timeout(LIMIT) {
-        Ok(Got::Done(2, (_, buf))) => assert_eq!(buf, b"xy"),
-        other => panic!("not two bytes written in the limit: {other:?}"),
+        Ok(Got::Done(got, (_, buf))) => {
+            assert_eq!((got, buf.as_slice()), (result, &b"xy"[..]));
+        }
+        other => panic!("no result in the limit: {other:?}"),
     }
-    assert_eq!(std::fs::read(&path).expect("read the file"), b"abcxyf");
+    assert_eq!(std::fs::read(&path).expect("read the file"), bytes);
     drop(handle);
     ended_ok(thread);
 }
