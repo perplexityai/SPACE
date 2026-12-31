@@ -2,11 +2,7 @@
 //! configured upstream proxy.
 use crate::orig_dst;
 use crate::upstream_proxy::{Route, UpstreamProxy};
-use std::{
-    io,
-    net::{SocketAddr, SocketAddrV4},
-    time::Duration,
-};
+use std::{future::Future, io, net::SocketAddr, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -90,20 +86,22 @@ impl Dialer {
         match UpstreamProxy::route(self.upstream_proxy, dst) {
             Route::Direct => connect_marked(dst).await,
             Route::ProxyAddress => Err(Error::ProxyAddress),
-            Route::Proxy(proxy) => connect_through(proxy, dst, CONNECT_TIMEOUT).await,
+            Route::Proxy(proxy) => {
+                connect_through(CONNECT_TIMEOUT, dst, connect_marked(SocketAddr::V4(proxy))).await
+            }
         }
     }
 }
 
-/// The deadline covers the proxy handshake too, so a proxy that accepts and
-/// then stalls holds the guest no longer than an unreachable origin.
-async fn connect_through(
-    proxy: SocketAddrV4,
-    dst: SocketAddr,
-    deadline: Duration,
-) -> Result<TcpStream, Error> {
+/// The deadline covers the dial and the proxy handshake too, so a proxy that
+/// accepts and then stalls holds the guest no longer than an unreachable origin.
+async fn connect_through<S, F>(deadline: Duration, dst: SocketAddr, dial: F) -> Result<S, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Future<Output = Result<S, Error>>,
+{
     tokio::time::timeout(deadline, async {
-        let stream = connect_marked(SocketAddr::V4(proxy)).await?;
+        let stream = dial.await?;
         connect_tunnel(stream, dst).await
     })
     .await

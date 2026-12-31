@@ -153,21 +153,17 @@ async fn dialer_refuses_the_proxy_address_without_dialing() {
 }
 
 /// A proxy that accepts the connection and never replies must fail at the
-/// supplied connect deadline. Needs `SO_MARK`, as every gateway dial.
-#[tokio::test]
+/// supplied connect deadline.
+#[tokio::test(start_paused = true)]
 async fn a_proxy_that_accepts_and_stalls_fails_at_the_deadline() {
     let deadline = Duration::from_millis(200);
-    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let SocketAddr::V4(address) = proxy.local_addr().unwrap() else {
-        panic!("the test proxy listens on IPv4");
-    };
+    let (client, mut proxy) = tokio::io::duplex(4096);
     let (handshake_started, handshake_started_rx) = tokio::sync::oneshot::channel();
     let stalled = tokio::spawn(async move {
-        let (mut connection, _) = proxy.accept().await.unwrap();
         let mut request = Vec::new();
         while !request.ends_with(b"\r\n\r\n") {
             let mut byte = [0_u8; 1];
-            if connection.read(&mut byte).await.unwrap() == 0 {
+            if proxy.read(&mut byte).await.unwrap() == 0 {
                 break;
             }
             request.push(byte[0]);
@@ -178,45 +174,39 @@ async fn a_proxy_that_accepts_and_stalls_fails_at_the_deadline() {
         );
         let _ = handshake_started.send(());
         std::future::pending::<()>().await;
-        drop(connection);
+        drop(proxy);
     });
 
     let started = tokio::time::Instant::now();
-    let attempt = tokio::spawn(connect_through(address, TARGET.parse().unwrap(), deadline));
+    let attempt = tokio::spawn(connect_through(
+        deadline,
+        TARGET.parse().unwrap(),
+        async move { Ok(client) },
+    ));
 
-    // Complete the real loopback dial and CONNECT write before pausing time so
-    // Tokio's paused-clock auto-advance cannot race the socket setup.
     tokio::time::timeout(Duration::from_secs(5), handshake_started_rx)
         .await
         .expect("the stalled proxy must receive the CONNECT request")
         .expect("the stalled proxy task must stay alive");
 
-    tokio::time::pause();
-    let handshake_elapsed = started.elapsed();
-    assert!(
-        handshake_elapsed < deadline,
-        "CONNECT handshake took {handshake_elapsed:?}, already past {deadline:?}"
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "controlled clock must not advance during the in-memory CONNECT write"
     );
     assert!(
         !attempt.is_finished(),
         "the stalled handshake must still be waiting before the deadline"
     );
 
-    let remaining = deadline.saturating_sub(handshake_elapsed);
-    if let Some(before_deadline) = remaining.checked_sub(Duration::from_millis(10)) {
-        tokio::time::advance(before_deadline).await;
-        tokio::task::yield_now().await;
-        assert!(
-            !attempt.is_finished(),
-            "the stalled handshake must not time out before the deadline"
-        );
-    }
+    tokio::time::advance(deadline - Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !attempt.is_finished(),
+        "the stalled handshake must not time out before the deadline"
+    );
 
-    // `connect_through` armed its timeout between `started` and
-    // `handshake_started`, so advancing past `handshake_elapsed + deadline`
-    // (with 2 ms for timer-wheel granularity) crosses the supplied deadline.
-    let deadline_ceiling = handshake_elapsed + deadline + Duration::from_millis(2);
-    tokio::time::advance(deadline_ceiling.saturating_sub(started.elapsed())).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
     tokio::task::yield_now().await;
     assert!(
         attempt.is_finished(),
@@ -229,10 +219,10 @@ async fn a_proxy_that_accepts_and_stalls_fails_at_the_deadline() {
         .expect("connect_through task must not panic");
 
     assert!(matches!(outcome, Err(Error::Timeout)), "{outcome:?}");
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= deadline && elapsed <= deadline_ceiling,
-        "stalled handshake timed out at {elapsed:?}, expected within [{deadline:?}, {deadline_ceiling:?}]"
+    assert_eq!(
+        started.elapsed(),
+        deadline,
+        "stalled handshake must time out at the exact controlled deadline"
     );
     stalled.abort();
 }
