@@ -552,29 +552,32 @@ impl KubernetesSubstrate {
         //
         // A slot built with its template's policy already carries these
         // annotations; one built without carries none. An explicit override
-        // is written once applied, not when the row kept a newer one.
-        // Template inheritance is written only when the policy has a
-        // reference, and then as a cold inheriting pod carries it: the
-        // template's policy at generation 0 with the template's reference
-        // ([`adopted_network_policy_annotations`]), so a Create from them
-        // still follows the template. When nothing is written, the
-        // annotations a slot was built with are cleared, so a future shim
-        // Create sees nil NetworkPolicy and sbx-mgr inherits the template
-        // default. This is best-effort and fire-and-forget: sbx-mgr's DB
-        // already holds the correct policy from the preceding
-        // set_sandbox_network_policy call. The patch names the claimed Pod's
-        // UID, so it changes no other Pod; a claim without one sends none.
-        let written = if keeps_newer_override {
-            None
-        } else {
-            adopted_network_policy_annotations(
-                override_policy.is_some(),
-                expected_network_policy_ref.as_ref(),
-                &set_policy_response,
-            )
-        };
-        let annotations = written.and_then(|reference| {
-            match serde_json::to_string(&effective_policy) {
+        // (whether applied by this request or a newer cluster override kept by
+        // sbx-mgr) is written in the sandbox-policy annotations and clears the
+        // template-policy annotation. Template inheritance is written only when
+        // the policy has a reference, in the template-policy annotation with
+        // the template's reference ([`adopted_network_policy_annotations`]),
+        // clearing the sandbox-policy annotations so a Create from them still
+        // follows the template. When nothing is written, the annotations a slot
+        // was built with are cleared, so a future shim Create sees nil
+        // NetworkPolicy and sbx-mgr inherits the template default.
+        //
+        // For a Pod that carries (or, on a cache miss, may carry) pre-built
+        // slot policy annotations, await the UID-fenced patch with retries on
+        // transient apiserver errors and roll back the adoption if it cannot
+        // be confirmed, so a stale template reference cannot remain on a Pod
+        // whose sandbox moved to an override or cleared its reference. For a
+        // Pod known from cache to carry no policy annotations, the patch stays
+        // best-effort. The patch names the claimed Pod's UID, so it changes no
+        // other Pod; a claim without one sends none.
+        let is_override = keeps_newer_override || override_policy.is_some();
+        let written = adopted_network_policy_annotations(
+            is_override,
+            installed_reference.as_ref(),
+            &set_policy_response,
+        );
+        let annotations =
+            written.and_then(|reference| match serde_json::to_string(installed_policy) {
                 Err(err) => {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
@@ -594,46 +597,57 @@ impl KubernetesSubstrate {
                 }
                 Ok(policy_json) => Some(AdoptedPolicyAnnotations {
                     policy_json,
-                    // As on a cold pod, an inherited policy is at 0.
-                    generation: if inherit_template {
+                    inherited: !is_override,
+                    generation: if keeps_newer_override {
+                        set_policy_response.effective_generation
+                    } else if inherit_template {
                         0
                     } else {
                         network_policy_generation
                     },
-                    authority,
+                    authority: if keeps_newer_override {
+                        PolicyAuthority::Cluster
+                    } else {
+                        authority
+                    },
                     reference,
                 }),
-            }
-        });
+            });
         // A pod the cache doesn't hold may have been built with annotations.
-        let may_be_annotated = || {
-            self.lookup_sandbox_pod(&claim.pod_name).is_none_or(|pod| {
-                pod.annotation(SandboxPodKey::ExpectedNetworkPolicyRef)
+        let may_be_annotated = self.lookup_sandbox_pod(&claim.pod_name).is_none_or(|pod| {
+            pod.annotation(SandboxPodKey::ExpectedNetworkPolicyRef)
+                .is_some()
+                || pod
+                    .annotation(SandboxPodKey::TemplateNetworkPolicy)
                     .is_some()
-            })
-        };
+        });
         if let Some(pod_uid) = claim.pod_uid.as_ref()
-            && (annotations.is_some() || may_be_annotated())
+            && (annotations.is_some() || may_be_annotated)
         {
             use kube::api::{Patch, PatchParams};
             let patch = adopted_network_policy_patch(pod_uid, annotations);
             let pods: Api<Pod> =
                 Api::namespaced(self.k8s.client.clone(), &self.k8s.sandbox_namespace);
-            let pod_name = claim.pod_name.clone();
-            let sandbox_id_bg = sandbox_id;
-            tokio::spawn(async move {
-                if let Err(err) = pods
-                    .patch(&pod_name, &PatchParams::default(), &Patch::Merge(&patch))
-                    .await
-                {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id_bg,
-                        pod_name = %pod_name,
-                        %err,
-                        "pool adoption: failed to update pod network policy annotation"
-                    );
-                }
-            });
+            if may_be_annotated {
+                self.patch_adopted_pod_network_policy_annotations(&pods, claim, sandbox_id, &patch)
+                    .await?;
+            } else {
+                let pod_name = claim.pod_name.clone();
+                let sandbox_id_bg = sandbox_id;
+                tokio::spawn(async move {
+                    if let Err(err) = pods
+                        .patch(&pod_name, &PatchParams::default(), &Patch::Merge(&patch))
+                        .await
+                    {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id_bg,
+                            pod_name = %pod_name,
+                            %err,
+                            "pool adoption: failed to update pod network policy annotation"
+                        );
+                    }
+                });
+            }
         }
 
         // Step: auto-lifecycle. Set before any wake so the idle policy is live
@@ -650,6 +664,61 @@ impl KubernetesSubstrate {
         .await?;
 
         Ok(())
+    }
+
+    async fn patch_adopted_pod_network_policy_annotations(
+        &self,
+        pods: &Api<Pod>,
+        claim: &PooledExecutionClaim,
+        sandbox_id: SandboxId,
+        patch: &serde_json::Value,
+    ) -> Result<(), ControllerError> {
+        use kube::api::{Patch, PatchParams};
+        const MAX_ATTEMPTS: usize = 3;
+
+        let params = PatchParams::default();
+        let merge_patch = Patch::Merge(patch);
+        let write = async {
+            let mut attempt = 0usize;
+            loop {
+                match pods.patch(&claim.pod_name, &params, &merge_patch).await {
+                    Ok(_) => return Ok(()),
+                    Err(err)
+                        if super::super::pod_ops::is_transient_kube_read_error(&err)
+                            && attempt + 1 < MAX_ATTEMPTS =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(50 << (attempt - 1))).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        match tokio::time::timeout(self.budgets.adoption_label, write).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %claim.pod_name,
+                    %err,
+                    "pool adoption: failed to confirm pod network policy annotation patch"
+                );
+                Err(ControllerError::service_unavailable(
+                    "pooled sandbox pod network policy annotation update failed; rolling back",
+                ))
+            }
+            Err(_elapsed) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %claim.pod_name,
+                    budget = ?self.budgets.adoption_label,
+                    "pool adoption: timed out confirming pod network policy annotation patch"
+                );
+                Err(ControllerError::service_unavailable(
+                    "pooled sandbox pod network policy annotation update failed; rolling back",
+                ))
+            }
+        }
     }
 }
 
@@ -847,32 +916,45 @@ fn names_template(reference: &EffectiveNetworkPolicyRef, template: &str) -> bool
 /// The network-policy annotations an adoption writes.
 pub(crate) struct AdoptedPolicyAnnotations<'r> {
     pub(crate) policy_json: String,
+    pub(crate) inherited: bool,
     pub(crate) generation: u64,
     pub(crate) authority: PolicyAuthority,
     pub(crate) reference: Option<&'r EffectiveNetworkPolicyRef>,
 }
 
-/// The merge patch the adopted pod `pod_uid` gets. It always names all four
+/// The merge patch the adopted pod `pod_uid` gets. It always names all five
 /// network-policy annotations, with null for each one the adoption doesn't
-/// write, so none the pod was built with stays beside another policy's. The
-/// apiserver refuses it (422) for a pod with another UID.
+/// write, so none the pod was built with stays beside another policy's. An
+/// inherited policy writes the dedicated template-policy annotation and clears
+/// the sandbox-policy ones; an override writes the sandbox-policy annotations
+/// and clears the template-policy one. The apiserver refuses it (422) for a
+/// pod with another UID.
 pub(crate) fn adopted_network_policy_patch(
     pod_uid: &pplx_space_k8s_ids::PodUid,
     written: Option<AdoptedPolicyAnnotations<'_>>,
 ) -> serde_json::Value {
-    let (policy, generation, authority, reference) = match written {
+    let (policy, generation, authority, template_policy, reference) = match written {
+        Some(written) if written.inherited => (
+            None,
+            None,
+            None,
+            Some(written.policy_json),
+            written.reference.map(ToString::to_string),
+        ),
         Some(written) => (
             Some(written.policy_json),
             Some(written.generation.to_string()),
             Some(written.authority.to_string()),
+            None,
             written.reference.map(ToString::to_string),
         ),
-        None => (None, None, None, None),
+        None => (None, None, None, None, None),
     };
     serde_json::json!({ "metadata": { "uid": pod_uid.as_str(), "annotations": {
         (SANDBOX_NETWORK_POLICY_ANNOTATION): policy,
         (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): generation,
         (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): authority,
+        (pplx_space_sandbox_pod::SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION): template_policy,
         (pplx_space_sandbox_pod::SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): reference,
     } } })
 }
