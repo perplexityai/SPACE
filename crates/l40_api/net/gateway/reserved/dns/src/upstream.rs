@@ -105,7 +105,6 @@ impl ConnectionProvider for LoggingConnectionProvider {
             .clone();
         let deadline = server_deadline(upstream_addr, upstream.connector.cx.options.timeout);
         if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
-            clear_server_deadline(upstream_addr);
             tracing::warn!(
                 %upstream_addr,
                 error = ?NetError::Timeout,
@@ -135,14 +134,7 @@ impl ConnectionProvider for LoggingConnectionProvider {
                         })
                         .and_then(|(result, _)| result),
                     None => upstream.usable_exchange().await.0,
-                };
-                let exchange = match exchange {
-                    Ok(exchange) => exchange,
-                    Err(error) => {
-                        clear_server_deadline(upstream_addr);
-                        return Err(error);
-                    }
-                };
+                }?;
                 Ok(LoggingDnsHandle(Arc::new(PooledConnection {
                     upstream,
                     exchange: Mutex::new(exchange),
@@ -152,13 +144,7 @@ impl ConnectionProvider for LoggingConnectionProvider {
         // Hickory asks only when no connection it holds is usable, as after a
         // request failed on each. Dial rather than alias a connection Hickory
         // has given up on.
-        let connection = match upstream.connector.connect() {
-            Ok(connection) => connection,
-            Err(error) => {
-                clear_server_deadline(upstream_addr);
-                return Err(error);
-            }
-        };
+        let connection = upstream.connector.connect()?;
         Ok(Box::pin(async move {
             let exchange = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, connection)
@@ -173,14 +159,8 @@ impl ConnectionProvider for LoggingConnectionProvider {
                     })
                     .and_then(|result| result),
                 None => connection.await,
-            };
-            let exchange = match exchange {
-                Ok(exchange) => Arc::new(exchange),
-                Err(error) => {
-                    clear_server_deadline(upstream_addr);
-                    return Err(error);
-                }
-            };
+            }?;
+            let exchange = Arc::new(exchange);
             upstream.state.lock().add(exchange.clone());
             Ok(LoggingDnsHandle(Arc::new(PooledConnection {
                 upstream,
@@ -402,12 +382,6 @@ fn server_deadline(server: SocketAddr, timeout: Duration) -> Option<tokio::time:
         .ok()
 }
 
-fn clear_server_deadline(server: SocketAddr) {
-    let _ = SERVER_DEADLINES.try_with(|deadlines| {
-        deadlines.borrow_mut().remove(&server);
-    });
-}
-
 fn clear_all_server_deadlines() {
     let _ = SERVER_DEADLINES.try_with(|deadlines| {
         deadlines.borrow_mut().clear();
@@ -564,7 +538,6 @@ impl DnsHandle for LoggingDnsHandle {
             recorded: false,
         };
         if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
-            clear_server_deadline(upstream_addr);
             timing.record(ResponseOutcome::Timeout);
             tracing::warn!(
                 %upstream_addr,
@@ -585,7 +558,6 @@ impl DnsHandle for LoggingDnsHandle {
             if !connector.is_plain_dns_tcp() {
                 self.0.exchange.lock().mark_failed();
             }
-            clear_server_deadline(upstream_addr);
             timing.recorded = true;
             return stream::iter([Err(NetError::Message(PLAIN_DNS_RATE_LIMITED))]).boxed();
         }
@@ -638,24 +610,12 @@ impl DnsHandle for LoggingDnsHandle {
                 .boxed()
             }
         };
-        let mut answered = false;
         stream::poll_fn(move |cx| {
             let response = ready!(responses.poll_next_unpin(cx));
-            match &response {
-                Some(Ok(response)) => {
-                    answered = true;
-                    if !(response.truncation && protocol == Protocol::Udp) {
-                        clear_all_server_deadlines();
-                    }
-                }
-                Some(Err(Failed { error, .. }))
-                    if !matches!(error, NetError::Busy | NetError::QueryCaseMismatch)
-                        && !error.is_connection_closed() =>
-                {
-                    clear_server_deadline(upstream_addr);
-                }
-                None if !answered => clear_server_deadline(upstream_addr),
-                _ => {}
+            if let Some(Ok(response)) = &response
+                && !(response.truncation && protocol == Protocol::Udp)
+            {
+                clear_all_server_deadlines();
             }
             timing.record(match &response {
                 Some(Ok(_)) => ResponseOutcome::Answered,

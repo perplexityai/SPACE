@@ -267,15 +267,15 @@ async fn unclean_close_of_a_reused_connection_is_left_to_the_lookup() {
 #[tokio::test]
 async fn dns_over_tls_keeps_separate_connect_and_answer_budgets() {
     let upstream = TestUpstream::start(true).await;
-    let resolver = upstream.tls_recovering_resolver(Duration::from_millis(300));
+    let resolver = upstream.tls_recovering_resolver(Duration::from_millis(500));
     upstream.hold_handshakes(true);
-    upstream.set_answer_delay(Duration::from_millis(200));
+    upstream.set_answer_delay(Duration::from_millis(350));
 
     let release = async {
         upstream
             .until(|connections| connections.accepted == 1)
             .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
         upstream.hold_handshakes(false);
     };
     let (result, ()) = tokio::join!(lookup(&resolver, "slow-tls.example."), release);
@@ -425,12 +425,13 @@ impl TestUpstream {
         options.attempts = 0;
         options.max_active_requests = MAX_CONCURRENT_LOOKUPS;
         options.use_hosts_file = ResolveHosts::Never;
-        RecoveringResolver::new_with_tls(
+        let tls = self.client_tls.clone();
+        RecoveringResolver::new_with_builder(
             ResolverConfig::from_parts(None, Vec::new(), vec![server]),
             options,
             runtime(),
             ReservedResolver::Google,
-            self.client_tls.clone(),
+            |builder| builder.with_tls_config(tls),
         )
         .unwrap()
     }

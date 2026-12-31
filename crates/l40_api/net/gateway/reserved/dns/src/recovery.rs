@@ -4,7 +4,7 @@ use std::time::Instant;
 use hickory_resolver::config::ResolverOpts;
 use hickory_resolver::net::NetError;
 use hickory_resolver::proto::op::Query;
-use hickory_resolver::{Resolver, config::ResolverConfig, lookup::Lookup};
+use hickory_resolver::{Resolver, ResolverBuilder, config::ResolverConfig, lookup::Lookup};
 use parking_lot::Mutex;
 
 use super::upstream::{LoggingConnectionProvider, with_server_deadlines};
@@ -31,36 +31,30 @@ impl RecoveringResolver {
         runtime: GatewayRuntimeProvider,
         resolver: ReservedResolver,
     ) -> Result<Self, BuildReservedDnsCoreError> {
-        let plain_dns = runtime.plain_dns.is_some();
-        let servers = u32::try_from(config.name_servers().len().max(1)).unwrap_or(u32::MAX);
-        let server_timeout = if plain_dns {
-            options.timeout / servers
-        } else {
-            options.timeout
-        };
-        let provider = LoggingConnectionProvider::new(runtime, resolver, server_timeout);
-        let builder =
-            Resolver::builder_with_config(config.clone(), provider.clone()).with_options(options);
-        let resolver = crate::metrics::with_reserved_dns_hickory_metrics(|| builder.build())
-            .map_err(BuildReservedDnsCoreError::Resolver)?;
-        Ok(Self {
-            config,
-            provider,
-            plain_dns,
-            state: Mutex::new(ResolverState {
-                resolver: Arc::new(resolver),
-                last_reset: None,
-            }),
-        })
+        Self::build(config, options, runtime, resolver, |builder| builder)
     }
 
     #[cfg(test)]
-    pub(super) fn new_with_tls(
+    pub(super) fn new_with_builder(
         config: ResolverConfig,
         options: ResolverOpts,
         runtime: GatewayRuntimeProvider,
         resolver: ReservedResolver,
-        tls_config: rustls::ClientConfig,
+        configure: impl FnOnce(
+            ResolverBuilder<LoggingConnectionProvider>,
+        ) -> ResolverBuilder<LoggingConnectionProvider>,
+    ) -> Result<Self, BuildReservedDnsCoreError> {
+        Self::build(config, options, runtime, resolver, configure)
+    }
+
+    fn build(
+        config: ResolverConfig,
+        options: ResolverOpts,
+        runtime: GatewayRuntimeProvider,
+        resolver: ReservedResolver,
+        configure: impl FnOnce(
+            ResolverBuilder<LoggingConnectionProvider>,
+        ) -> ResolverBuilder<LoggingConnectionProvider>,
     ) -> Result<Self, BuildReservedDnsCoreError> {
         let plain_dns = runtime.plain_dns.is_some();
         let servers = u32::try_from(config.name_servers().len().max(1)).unwrap_or(u32::MAX);
@@ -70,9 +64,9 @@ impl RecoveringResolver {
             options.timeout
         };
         let provider = LoggingConnectionProvider::new(runtime, resolver, server_timeout);
-        let builder = Resolver::builder_with_config(config.clone(), provider.clone())
-            .with_options(options)
-            .with_tls_config(tls_config);
+        let builder = configure(
+            Resolver::builder_with_config(config.clone(), provider.clone()).with_options(options),
+        );
         let resolver = crate::metrics::with_reserved_dns_hickory_metrics(|| builder.build())
             .map_err(BuildReservedDnsCoreError::Resolver)?;
         Ok(Self {
