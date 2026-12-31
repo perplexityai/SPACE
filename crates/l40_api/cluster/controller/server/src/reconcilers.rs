@@ -432,6 +432,14 @@ pub async fn run_reconcilers(
     // One SDK cache/poller shared by every flag consumer in this binary.
     let feature_flags =
         feature_flags.unwrap_or_else(pplx_space_feature_flags::FeatureFlagClient::from_env);
+    let network_refresh = pplx_space_env_vars::env_flag_var("SPACE_LIVE_NETWORK_POLICY", false)
+        .then(|| {
+            pplx_space_control_plane::controllers::sandbox::SandboxController::new(
+                substrate.as_ref().clone(),
+            )
+            .with_tls_interception_exemptions(tls_interception_exemptions.clone())
+            .with_egress_profiles(egress_profiles.clone())
+        });
     let native_public_operation_executor =
         build_if_enabled(public_operation_dispatcher_config.enabled, || {
             public_operation_dispatcher::NativePublicOperationExecutor::new(
@@ -543,6 +551,25 @@ pub async fn run_reconcilers(
             shutdown_token.child_token(),
         )),
     ];
+    if let Some(controller) = network_refresh {
+        let db = Db::from(pool.clone());
+        let stop = shutdown_token.child_token();
+        handles.push(tokio::spawn(async move {
+            let mut cursor = None;
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    _ = tick.tick() => {
+                        if let Err(error) = controller.refresh_network_sources(&db, &mut cursor).await {
+                            tracing::warn!(%error, "network policy dependency scan failed");
+                        }
+                    }
+                }
+            }
+        }));
+    }
     if let Some(native_public_operation_executor) = native_public_operation_executor {
         // The cluster activation limiter exists in this process only while the
         // dispatcher does, so its heartbeat takes a sibling of the same token

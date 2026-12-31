@@ -573,6 +573,9 @@ impl std::fmt::Display for ForkSourceLifecycle {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForkTargetConfig {
+    /// The saved policy is uncomposed tenant intent (absent means inherit).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncomposed_policy: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub volume_encryption: bool,
     #[serde(

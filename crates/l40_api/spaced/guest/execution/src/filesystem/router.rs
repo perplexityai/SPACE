@@ -199,7 +199,7 @@ impl FilesystemHandle {
     }
 
     #[cfg(target_os = "linux")]
-    fn rpc_grants(&self) -> Result<Option<&crate::confinement::Ruleset>, Status> {
+    fn rpc_grants(&self) -> Result<Option<Arc<crate::confinement::Ruleset>>, Status> {
         let Backend::Workers(pool) = &self.backend else {
             return Ok(None);
         };
@@ -706,7 +706,7 @@ impl FilesystemHandle {
     }
 
     #[cfg(target_os = "linux")]
-    fn worker_pool(&self) -> Result<&super::worker::WorkerPool, Status> {
+    pub(crate) fn worker_pool(&self) -> Result<&super::worker::WorkerPool, Status> {
         let Backend::Workers(pool) = &self.backend else {
             return Err(Status::internal("filesystem worker backend is not enabled"));
         };

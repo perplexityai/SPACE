@@ -583,7 +583,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
                 .code(),
             tonic::Code::FailedPrecondition
         );
-        assert!(service.confinement_ack().is_none());
+        assert!(service.confinement_ack().unwrap().is_none());
     }
     let slot = allowed.join("slot");
     std::fs::write(&slot, b"").unwrap();
@@ -600,7 +600,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
             .code(),
         tonic::Code::FailedPrecondition
     );
-    let ack = service.confinement_ack().unwrap();
+    let ack = service.confinement_ack().unwrap().unwrap();
     wire(&limits)
         .verify_ack(None, Some(&ack), 7, "guest")
         .unwrap();

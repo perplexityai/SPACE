@@ -82,7 +82,7 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
         platform::{GuestOperation, GuestSetting},
     };
     use pplx_space_spaced_host_client::StartProcessOptions;
-    for supported in [false, true] {
+    for (supported, bounded) in [(false, false), (true, false), (true, true)] {
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("guest.sock");
         let mut platform =
@@ -109,6 +109,38 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
             .wait_ready(std::time::Duration::from_secs(1))
             .await
             .unwrap();
+        if bounded {
+            let ceiling = ConfinementProfile {
+                read_only: vec!["/data".into()],
+                ..Default::default()
+            };
+            let narrowed = ConfinementProfile::default();
+            for (revision, profile) in [
+                (7, &ceiling),
+                (8, &narrowed),
+                (8, &narrowed),
+                (9, &narrowed),
+            ] {
+                let ack = client
+                    .configure_confined_guest(profile.clone(), Some(ceiling.clone()), revision)
+                    .await
+                    .unwrap();
+                assert_eq!(ack.generation, revision);
+            }
+            for (revision, maximum) in [(8, ceiling), (10, narrowed.clone())] {
+                assert_eq!(
+                    client
+                        .configure_confined_guest(narrowed.clone(), Some(maximum), revision)
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::FailedPrecondition
+                );
+            }
+            fixture.stop().await;
+            bridge.abort();
+            continue;
+        }
         let mut options = StartProcessOptions {
             idempotency_key: Some(
                 pplx_space_guest_process::IdempotencyKey::parse("start-key").unwrap(),

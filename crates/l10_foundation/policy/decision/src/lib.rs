@@ -38,6 +38,51 @@ impl Decision {
     }
 }
 
+/// A domain keeps its own denial reason. Only a gap can take independent
+/// authority; an approval requirement is a constraint, not a gap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum Evidence<D> {
+    Prohibited(D),
+    ApprovalRequired,
+    Permitted,
+    Missing,
+}
+
+impl<D> Evidence<D> {
+    pub fn supplement(self, independent: Self) -> Self {
+        match (self, independent) {
+            (blocked @ Self::Prohibited(_), _) | (_, blocked @ Self::Prohibited(_)) => blocked,
+            (Self::ApprovalRequired, _) | (_, Self::ApprovalRequired) => Self::ApprovalRequired,
+            (Self::Permitted, _) | (_, Self::Permitted) => Self::Permitted,
+            _ => Self::Missing,
+        }
+    }
+
+    pub fn decision(self) -> Decision {
+        match self {
+            Self::Prohibited(_) | Self::Missing => Decision::Deny,
+            Self::ApprovalRequired => Decision::AskUser,
+            Self::Permitted => Decision::Allow,
+        }
+    }
+}
+
+/// A replacement masks its parent even after expiry. Absence alone inherits.
+pub fn replacement<T, Clock: Ord>(
+    value: Option<T>,
+    disabled: T,
+    prohibited: bool,
+    expires: Option<Clock>,
+    now: Clock,
+) -> Option<T> {
+    if prohibited || (value.is_some() && expires.is_some_and(|end| end <= now)) {
+        Some(disabled)
+    } else {
+        value
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     Read,
@@ -105,10 +150,21 @@ impl PathPolicy {
     }
 
     pub fn evaluate(&self, action: Action, path: impl AsRef<Path>) -> Decision {
-        self.matching_decision(action, path)
-            .ok()
-            .flatten()
-            .unwrap_or(Decision::Deny)
+        self.evidence(action, path).decision()
+    }
+
+    pub fn evidence(
+        &self,
+        action: Action,
+        path: impl AsRef<Path>,
+    ) -> Evidence<Option<InvalidRule>> {
+        match self.matching_decision(action, path) {
+            Err(error) => Evidence::Prohibited(Some(error)),
+            Ok(Some(Decision::Deny)) => Evidence::Prohibited(None),
+            Ok(Some(Decision::AskUser)) => Evidence::ApprovalRequired,
+            Ok(Some(Decision::Allow)) => Evidence::Permitted,
+            Ok(None) => Evidence::Missing,
+        }
     }
 
     /// Only Ok(None) is a permission gap. Neither invalid input nor an

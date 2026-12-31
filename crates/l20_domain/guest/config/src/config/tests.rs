@@ -98,6 +98,7 @@ fn patch_sets_and_clears_section_independently() {
 
     config.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::Set {
                     value: PrivilegeElevation::Enabled,
@@ -122,6 +123,7 @@ fn patch_sets_and_clears_section_independently() {
 
     config.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::InheritTemplateDefault),
                 ..Default::default()
@@ -137,6 +139,7 @@ fn patch_sets_and_clears_section_independently() {
 #[test]
 fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
     let patch = GuestConfigPatch {
+        confinement: None,
         access: Some(GuestAccessConfigPatch {
             privilege_elevation: Some(SettingPatch::Set {
                 value: PrivilegeElevation::Enabled,
@@ -170,6 +173,7 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
     // Patching a known setting must preserve unknown fields at both levels.
     forward.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::Set {
                     value: PrivilegeElevation::Disabled,
@@ -199,6 +203,7 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
     // unknown fields remain in either `access` or the top-level document.
     forward.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::InheritTemplateDefault),
                 ..Default::default()
@@ -235,6 +240,7 @@ fn escalation_timeout_defaults_to_five_minutes_and_revokes_on_expiry() {
     // Omitting `timeout` when enabling privilege elevation defaults to 300s.
     config.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::Set {
                     value: PrivilegeElevation::Enabled,
@@ -300,6 +306,7 @@ fn escalation_timeout_none_grants_permanent_elevation() {
 
     config.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::Set {
                     value: PrivilegeElevation::Enabled,
@@ -367,6 +374,7 @@ fn ssh_policy_resolves_narrows_and_expires_independently_of_privilege_elevation(
     // Enable privilege_elevation for 600s and ssh for 120s -> next expiry is ssh (+120s).
     override_doc.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(SettingPatch::Set {
                     value: PrivilegeElevation::Enabled,
@@ -431,6 +439,7 @@ fn stored_ssh_policy_preserves_unknown_fields_while_patch_rejects_them() {
     // Updating ssh via patch preserves unknown future fields on write-back.
     doc.apply_patch_at(
         GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: None,
                 ssh: Some(SettingPatch::Set {

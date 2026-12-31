@@ -552,29 +552,26 @@ impl NetworkPolicyV1 {
         port: Option<u16>,
         dns_allowed_ip: bool,
     ) -> EgressDecision {
-        match self.egress_match(ip, port) {
+        use pplx_space_policy_decision::Evidence;
+        let address = match self.egress_match(ip, port) {
             EgressAddressMatch::PlatformGuardrail { guardrail_id } => {
-                return EgressDecision::platform_guardrail(guardrail_id);
+                Evidence::Prohibited(DenyReason::PlatformGuardrail { guardrail_id })
             }
-            EgressAddressMatch::ExplicitDeny => {
-                return EgressDecision::Deny {
-                    reason: DenyReason::Rule,
-                };
-            }
-            EgressAddressMatch::ExplicitAllow => return EgressDecision::Allow,
-            EgressAddressMatch::NoMatch => {}
-        }
-
-        if dns_allowed_ip {
-            return EgressDecision::Allow;
-        }
-
-        if self.default_action().allows_egress() {
-            EgressDecision::Allow
+            EgressAddressMatch::ExplicitDeny => Evidence::Prohibited(DenyReason::Rule),
+            EgressAddressMatch::ExplicitAllow => Evidence::Permitted,
+            EgressAddressMatch::NoMatch => Evidence::Missing,
+        };
+        let other = if dns_allowed_ip || self.default_action().allows_egress() {
+            Evidence::Permitted
         } else {
-            EgressDecision::Deny {
+            Evidence::Missing
+        };
+        match address.supplement(other) {
+            Evidence::Permitted => EgressDecision::Allow,
+            Evidence::Prohibited(reason) => EgressDecision::Deny { reason },
+            _ => EgressDecision::Deny {
                 reason: DenyReason::Default,
-            }
+            },
         }
     }
 

@@ -1623,7 +1623,7 @@ async fn create_started_sandbox(
             name: None,
             user_id,
             org_id,
-            managed_by: "k8s",
+            managed_by: "space",
             template: "seed",
             content_hash: "sha256:cluster-admission-test",
             vcpu: None,

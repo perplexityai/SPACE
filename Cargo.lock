@@ -7323,6 +7323,7 @@ name = "pplx-space-guest-config"
 version = "0.8.4"
 dependencies = [
  "pplx-space-execution-spec",
+ "pplx-space-policy-decision",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -7736,6 +7737,7 @@ dependencies = [
  "pplx-space-common-proto-build",
  "pplx-space-domain-name",
  "pplx-space-ip-cidr",
+ "pplx-space-policy-decision",
  "prost",
  "rstest",
  "serde",
@@ -10365,6 +10367,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "nix 0.31.3",
+ "object",
  "pplx-space-cluster-id",
  "pplx-space-common-grpc",
  "pplx-space-env-vars",

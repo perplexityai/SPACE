@@ -8,6 +8,7 @@ space_rust_library(
         "src/registry.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
     },
     crate_features = [
@@ -19,6 +20,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/policy/decision:lib",
         "//crates/l20_domain/execution/spec:lib",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
@@ -37,6 +39,7 @@ space_rust_test(
         "src/registry/tests.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
     },
     crate_features = [
@@ -48,6 +51,7 @@ space_rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/policy/decision:lib",
         "//crates/l20_domain/execution/spec:lib",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",

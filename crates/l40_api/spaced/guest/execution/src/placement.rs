@@ -1,6 +1,72 @@
 use std::fs::File;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+pub(crate) struct DispatchTree {
+    leaf: std::path::PathBuf,
+    pub(crate) removed: Arc<std::sync::Mutex<bool>>,
+}
+
+#[cfg(target_os = "linux")]
+impl DispatchTree {
+    pub(crate) fn create(
+        parent: &ExecutionCgroups,
+        id: uuid::Uuid,
+    ) -> std::io::Result<(Self, ExecutionCgroups)> {
+        use std::os::fd::AsRawFd;
+        let procs = std::fs::read_link(format!(
+            "/proc/self/fd/{}",
+            parent.workloads_procs.as_raw_fd()
+        ))?;
+        let leaf = procs.with_file_name(format!("dispatch-{id}"));
+        std::fs::create_dir(&leaf)?;
+        let tree = Self {
+            leaf,
+            removed: Default::default(),
+        };
+        File::options()
+            .write(true)
+            .open(tree.leaf.join("cgroup.kill"))?;
+        let placement = ExecutionCgroups {
+            workloads_procs: Arc::new(
+                File::options()
+                    .write(true)
+                    .open(tree.leaf.join("cgroup.procs"))?,
+            ),
+            filesystem_procs: Arc::clone(&parent.filesystem_procs),
+        };
+        Ok((tree, placement))
+    }
+
+    /// Used only after the initial spawn has published. Removing a populated
+    /// cgroup fails even if the leader has exited or descendants changed PGID.
+    pub(crate) fn drain(&self) -> std::io::Result<bool> {
+        let mut removed = self
+            .removed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*removed {
+            std::fs::write(self.leaf.join("cgroup.kill"), b"1")?;
+            if !std::fs::read_to_string(self.leaf.join("cgroup.events"))?
+                .lines()
+                .any(|v| v == "populated 0")
+            {
+                return Ok(false);
+            }
+            std::fs::remove_dir(&self.leaf)?;
+            *removed = true;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DispatchTree {
+    fn drop(&mut self) {
+        let _ = self.drain();
+    }
+}
+
 /// Already-open placement handles. Construction never changes host cgroups.
 #[derive(Debug)]
 pub struct ExecutionCgroups {
@@ -23,6 +89,20 @@ pub struct ExecutionCgroups {
 }
 
 impl ExecutionCgroups {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn workloads_empty(&self) -> std::io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        let procs = std::fs::read_link(format!(
+            "/proc/self/fd/{}",
+            self.workloads_procs.as_raw_fd()
+        ))?;
+        Ok(
+            std::fs::read_to_string(procs.with_file_name("cgroup.events"))?
+                .lines()
+                .any(|line| line == "populated 0"),
+        )
+    }
+
     /// Retain caller-owned placement handles without changing host placement.
     ///
     /// Both handles must be opened atomically with close-on-exec before any

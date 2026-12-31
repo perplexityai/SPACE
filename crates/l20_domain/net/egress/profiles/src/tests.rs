@@ -166,18 +166,63 @@ fn composition_preserves_policy_and_deny_precedence(#[case] exemptions_enabled: 
 #[case("")]
 #[case("[]")]
 #[case("null")]
-#[case(r#"{"sensor":{"allow":[]}}"#)]
+#[case(r#"{"sensor":{"allow":[],"tls_interception_exemptions":[{"ip":"192.0.2.1"}]}}"#)]
 #[case(r#"{"Sensor":{"allow":[{"ip":"192.0.2.1"}]}}"#)]
 #[case(r#"{"":{"allow":[{"ip":"192.0.2.1"}]}}"#)]
 #[case(r#"{"sensor":{"allow":[{"ip":"not-an-ip"}]}}"#)]
 #[case(r#"{"sensor":{"allow":[{"domain":"not a domain"}]}}"#)]
 #[case(r#"{"sensor":{"allow":[{"unknown":"example.test"}]}}"#)]
 #[case(r#"{"sensor":{"allow":[{"wildcard_domain":"*.example.test"}]}}"#)]
+#[case(
+    r#"{"sensor":{"allow":[{"wildcard_domain":"*.example.test","ports":"443","protocol":"udp"}]}}"#
+)]
 #[case(r#"{"sensor":{"allow":[{"cidr":"192.0.2.0/33"}]}}"#)]
 #[case(r#"{"sensor":{"allow":[{"cidr":"2001:db8::/129"}]}}"#)]
 #[case(r#"{"sensor":{"allow":[{"ip":"192.0.2.1"}]},"sensor":{"allow":[{"ip":"192.0.2.2"}]}}"#)]
 fn rejects_invalid_or_unsupported_configuration(#[case] raw: &str) {
     EgressProfiles::from_config(raw).unwrap_err();
+}
+
+#[test]
+fn relay_profile_preserves_ports_and_explicit_denies() {
+    let profile = EgressProfiles::from_config(
+        r#"{"relay":{"allow":[{"wildcard_domain":"*.relay.example.test","ports":"443"}]}}"#,
+    )
+    .unwrap();
+    let mut base = NetworkPolicyV1::default();
+    base.egress.deny.push(EgressDestinationV1::Domain(
+        "blocked.relay.example.test".parse().unwrap(),
+    ));
+    let policy = profile.compose(&base, dns_resolver_allows);
+    let names = profile.select(Some("+relay"), true).unwrap();
+    let withdrawn = EgressProfiles::from_config(r#"{"relay":{"allow":[]}}"#)
+        .unwrap()
+        .resolve(&names)
+        .unwrap();
+    assert_eq!(withdrawn.compose(&base, dns_resolver_allows), base);
+    assert_eq!(
+        withdrawn
+            .compose_override(None, Some(&base), dns_resolver_allows)
+            .unwrap(),
+        None
+    );
+    EgressProfiles::default().resolve(&names).unwrap_err();
+    for (host, allowed) in [
+        ("one.relay.example.test", true),
+        ("two.one.relay.example.test", true),
+        ("blocked.relay.example.test", false),
+        ("relay.example.test", false),
+        ("unrelated.example.test", false),
+        ("notrelay.example.test", false),
+    ] {
+        let name = host.parse().unwrap();
+        assert_eq!(
+            policy.explicitly_allows_domain_port(&name, 443),
+            allowed,
+            "{host}"
+        );
+        assert!(!policy.explicitly_allows_domain_port(&name, 8443));
+    }
 }
 
 #[test]
@@ -333,6 +378,6 @@ fn persisted_selection_reads_back_saved_names() {
         EgressProfileSelection::from_persisted(vec!["sensor".into(), "Audit".into()])
             .unwrap_err()
             .to_string(),
-        "profile names must contain only lowercase letters, digits, and hyphens"
+        "profile names must contain 1 to 255 lowercase letters, digits, or hyphens"
     );
 }

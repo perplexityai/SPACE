@@ -332,6 +332,7 @@ fn an_agent_that_predates_ssh_does_not_block_a_later_enable() {
 #[test]
 fn a_patch_is_admitted_for_the_settings_it_names() {
     let access = |access| GuestConfigPatch {
+        confinement: None,
         access: Some(access),
     };
     let elevation = |value| {

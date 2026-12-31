@@ -314,7 +314,7 @@ pub const fn create_environment(runtime: RuntimeKind) -> GuestConfigEnvironment<
 
 /// Minimum requested or actual acknowledged coverage, independent of the
 /// guest mechanism. An RPC-only guest cannot constrain a program's own I/O.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum ConfinementLevel {
