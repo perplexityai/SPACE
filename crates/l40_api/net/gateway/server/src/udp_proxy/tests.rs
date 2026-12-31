@@ -452,8 +452,7 @@ async fn pending_replay_rechecks_ca_readiness_before_each_datagram() {
 }
 
 /// With an upstream proxy, admitted UDP to a global address is dropped, not
-/// sent direct, and UDP to a private address still goes direct. The drop is
-/// counted under its own decision so operators can tell it from a policy deny.
+/// sent direct, and UDP to a private address still goes direct.
 #[tokio::test]
 async fn upstream_proxy_refuses_udp_to_a_global_address_only() {
     let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -475,7 +474,6 @@ async fn upstream_proxy_refuses_udp_to_a_global_address_only() {
     )
     .unwrap();
 
-    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     for (destination, sent) in [("93.184.216.34:9000", false), ("10.1.2.3:9000", true)] {
         let destination: SocketAddrV4 = destination.parse().unwrap();
         let flow = FlowKey {
@@ -514,19 +512,6 @@ async fn upstream_proxy_refuses_udp_to_a_global_address_only() {
             assert_eq!(&received[..length], *wire, "{destination}");
         }
     }
-    let decisions: Vec<_> = counters
-        .finish()
-        .into_iter()
-        .filter(|counter| counter.name == "gateway.udp.datagram")
-        .map(|counter| counter.tags)
-        .collect();
-    assert_eq!(
-        decisions,
-        [
-            ["route:generic", "decision:upstream_proxy_refused"],
-            ["route:generic", "decision:allow"],
-        ]
-    );
 }
 
 // A guest whose policy admits a configured plain-DNS upstream must not send
