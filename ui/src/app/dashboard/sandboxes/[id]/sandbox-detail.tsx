@@ -492,7 +492,8 @@ function NodeSnapshotsTable({
         return <Tooltip title={target.row.timestamp}><span className="space-tabular">{at === null ? '-' : formatAge(new Date(at).toISOString(), nowMs)}</span></Tooltip>;
       },
     },
-    { title: 'Size', key: 'size', width: 100, render: (_, target) => <span className="space-tabular">{formatBytes(target.row.size_bytes)}</span> },
+    // The node inventory stores an unmeasured size as 0; named btrfs snapshots are never sized.
+    { title: 'Size', key: 'size', width: 100, render: (_, target) => <span className="space-tabular">{formatBytes(target.row.size_bytes || null)}</span> },
     {
       title: 'Action', key: 'action', width: 130,
       render: (_, target) => (
@@ -644,7 +645,10 @@ function SnapshotsCard({
   };
 
   const storageById = snapshotStorageById(sectionData(debug?.snapshots)?.snapshots ?? []);
-  const totalBytes = snapshots.reduce((acc, s) => acc + (s.size_bytes || 0), 0);
+  // Unknown when any listed size is unknown, rather than a partial sum.
+  const totalBytes = snapshots.some((s) => s.size_bytes == null)
+    ? null
+    : snapshots.reduce((acc, s) => acc + (s.size_bytes ?? 0), 0);
 
   const columns: ColumnsType<SnapshotInfo> = [
     { title: 'Name', dataIndex: 'id', ellipsis: true, render: (v: string) => <span className="space-mono">{v}</span> },
@@ -657,7 +661,7 @@ function SnapshotsCard({
     },
     { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <StatusPill tone={snapshotStateTone(v)}>{v}</StatusPill> },
     { title: 'Timestamp', dataIndex: 'timestamp', width: 200, render: (v: string | null) => <span className="space-tabular">{v ?? '-'}</span> },
-    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number) => <span className="space-tabular">{formatBytes(v)}</span> },
+    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number | null) => <span className="space-tabular">{formatBytes(v)}</span> },
     {
       title: 'Storage', width: 220,
       render: (_, record) => snapshotStorageLabel(storageById.get(snapshotKey(record.id))) ?? '',

@@ -785,7 +785,7 @@ function SnapshotsPanel({ sandboxId, ownOrg }: { sandboxId: string; ownOrg: bool
         return <span className="space-tabular">{v}</span>;
       },
     },
-    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number) => <span className="space-tabular">{v ? formatSnapshotBytes(v) : '0 B'}</span> },
+    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number | null) => <span className="space-tabular">{v == null ? '—' : v ? formatSnapshotBytes(v) : '0 B'}</span> },
   ];
 
   if (snapshotsOff) {

@@ -134,7 +134,7 @@ export interface SnapshotInfo {
   timestamp: string | null;
   label: string | null;
   retention_tier: string | null;
-  size_bytes: number;
+  size_bytes: number | null; // absent when unmeasured
 }
 
 export interface TemplateSnapshotInfo {
