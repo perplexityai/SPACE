@@ -2765,6 +2765,7 @@ fn the_move_deletes_old_and_warming_slots_first() {
         ("or nr ow nw", 2, true, Some(2)),
         ("or ow ow nr", 2, true, Some(2)),
         ("or ow ow- nr", 2, true, Some(1)),
+        ("ow ow-", 1, true, None),
         ("or nr nr", 2, true, Some(0)),
         ("nr nr nr", 2, true, Some(2)),
         ("or or nw nw", 2, false, Some(3)),
@@ -3325,21 +3326,17 @@ async fn fallback_excess_trim_skips_mismatched_slot_id_and_sends_uid_preconditio
         "mismatched row must not cause deletion of the sole valid warming Pod"
     );
 
-    // Part 3: an unobserved warming row with uid=None must be skipped rather
-    // than issuing a UID-less DELETE.
+    // Part 3: with target=1, 1 verified warming Pod + 1 unobserved uid=None row
+    // must count usable_count=1 and perform 0 deletes (neither deleting the sole
+    // verified Pod nor issuing a UID-less DELETE).
     let _uidless = p2.warming("pod-uidless").await?;
     let summary3 = reconciler
         .delete_excess_open_slots(&cfg2, Some(None), &snap2, &mut moving)
         .await?;
-    assert_eq!(summary3.deleted_excess_slots, 1);
-    assert_eq!(
-        *deleted.lock().unwrap(),
-        vec!["pod-valid-warming".to_owned()]
-    );
-    assert_eq!(
-        faults.delete_opts.lock().unwrap()[0]["preconditions"]["uid"],
-        "uid-valid",
-        "only the UID-verified row may be deleted; uid=None row must not trigger a UID-less DELETE"
+    assert_eq!(summary3.deleted_excess_slots, 0);
+    assert!(
+        deleted.lock().unwrap().is_empty(),
+        "unobserved uid=None row must not cause deletion of the sole verified warming Pod"
     );
     Ok(())
 }

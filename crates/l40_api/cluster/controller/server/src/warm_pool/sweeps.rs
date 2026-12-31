@@ -457,7 +457,7 @@ impl Reconciler {
             fallback_slots.unwrap_or_else(|| self.move_slots(config, open_slots, node_health));
         let usable_count = slots
             .iter()
-            .filter(|slot| !slot.pod_slot_id_mismatch)
+            .filter(|slot| slot.has_verified_identity())
             .count();
         let fallback_delete_count = usable_count.saturating_sub(target);
         if fallback_delete_count == 0 {
@@ -468,7 +468,7 @@ impl Reconciler {
         for (slot, uid) in slots
             .into_iter()
             .rev()
-            .filter(|slot| !slot.pod_slot_id_mismatch)
+            .filter(MoveSlot::has_verified_identity)
             .filter_map(|slot| slot.uid.map(|uid| (slot.slot, uid)))
             .take(fallback_delete_count)
         {
@@ -928,6 +928,10 @@ impl MoveSlot {
     fn is_ready(&self) -> bool {
         self.slot.state == PoolSlotState::Ready
     }
+
+    fn has_verified_identity(&self) -> bool {
+        !self.pod_slot_id_mismatch && self.uid.is_some()
+    }
 }
 
 /// A config's open slots while its slots move, from one read.
@@ -965,7 +969,13 @@ pub(super) fn next_move_delete(
     target: usize,
     labeled: bool,
 ) -> Option<(usize, String)> {
-    let count = |of: &dyn Fn(&MoveSlot) -> bool| slots.iter().filter(|slot| of(slot)).count();
+    let count = |of: &dyn Fn(&MoveSlot) -> bool| {
+        slots
+            .iter()
+            .filter(|slot| slot.has_verified_identity() && of(slot))
+            .count()
+    };
+    let usable_count = count(&|_| true);
     let extra = if labeled {
         MAX_MOVE_EXTRA_SLOTS
             .min(count(&|slot| slot.old))
@@ -973,7 +983,7 @@ pub(super) fn next_move_delete(
     } else {
         0
     };
-    if slots.len() <= target.saturating_add(extra) {
+    if usable_count <= target.saturating_add(extra) {
         return None;
     }
     let spare_ready = count(&MoveSlot::is_ready) > target;
@@ -982,7 +992,7 @@ pub(super) fn next_move_delete(
         .filter(|&(_, ready)| !ready || spare_ready)
         .find_map(|(old, ready)| {
             slots.iter().enumerate().rev().find_map(|(idx, slot)| {
-                (slot.old == old && slot.is_ready() == ready)
+                (slot.has_verified_identity() && slot.old == old && slot.is_ready() == ready)
                     .then(|| slot.uid.clone().map(|uid| (idx, uid)))
                     .flatten()
             })
