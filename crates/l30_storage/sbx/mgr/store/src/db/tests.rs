@@ -7795,6 +7795,7 @@ fn the_activity_timer_write_for_a_pod_compares_in_its_transaction() {
     use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
     let own = PodUid::parse("pod-a").unwrap();
     let other = PodUid::parse("pod-b").unwrap();
+    let read = |conn: &Connection, id: &str| get_sandbox(conn, id).unwrap().unwrap();
     let state = AutoLifecycleRuntimeState {
         last_access_at: Some(1_700_000_000),
         next_auto_event_at: Some(1_700_000_600),
@@ -7808,7 +7809,7 @@ fn the_activity_timer_write_for_a_pod_compares_in_its_transaction() {
             let before = snapshot(&conn);
             assert!(
                 matches!(
-                    update_auto_lifecycle_state_for_pod(&conn, &id, &state, &own),
+                    update_auto_lifecycle_state_for_pod(&conn, &read(&conn, &id), &state, &own),
                     Err(ActivationOperationError::OtherPod)
                 ),
                 "{case}"
@@ -7817,20 +7818,54 @@ fn the_activity_timer_write_for_a_pod_compares_in_its_transaction() {
         }
         let conn = test_conn();
         let id = live_row_of(&conn, live, Some(&own)).to_string();
-        update_auto_lifecycle_state_for_pod(&conn, &id, &state, &own).unwrap();
-        let row = get_sandbox(&conn, &id).unwrap().unwrap();
+        update_auto_lifecycle_state_for_pod(&conn, &read(&conn, &id), &state, &own).unwrap();
+        let row = read(&conn, &id);
         assert_eq!(row.auto_lifecycle_state, state, "{live}: own pod");
         assert_eq!(row.next_auto_event_at, state.next_auto_event_at, "{live}");
     }
+    let elsewhere = test_conn();
+    let id = live_row_of(&elsewhere, SandboxState::Started, Some(&own)).to_string();
     assert!(matches!(
-        update_auto_lifecycle_state_for_pod(
-            &test_conn(),
-            &SandboxId::new().to_string(),
-            &state,
-            &own
-        ),
+        update_auto_lifecycle_state_for_pod(&test_conn(), &read(&elsewhere, &id), &state, &own),
         Err(ActivationOperationError::MissingSandbox)
     ));
+}
+
+/// The activity timer write for a pod is refused with `Superseded`, writing
+/// nothing, when the row is no longer in the state, or on the node execution,
+/// of the row the caller read.
+#[test]
+fn the_activity_timer_write_for_a_pod_requires_the_row_it_was_computed_from() {
+    use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot, write_status};
+    let own = PodUid::parse("pod-a").unwrap();
+    let state = AutoLifecycleRuntimeState {
+        last_access_at: Some(1_700_000_000),
+        next_auto_event_at: Some(1_700_000_600),
+        ..Default::default()
+    };
+    for case in ["another state", "another execution"] {
+        let conn = test_conn();
+        let id = live_row_of(&conn, SandboxState::Started, Some(&own)).to_string();
+        let read = get_sandbox(&conn, &id).unwrap().unwrap();
+        if case == "another state" {
+            write_status(&conn, &id, SandboxState::Starting);
+        } else {
+            conn.execute(
+                "UPDATE sandboxes SET node_execution_id = ?2 WHERE id = ?1",
+                params![id, SandboxActivationAttemptId::new().to_string()],
+            )
+            .unwrap();
+        }
+        let before = snapshot(&conn);
+        assert!(
+            matches!(
+                update_auto_lifecycle_state_for_pod(&conn, &read, &state, &own),
+                Err(ActivationOperationError::Superseded)
+            ),
+            "{case}"
+        );
+        assert_unchanged(case, &before, &conn);
+    }
 }
 
 /// A row an activation is armed on, or a transition is moving, is answered
