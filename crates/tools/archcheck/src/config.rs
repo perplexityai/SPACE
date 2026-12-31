@@ -53,6 +53,9 @@ pub struct RulesConfig {
     /// `[rules.test_features]`; the rule checks nothing when absent.
     #[serde(default)]
     pub test_features: Option<TestFeaturesConfig>,
+    /// `[rules.must_finish]`; the rule checks nothing when absent.
+    #[serde(default)]
+    pub must_finish: Option<MustFinishConfig>,
 }
 
 /// One named instance of `pattern_ratchet`.
@@ -331,6 +334,15 @@ struct PolicyRules {
     crate_names: Option<PolicyTable>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MustFinishConfig {
+    pub guarded_calls: BehaviourConfig,
+    pub drop_sweeps: BehaviourConfig,
+    pub stale_entries: BehaviourConfig,
+    pub no_new_entries: BehaviourConfig,
+}
+
 /// The base branch's `ARCHITECTURE.toml`, given with `--base-architecture`.
 #[derive(Debug, Default)]
 pub enum BaseArchitecture {
@@ -348,6 +360,9 @@ pub struct BasePolicies {
     pub layers: BasePolicy<LayersPolicy>,
     /// The instances `[rules.pattern_ratchet]` configures, by name.
     pub pattern_ratchet: BasePolicy<BTreeSet<String>>,
+    /// Whether it has `[rules.must_finish]`: without it, the base branch's
+    /// allowlist is being made.
+    pub must_finish: BasePolicy<()>,
 }
 
 /// One rule's table of the base branch's copy: `Ok(None)` when the copy has
@@ -370,6 +385,7 @@ impl BaseArchitecture {
             crate_names: CrateNamesPolicy::parse(&text).map_err(unusable),
             layers: LayersPolicy::parse(&text).map_err(unusable),
             pattern_ratchet: pattern_ratchet_instances(&text).map_err(unusable),
+            must_finish: must_finish_table(&text).map_err(unusable),
         })))
     }
 }
@@ -391,6 +407,20 @@ fn pattern_ratchet_instances(text: &str) -> Result<Option<BTreeSet<String>>, tom
         .rules
         .pattern_ratchet
         .map(|instances| instances.into_keys().collect()))
+}
+
+fn must_finish_table(text: &str) -> Result<Option<()>, toml::de::Error> {
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        rules: Rules,
+    }
+    #[derive(Default, Deserialize)]
+    struct Rules {
+        must_finish: Option<toml::Table>,
+    }
+    let file: File = toml::from_str(text)?;
+    Ok(file.rules.must_finish.map(|_| ()))
 }
 
 /// `flatten` and `untagged` would lose the spans, so each behaviour is a

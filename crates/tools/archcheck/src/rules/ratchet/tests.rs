@@ -93,6 +93,9 @@ fn context(baseline: Baseline, files: &[(&str, &str)]) -> Context {
         crates: Vec::new(),
         catalogs: Vec::new(),
         sql_files: Vec::new(),
+        root: std::path::PathBuf::new(),
+        allowlist: crate::rules::Allowlist::default(),
+        base_allowlist: None,
     }
 }
 

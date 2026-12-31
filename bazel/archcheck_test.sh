@@ -49,6 +49,7 @@ entries=(
   architecture-baseline.toml
   crates
   db
+  must-finish-allowlist.toml
 )
 
 if [[ -n "${RUNFILES_DIR:-}" && -f "${RUNFILES_DIR}/${repo_prefix}/Cargo.toml" ]]; then
@@ -61,7 +62,7 @@ elif [[ -n "${RUNFILES_MANIFEST_FILE:-}" && -f "${RUNFILES_MANIFEST_FILE}" ]]; t
     [[ "${key}" == "${repo_prefix}/"* ]] || continue
     rel="${key#"${repo_prefix}"/}"
     case "${rel}" in
-      ARCHITECTURE.toml | Cargo.lock | Cargo.toml | architecture-baseline.toml | crates/* | db/*)
+      ARCHITECTURE.toml | Cargo.lock | Cargo.toml | architecture-baseline.toml | crates/* | db/* | must-finish-allowlist.toml)
         dir="${rel%/*}"
         if [[ "${dir}" != "${rel}" && -z "${seen_dirs[${dir}]+x}" ]]; then
           mkdir -p "${ws}/${dir}"

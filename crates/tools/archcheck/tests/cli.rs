@@ -12350,3 +12350,45 @@ fn test_features_configuration_errors() {
         assert!(found.stderr.contains(problem), "{name}: {}", found.stderr);
     }
 }
+
+/// `--base-must-finish` is what stops the list from growing.
+#[test]
+fn must_finish_fails_an_entry_the_base_list_lacks() {
+    let table = "[rules.must_finish]\n\
+                 guarded_calls = { mode = \"required\" }\n\
+                 drop_sweeps = { mode = \"required\" }\n\
+                 stale_entries = { mode = \"required\" }\n\
+                 no_new_entries = { mode = \"required\" }\n";
+    let list = "[[allow]]\nfile = \"crates/a/src/lib.rs\"\nfunction = \"Device::stop\"\n\
+                line = 2\ncrate = \"a\"\nresource = \"a device\"\nowner = \"a\"\n\
+                fix_by = \"2027-01-01\"\n";
+    let dir = workspace(&[
+        ("ARCHITECTURE.toml", format!("{CRATE_NAMES}{table}")),
+        (
+            "crates/a/src/lib.rs",
+            "pub struct Device;\nimpl Device { pub async fn stop(self) {} }\n".to_owned(),
+        ),
+        ("must-finish-allowlist.toml", list.to_owned()),
+        ("base-architecture.toml", table.to_owned()),
+        ("base-list.toml", String::new()),
+    ]);
+    let without = run(dir.path(), &[]);
+    assert_eq!(without.code, 0, "{}", without.stdout);
+    assert!(
+        without.stdout.contains(
+            "archcheck: must_finish.no_new_entries skipped (no --base-must-finish given)\n"
+        )
+    );
+    let path = |name: &str| dir.path().join(name).display().to_string();
+    let grown = run(
+        dir.path(),
+        &[
+            "--base-architecture",
+            &path("base-architecture.toml"),
+            "--base-must-finish",
+            &path("base-list.toml"),
+        ],
+    );
+    assert_eq!(grown.code, 1, "{}", grown.stdout);
+    assert!(grown.stdout.contains("must_finish.no_new_entries"));
+}

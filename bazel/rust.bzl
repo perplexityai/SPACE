@@ -985,6 +985,7 @@ def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
             "//:Cargo.toml",
             "//:architecture-baseline.toml",
             "//:db_inputs",
+            "//:must-finish-allowlist.toml",
             "//:workspace_crate_sources",
             binary,
             "@rules_rust//rust/toolchain:current_cargo_files",

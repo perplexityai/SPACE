@@ -25,6 +25,7 @@ use crate::{
     config::{ArchitectureConfig, BaseArchitecture, CONFIG_FILE, CrateNamesPolicy, LayersPolicy},
     renames::{Renames, RenamesError},
     rules::{self, Layers},
+    rules::{ALLOWLIST_FILE, Allowlist},
 };
 
 /// The root manifest, the workspace `cargo metadata` reads.
@@ -292,6 +293,13 @@ pub struct Context {
     /// Every `.sql` file under a member's `src/`, outside `tests/`
     /// directories, sorted by path; read only with `[rules.layers.state]`.
     pub sql_files: Vec<TextFile>,
+    /// The workspace root.
+    pub root: PathBuf,
+    /// `must-finish-allowlist.toml`, read only with `[rules.must_finish]`;
+    /// empty without the file.
+    pub allowlist: Allowlist,
+    /// The base branch's, given with `--base-must-finish`.
+    pub base_allowlist: Option<Allowlist>,
 }
 
 impl Context {
@@ -354,7 +362,16 @@ impl Context {
             ),
             None => (Vec::new(), Vec::new()),
         };
+        let allowlist_path = root.join(ALLOWLIST_FILE);
+        let allowlist = if config.rules.must_finish.is_some() && allowlist_path.exists() {
+            Allowlist::load(&allowlist_path)?
+        } else {
+            Allowlist::default()
+        };
         Ok(Self {
+            root: root.to_path_buf(),
+            allowlist,
+            base_allowlist: None,
             config,
             baseline,
             base_baseline: BaseBaseline::default(),
@@ -428,7 +445,7 @@ pub(crate) fn read(path: &Path) -> Result<String, LoadError> {
     })
 }
 
-fn parse_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, LoadError> {
+pub(crate) fn parse_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, LoadError> {
     parse_toml_with_text(path).map(|(value, _)| value)
 }
 

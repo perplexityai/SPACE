@@ -1107,3 +1107,12 @@ mode = "required"
 # (Test features).
 [rules.test_features.normal_edges]    # no test-only feature on a normal or build dependency
 mode = "required"
+
+# A future that must not be dropped unfinished returns
+# `pplx_space_must_finish::Guarded`. Every crate is checked; the calls that
+# do not do this yet are in must-finish-allowlist.toml.
+[rules.must_finish]
+guarded_calls = { mode = "required" }
+drop_sweeps = { mode = "required" }
+stale_entries = { mode = "required" }
+no_new_entries = { mode = "required" }

@@ -60,6 +60,7 @@ exports_files(
         "deny.toml",
         "examples/first_sandbox.py",
         "gazelle_python.yaml",
+        "must-finish-allowlist.toml",
         "infra/space/cluster/README.md",
         "infra/space/kind/charts/space-node-service/templates/_helpers.tpl",
         "infra/space/kind/charts/space-sandbox-manager-local/templates/daemonset.yaml",

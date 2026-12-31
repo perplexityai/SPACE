@@ -5444,6 +5444,7 @@ name = "pplx-space-archcheck"
 version = "0.8.4"
 dependencies = [
  "globset",
+ "proc-macro2",
  "regex",
  "rstest",
  "serde",

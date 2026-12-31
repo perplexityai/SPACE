@@ -10,6 +10,7 @@ cargo arch                             # human-readable report
 cargo arch --format rdjson             # reviewdog Diagnostic Format, for CI
 cargo arch --base-baseline <path>      # also compare with the base branch's baseline
 cargo arch --base-architecture <path>  # ... and with its ARCHITECTURE.toml
+cargo arch --base-must-finish <path>   # ... and with its must-finish-allowlist.toml
 cargo arch --base-baseline <path> --renames <path>  # ... pairing renamed files with their entries
 cargo arch --write-baseline            # update the baseline's entries; never adds one
 cargo arch --write-baseline=<table>    # update one table's entries, keeping the others
@@ -1138,6 +1139,41 @@ test-only feature when the rule was added, so a finding is fixed, not
 listed. `tests/repository.rs` fails if the table is removed or its mode
 lowered, since without `[rules.test_features]` the rule checks nothing.
 
+## Must finish
+
+A future runs only while it is awaited, so a timeout, a `select!` or an early
+return can stop a call partway. `must_finish` asks for the guard of
+[`pplx-space-must-finish`](../../l10_foundation/must/finish/README.md) in the
+future a call returns. It reads the sources of every workspace member.
+
+It judges each `pub` method of an inherent impl, and each method of a `pub`
+trait, that takes `self` by value or returns `Self`. `guarded_calls` fails one
+that is an `async fn`, or that returns `impl Future`, `dyn Future`,
+`BoxFuture` or a future of the crate with no `MustFinish` field. Return
+`Guarded<_, Policy>`, or such a future with the field, from a plain `fn`: a
+guard in `self` can be let go during the call, and one made inside an `async
+fn` does not exist before the first poll. `drop_sweeps` fails a policy that the
+crate's code names and that no `drop_sweep!` in its `src/` or `tests/` names.
+
+[`must-finish-allowlist.toml`](../../../must-finish-allowlist.toml) lists the
+calls that are not guarded yet, one `[[allow]]` entry each, with the file, the
+function path inside it, the line when listed, the crate, what a drop would
+leave behind, the owning area and a planned fix date. Entries match on file and
+function, not on the line; the date is not enforced.
+
+- `stale_entries` fails an entry whose call is guarded or gone.
+- `no_new_entries` fails an entry that the base branch's list lacks
+  (`--base-must-finish`). A renamed file keeps its entries: change their
+  `file`. While the base `ARCHITECTURE.toml` has no `[rules.must_finish]`, the
+  list is being made and nothing is compared.
+- `policy_changed` fails a tree that removes the table.
+
+The rule does not judge `&self` or `&mut self` methods, free functions,
+`pub(crate)` methods, methods a macro writes, a future behind a type alias, or
+a call that takes what it owns as an argument and does not return `Self`. It
+does not check that a sweep is compiled, or that a call does not let its guard
+go early. `scripts/move_crates.py` does not rewrite the list.
+
 ## Configuration and modes
 
 Each behaviour has a `mode`: `advisory` findings are reported, `required` ones
@@ -1228,8 +1264,10 @@ On pull requests and in the merge queue, the Rust clippy job in
 [`bazel-rust-static-ci.yml`](../../../.github/workflows/bazel-rust-static-ci.yml)
 runs archcheck (`//bazel:archcheck_runner`) with the arguments
 [`archcheck_base.sh`](../../../bazel/archcheck_base.sh) passes to `cargo
-arch --base-baseline <file> --renames <file> --base-architecture <file>`. The
-files are the baseline and `ARCHITECTURE.toml` of a base commit, or an empty
+arch --base-baseline <file> --renames <file> --base-architecture <file>
+--base-must-finish <file>`. The
+files are the baseline, `ARCHITECTURE.toml` and the must-finish list of a base
+commit, or an empty
 file for one the base lacks, and the renames git detects from that base to
 `HEAD` (`git diff -z --name-status --find-renames -l20000 --diff-filter=R`).
 
@@ -1243,6 +1281,12 @@ file for one the base lacks, and the renames git detects from that base to
   and a required finding fails the job. A merge group whose trees a passing
   pull request run already checked reuses that run (see
   [`merge-queue-ci.yml`](../../../.github/workflows/merge-queue-ci.yml)).
+
+`no_new_entries` of [`must_finish`](#must-finish) runs only in this step, so a
+push to `main` checks no growth; the hermetic `//bazel:repo_structure_test`
+checks everything else. Unlike the other comparisons, it fails the step in CI
+when the base or one of its two files cannot be read; locally it warns and is
+skipped.
 
 To run it locally, commit your changes and run `bash bazel/archcheck_base.sh`
 from the repository root. It compares with `git merge-base HEAD origin/main`
