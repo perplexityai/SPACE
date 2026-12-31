@@ -63,6 +63,7 @@ pub mod shutdown_events;
 mod twin_metadata_report;
 mod util;
 mod volume_ability_report;
+use volume_ability_report::OutboundNodeStatus;
 
 use cluster_reconcile_trigger::{ClusterReconcileTrigger, trigger_request_reason};
 #[cfg(any(test, feature = "test-support"))]
@@ -551,7 +552,7 @@ trait OutboundPublisher: Send + Sync {
         node_id: &str,
         node_role: Option<NodeRole>,
         scope: facets::FacetScope,
-        node_status: Option<PublishedNodeStatus>,
+        node_status: Option<OutboundNodeStatus>,
     ) -> Result<ReconcileStats, facets::OutboundError>;
 }
 
@@ -569,7 +570,7 @@ impl OutboundPublisher for ClusterApiPublisher {
         node_id: &str,
         node_role: Option<NodeRole>,
         scope: facets::FacetScope,
-        node_status: Option<PublishedNodeStatus>,
+        node_status: Option<OutboundNodeStatus>,
     ) -> Result<ReconcileStats, facets::OutboundError> {
         facet
             .run_outbound(node_id, node_role, scope, node_status)
@@ -1719,7 +1720,7 @@ impl NodeCtlWorker {
             .map(|(facet_name, items)| (facet_name.to_string(), items))
             .collect::<Vec<_>>();
         let mut jobs = Vec::new();
-        let mut node_status_for_batch: Option<Option<PublishedNodeStatus>> = None;
+        let mut node_status_for_batch: Option<Option<OutboundNodeStatus>> = None;
         for (facet_name, items) in scopes {
             let Some(facet) = facets::FacetKind::parse(&facet_name) else {
                 succeeded.copy_scope_from(&batch, &facet_name);
@@ -1915,13 +1916,13 @@ impl NodeCtlWorker {
     async fn node_status_for_publish(
         &mut self,
         label_given: Option<volume_ability_report::VolumeAbility>,
-    ) -> Option<PublishedNodeStatus> {
+    ) -> Option<OutboundNodeStatus> {
         if label_given.is_none() {
             self.volume_answer.start(&self.volume_parts).await;
         }
         let scheduling = self.scheduling_status_for_publish().await;
         let reads_twin_metadata = twin_metadata_report::read(self.template_manager.clone()).await;
-        let serves_s3_volumes = match label_given {
+        let ability = match label_given {
             Some(given) => {
                 let holds = given.holds(&*self.volume_parts);
                 // It can run out while the label is written or the status is
@@ -1932,15 +1933,15 @@ impl NodeCtlWorker {
                 {
                     node_objects.reconcile_s3_volume_ability(false).await;
                 }
-                holds
+                if holds { given } else { Default::default() }
             }
             None => self
                 .volume_answer
                 .current(&*self.volume_parts, self.poll_interval)
                 .await
-                .is_some_and(volume_ability_report::VolumeAbility::was_true),
+                .unwrap_or_default(),
         };
-        Some(PublishedNodeStatus {
+        let status = PublishedNodeStatus {
             scheduling_status: scheduling.status as i32,
             scheduling_reason: scheduling.reason,
             network_slots_ready: scheduling.ready,
@@ -1951,8 +1952,13 @@ impl NodeCtlWorker {
             network_slots_leased: scheduling.leased,
             network_pool_max_slots: scheduling.max_slots,
             node_ctl: Some(
-                self.node_ctl_status_for_publish(reads_twin_metadata, serves_s3_volumes),
+                self.node_ctl_status_for_publish(reads_twin_metadata, ability.was_true()),
             ),
+        };
+        Some(OutboundNodeStatus {
+            status,
+            ability,
+            sources: Arc::clone(&self.volume_parts),
         })
     }
 

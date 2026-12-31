@@ -660,7 +660,7 @@ async fn the_published_status_carries_the_s3_volume_ability() {
         let published = worker
             .node_status_for_publish(None)
             .await
-            .and_then(|status| status.node_ctl)
+            .and_then(|status| status.status.node_ctl)
             .expect("a node-ctl status");
         assert_eq!(published.serves_s3_volumes, Some(serves));
     }
@@ -1017,7 +1017,7 @@ async fn a_status_with_no_answer_yet_offers_no_s3_volumes() {
         .expect("the status waited for a hung process")
         .expect("a node status");
 
-    let node_ctl = status.node_ctl.expect("node-ctl status");
+    let node_ctl = status.status.node_ctl.expect("node-ctl status");
     assert_eq!(node_ctl.serves_s3_volumes, Some(false));
 }
 
@@ -1124,6 +1124,18 @@ impl NodeObjectReconciles for SlowLabel {
     }
 }
 
+/// Records each value the Node label is given.
+struct Labels(Arc<std::sync::Mutex<Vec<bool>>>);
+
+#[tonic::async_trait]
+impl NodeObjectReconciles for Labels {
+    async fn reconcile_node_objects(&mut self) {}
+
+    async fn reconcile_s3_volume_ability(&mut self, serves_s3_volumes: bool) {
+        self.0.lock().expect("labels lock").push(serves_s3_volumes);
+    }
+}
+
 /// Every part says yes; node-api's report stops counting at the given time.
 struct NodeApiEnds(tokio::time::Instant);
 
@@ -1177,6 +1189,41 @@ async fn an_ability_that_expires_while_the_node_is_labelled_is_taken_back() {
     assert_eq!(published, [Some(false)]);
 }
 
+/// A publish collects its inventory before it sends, and an answer that runs
+/// out meanwhile is not sent as true.
+#[tokio::test]
+async fn an_ability_that_expires_before_the_send_is_not_sent_as_true() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cluster = ScriptedCluster::new(Duration::from_secs(2), |_, _, _| None);
+    let (mut worker, _tx, _db, _passes) =
+        worker_publishing_to(dir.path(), cluster.clone(), Box::new(NoOrphanInventory)).await;
+    // Paused only now: opening the database waits on real time.
+    tokio::time::pause();
+    cluster
+        .origin
+        .set(tokio::time::Instant::now())
+        .expect("set once");
+    // One second of the report is left, and collecting takes two.
+    worker.volume_parts = Arc::new(NodeApiEnds(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+    ));
+    let labels = Arc::new(std::sync::Mutex::new(Vec::new()));
+    worker.node_objects = Some(Box::new(Labels(labels.clone())));
+
+    worker
+        .run_outbound_sync(
+            facets::periodic_outbound_refs(),
+            OutboundPass::Scheduled,
+            CancellationToken::new(),
+        )
+        .await;
+
+    // True when the label was written and when the status was built.
+    assert_eq!(*labels.lock().expect("labels lock"), [true]);
+    let sent = cluster.abilities.lock().expect("abilities lock").clone();
+    assert_eq!(sent, [Some(false)]);
+}
+
 /// One publish the scripted cluster saw, in seconds after the worker started.
 #[derive(Clone, Copy, Debug)]
 struct PublishAttempt {
@@ -1206,7 +1253,7 @@ struct ScriptedCluster {
     latency: Duration,
     fails: FailureScript,
     attempts: Mutex<Vec<PublishAttempt>>,
-    /// The S3 volume ability in each node status published.
+    /// The S3 volume ability in each node status, as it was sent.
     abilities: Mutex<Vec<Option<bool>>>,
     in_flight: Mutex<BTreeMap<facets::FacetKind, usize>>,
     max_in_flight: std::sync::atomic::AtomicUsize,
@@ -1277,15 +1324,8 @@ impl OutboundPublisher for ScriptedCluster {
         _node_id: &str,
         _node_role: Option<NodeRole>,
         _scope: facets::FacetScope,
-        node_status: Option<PublishedNodeStatus>,
+        node_status: Option<OutboundNodeStatus>,
     ) -> Result<ReconcileStats, facets::OutboundError> {
-        if facet == facets::FacetKind::NodeStatus {
-            self.abilities.lock().expect("abilities lock").push(
-                node_status
-                    .and_then(|status| status.node_ctl)
-                    .and_then(|status| status.serves_s3_volumes),
-            );
-        }
         let started = self.elapsed();
         let earlier = self.starts_of(facet);
         {
@@ -1295,7 +1335,16 @@ impl OutboundPublisher for ScriptedCluster {
             self.max_in_flight
                 .fetch_max(*count, std::sync::atomic::Ordering::SeqCst);
         }
+        // What a real publish does first: collect its inventory, then send.
         tokio::time::sleep(self.latency).await;
+        if facet == facets::FacetKind::NodeStatus {
+            self.abilities.lock().expect("abilities lock").push(
+                node_status
+                    .map(volume_ability_report::OutboundNodeStatus::at_send)
+                    .and_then(|status| status.node_ctl)
+                    .and_then(|status| status.serves_s3_volumes),
+            );
+        }
         *self
             .in_flight
             .lock()

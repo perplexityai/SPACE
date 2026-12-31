@@ -3,6 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use crate::volume_ability_report::OutboundNodeStatus;
 use pplx_space_accounts::SandboxOwner;
 use pplx_space_net_common::proto::{
     NetworkPolicyApplyDecision, NetworkPolicySource, NetworkPolicyV1 as ProtoNetworkPolicyV1,
@@ -12,7 +13,7 @@ use pplx_space_node_api_client::proto::{
     GetNodeNetworkPolicyStateResponse, GetNodeSandboxDesiredStateRequest,
     GetNodeTemplateBaseSnapshotPolicyStateRequest, GetNodeTemplateDesiredStateRequest, NodeRole,
     PendingLocalBackupReport, PublishNodeStateRequest, PublishSandboxPortExposureStatesRequest,
-    PublishedNodeStatus, PublishedSandboxState, PublishedTemplateState, SandboxNetworkPolicyState,
+    PublishedSandboxState, PublishedTemplateState, SandboxNetworkPolicyState,
     SandboxPortApplyStateKind, SandboxPortDesiredStateKind, SandboxPortExposureApplyState,
     SandboxPortExposureDesiredState, SandboxPortProtocol,
 };
@@ -192,7 +193,7 @@ struct NodeStatePublish {
     templates: Vec<PublishedTemplateState>,
     sandboxes_seen: u64,
     templates_seen: u64,
-    node_status: Option<PublishedNodeStatus>,
+    node_status: Option<OutboundNodeStatus>,
     execution_observation: Option<execution_inventory::CollectedExecutionInventory>,
     auto_lifecycle_delete_completions: Vec<AutoLifecycleDeleteCompletion>,
     /// `None` is "this publish carries no report", which is what a delta
@@ -434,7 +435,7 @@ impl FacetKind {
         node_id: &str,
         node_role: Option<NodeRole>,
         scope: FacetScope,
-        node_status: Option<PublishedNodeStatus>,
+        node_status: Option<OutboundNodeStatus>,
     ) -> Result<ReconcileStats, OutboundError> {
         match self {
             Self::NetworkPolicy => {
@@ -541,7 +542,7 @@ async fn publish_node_state(
             template_inventory_complete: state.template_inventory_complete,
             templates: state.templates,
             role: proto_node_role(node_role),
-            node_status: state.node_status,
+            node_status: state.node_status.map(OutboundNodeStatus::at_send),
             execution_inventory,
             execution_observation,
             auto_lifecycle_delete_completions: state.auto_lifecycle_delete_completions,

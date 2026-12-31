@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use pplx_space_common_grpc::ExpectedGrpcStatus;
+use pplx_space_node_api_client::proto::PublishedNodeStatus;
 use pplx_space_node_mgr_client::NodeManagerGrpcClient;
 use pplx_space_node_mgr_client::proto::{
     GetVolumeCapabilitiesRequest as NodeQuestion, GetVolumeCapabilitiesResponse as NodeAnswer,
@@ -118,6 +119,28 @@ impl VolumeAbility {
     /// Whether it did when this was taken, whatever the time is now.
     pub(crate) fn was_true(self) -> bool {
         self.0.is_some()
+    }
+}
+
+/// A node status on its way to the cluster, with what its `serves_s3_volumes`
+/// rests on. A publish collects its inventory first, and the answer can run out
+/// meanwhile, so the status is only given out through [`Self::at_send`].
+#[derive(Clone)]
+pub(crate) struct OutboundNodeStatus {
+    pub(crate) status: PublishedNodeStatus,
+    pub(crate) ability: VolumeAbility,
+    pub(crate) sources: Arc<dyn VolumePartSources>,
+}
+
+impl OutboundNodeStatus {
+    /// The status to send now.
+    pub(crate) fn at_send(mut self) -> PublishedNodeStatus {
+        if !self.ability.holds(&*self.sources)
+            && let Some(node_ctl) = &mut self.status.node_ctl
+        {
+            node_ctl.serves_s3_volumes = Some(false);
+        }
+        self.status
     }
 }
 
