@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use nix::sys::resource::{Resource, setrlimit};
@@ -1090,7 +1091,9 @@ async fn an_end_of_a_folder_that_is_not_there_holds_once_it_is() {
 
 /// Whether there is a gate for the folder `directory`.
 fn has_gate(directory: &Path) -> bool {
-    super::gates().contains_key(&directory.canonicalize().unwrap())
+    super::gates()
+        .running
+        .contains_key(&directory.canonicalize().unwrap())
 }
 
 #[tokio::test]
@@ -1113,10 +1116,10 @@ async fn a_folder_keeps_a_gate_only_while_it_has_a_helper_or_is_ended() {
     );
     assert!(!has_gate(directory), "after a start that failed");
 
+    // An end of a folder in which nothing runs makes none.
     end_helper(directory).await;
-    assert!(has_gate(directory), "while ended");
+    assert!(!has_gate(directory), "while ended");
     open_helper(directory).await;
-    assert!(!has_gate(directory), "after an open");
 }
 
 /// The place of a dropped build at the gate is free before its helper is
@@ -1341,4 +1344,154 @@ async fn a_folder_that_cannot_be_resolved_gets_no_helper() {
         reason.starts_with("cannot resolve the volume directory: "),
         "{reason}"
     );
+}
+
+/// Whether a start by `directory` is refused as ended.
+async fn is_ended(request: &BuildRequest, directory: &Path) -> bool {
+    refused_at(request.clone(), directory).await == ENDED
+}
+
+#[tokio::test]
+async fn an_ended_path_stays_ended_when_its_link_changes() {
+    let linked = Linked::new();
+    let (link, request) = (linked.link.as_path(), &linked.locked.request);
+    let (first, other) = (linked.locked.directory.path(), linked.other.path());
+    end_helper(link).await;
+
+    retarget(link, other);
+
+    assert!(is_ended(request, link).await);
+    assert!(is_ended(request, first).await);
+    assert!(!is_ended(request, other).await);
+    // Neither folder is the path that was ended.
+    for directory in [other, first] {
+        open_helper(directory).await;
+        assert!(is_ended(request, link).await, "{}", directory.display());
+    }
+    assert!(is_ended(request, first).await);
+    open_helper(link).await;
+    assert!(!is_ended(request, link).await);
+    assert!(!is_ended(request, first).await);
+}
+
+#[tokio::test]
+async fn a_path_that_is_ended_after_its_link_changed_stays_ended_when_it_changes_again() {
+    let mut linked = Linked::new();
+    let (link, third) = (linked.link.clone(), tempfile::tempdir().unwrap());
+    let first = linked.locked.directory.path().to_owned();
+    let other = linked.other.path().to_owned();
+    ended_through(&mut linked.locked, &link, &link, || retarget(&link, &other)).await;
+
+    retarget(&link, third.path());
+
+    let request = &linked.locked.request;
+    for directory in [&link, &first, &other] {
+        assert!(
+            is_ended(request, directory).await,
+            "{}",
+            directory.display()
+        );
+    }
+    open_helper(&link).await;
+    for directory in [&link, &first, &other] {
+        assert!(
+            !is_ended(request, directory).await,
+            "{}",
+            directory.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_path_that_only_started_a_helper_neither_holds_nor_lifts_an_end() {
+    let mut linked = Linked::new();
+    let link = linked.link.clone();
+    let first = linked.locked.directory.path().to_owned();
+    ended_through(&mut linked.locked, &link, &first, || {}).await;
+
+    retarget(&link, linked.other.path());
+
+    let request = &linked.locked.request;
+    assert!(!is_ended(request, &link).await);
+    open_helper(&link).await;
+    assert!(is_ended(request, &first).await);
+    open_helper(&first).await;
+    assert!(!is_ended(request, &first).await);
+}
+
+/// Polls `work` once, and lets no other task run before that or after it.
+async fn is_pending<F: Future>(work: &mut Pin<Box<F>>) -> bool {
+    std::future::poll_fn(|context| Poll::Ready(work.as_mut().poll(context).is_pending())).await
+}
+
+#[tokio::test]
+async fn an_open_does_not_lift_an_end_that_is_asked_after_it() {
+    let locked = Locked::new();
+    let directory = locked.directory.path();
+    let waiting = helper("child_that_merges");
+    let mut build = Box::pin(waiting.build(&locked.request));
+    started(&mut build, directory).await;
+    let mut first = Box::pin(end_helper(directory));
+    let mut open = Box::pin(open_helper(directory));
+    let mut second = Box::pin(end_helper(directory));
+    // Each is asked, in this order, while the helper is not reaped.
+    assert!(is_pending(&mut first).await);
+    assert!(is_pending(&mut open).await);
+    assert!(is_pending(&mut second).await);
+
+    let all = async { tokio::join!(first, open, second, build) };
+    tokio::time::timeout(Duration::from_secs(10), all)
+        .await
+        .expect("all end");
+
+    assert!(is_ended(&locked.request, directory).await);
+}
+
+/// The runtime of a build ends while its helper is told to end.
+#[test]
+fn an_end_of_a_helper_of_a_runtime_that_is_gone_is_lifted() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (first, second) = (runtime(), runtime());
+    let locked = Locked::new();
+    let directory = locked.directory.path();
+    let waiting = helper("child_that_merges");
+    let mut build = Box::pin(waiting.build(&locked.request));
+    first.block_on(async {
+        started(&mut build, directory).await;
+        let mut end = Box::pin(end_helper(directory));
+        assert!(is_pending(&mut end).await);
+    });
+    drop(first);
+    drop(build);
+
+    second.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), open_helper(directory))
+            .await
+            .expect("no helper is left");
+        drop(locked.lock);
+        assert_built(&waiting.build(&locked.request).await);
+    });
+}
+
+/// The end was asked by a path through a link, when the folder was not there,
+/// and the open by the path of the folder.
+#[tokio::test]
+async fn a_folder_that_was_not_there_is_opened_by_its_own_path() {
+    let parent = tempfile::tempdir().unwrap();
+    let request = request(parent.path());
+    let (real, link) = (parent.path().join("real"), parent.path().join("link"));
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let spelled = link.join("volume");
+    end_helper(&spelled).await;
+    fs::create_dir(&spelled).unwrap();
+
+    open_helper(&real.join("volume")).await;
+
+    assert!(!is_ended(&request, &spelled).await);
 }

@@ -2,7 +2,7 @@
 //! and what the process does first, [`confine_helper`]. See "The helper
 //! process" in `README.md`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
@@ -112,24 +112,47 @@ impl Default for Room {
     }
 }
 
-/// The helpers of one volume directory. It is kept while a helper of it runs
-/// or it is closed.
+/// The helpers that run in one folder. It is forgotten once none does.
 #[derive(Default)]
 struct Gate {
-    /// The paths that a helper was started or ended with. A link may name
-    /// another folder later, and a folder may be gone, so such a path is not
-    /// always resolved to this folder again.
+    /// The paths that a helper was started with. A link may name another folder
+    /// later, and a folder may be gone, so such a path is not always resolved
+    /// to this folder again.
     names: BTreeSet<PathBuf>,
-    /// No helper starts.
-    closed: bool,
-    /// Tells the helpers that run to end. Each holds a receiver until its
-    /// process is reaped.
+    /// Tells the helpers that run to end. Each holds a receiver, in a
+    /// [`Place`].
     end: watch::Sender<bool>,
 }
 
-/// The gates by [`directory_key`].
-fn gates() -> MutexGuard<'static, HashMap<PathBuf, Gate>> {
-    static GATES: LazyLock<Mutex<HashMap<PathBuf, Gate>>> = LazyLock::new(Mutex::default);
+/// What [`end_helper`] was asked for by one path, and no open has lifted.
+#[derive(Default)]
+struct Ended {
+    /// The folders in which no helper starts.
+    folders: BTreeSet<PathBuf>,
+    /// The number of the last call that asked for it.
+    asked: u64,
+}
+
+#[derive(Default)]
+struct Gates {
+    /// By [`directory_key`].
+    running: HashMap<PathBuf, Gate>,
+    /// By the path as [`end_helper`] was given it.
+    ended: BTreeMap<PathBuf, Ended>,
+    /// Numbers the calls of [`end_helper`] and [`open_helper`].
+    calls: u64,
+}
+
+impl Gates {
+    fn is_ended(&self, folder: &Path) -> bool {
+        self.ended
+            .values()
+            .any(|ended| ended.folders.contains(folder))
+    }
+}
+
+fn gates() -> MutexGuard<'static, Gates> {
+    static GATES: LazyLock<Mutex<Gates>> = LazyLock::new(Mutex::default);
     GATES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -140,80 +163,125 @@ fn directory_key(directory: &Path) -> PathBuf {
     std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_owned())
 }
 
-/// Kills every helper of `directory` and returns once each is reaped. None
-/// starts there until [`open_helper`]. The folder is known by what the path
-/// resolves to, and by the same spelling of the path where a helper was started
-/// or ended with it.
+/// Kills the helpers of `directory` and returns once each is reaped. They are
+/// those of the folder that the path names, and those that were started with
+/// the same spelling of the path. Until an [`open_helper`], none starts in those
+/// folders, and none is started by this path, whatever it names by then.
 pub async fn end_helper(directory: &Path) {
     let key = directory_key(directory);
     let ends: Vec<_> = {
         let mut gates = gates();
-        let gate = gates.entry(key.clone()).or_default();
-        gate.names.insert(directory.to_owned());
-        gates
-            .iter_mut()
-            .filter(|(at, gate)| **at == key || gate.names.contains(directory))
-            .map(|(_, gate)| {
-                gate.closed = true;
+        let gates = &mut *gates;
+        let mut folders = BTreeSet::from([key]);
+        folders.extend(
+            gates
+                .running
+                .iter()
+                .filter(|(_, gate)| gate.names.contains(directory))
+                .map(|(folder, _)| folder.clone()),
+        );
+        let ends = folders
+            .iter()
+            .filter_map(|folder| gates.running.get(folder))
+            .map(|gate| {
                 gate.end.send_replace(true);
                 gate.end.clone()
             })
-            .collect()
+            .collect();
+        gates.calls += 1;
+        let ended = gates.ended.entry(directory.to_owned()).or_default();
+        ended.asked = gates.calls;
+        ended.folders.extend(folders);
+        ends
     };
     for end in ends {
         end.closed().await;
     }
 }
 
-/// Lets helpers of `directory` start again. When an [`end_helper`] is under
-/// way, it first waits until every helper is reaped: an end that was asked for
-/// is not taken back before its helper has seen it.
+/// Lifts the ends that were asked before this call by the same spelling of
+/// `directory`, or by a path that still names the folder it ended. When a
+/// helper of such an end is not reaped, it first waits for that: an end that
+/// was asked for is not taken back before its helper has seen it.
 pub async fn open_helper(directory: &Path) {
     let key = directory_key(directory);
+    let asked = {
+        let mut gates = gates();
+        gates.calls += 1;
+        gates.calls
+    };
     loop {
-        let end = {
+        // Which of the ended paths name the folder now. Not resolved with the
+        // gates held.
+        let spelled: Vec<PathBuf> = gates().ended.keys().cloned().collect();
+        let same: BTreeSet<PathBuf> = spelled
+            .into_iter()
+            .filter(|spelled| directory_key(spelled) == key)
+            .collect();
+        let busy = {
             let mut gates = gates();
-            let ended = |at: &PathBuf, gate: &Gate| {
-                gate.closed && (*at == key || gate.names.contains(directory))
+            let lifts = |spelled: &PathBuf, ended: &Ended| {
+                // The folder that a path named at its end, or the path itself
+                // where the folder was not there then.
+                let of_folder = same.contains(spelled)
+                    && (ended.folders.contains(&key) || ended.folders.contains(spelled));
+                ended.asked < asked && (spelled == directory || of_folder)
             };
-            // Every helper of such an end is reaped. The next ones get a
-            // channel of their own: an end that has yet to run again would
-            // otherwise wait for them too.
-            gates.retain(|at, gate| !ended(at, gate) || gate.end.receiver_count() > 0);
-            gates
+            // Each helper in an ended folder was told to end, and none starts there.
+            let busy = gates
+                .ended
                 .iter()
-                .find(|(at, gate)| ended(at, gate))
-                .map(|(_, gate)| gate.end.clone())
+                .filter(|(spelled, ended)| lifts(spelled, ended))
+                .flat_map(|(_, ended)| &ended.folders)
+                .find_map(|folder| gates.running.get(folder))
+                .map(|gate| gate.end.clone());
+            if busy.is_none() {
+                gates.ended.retain(|spelled, ended| !lifts(spelled, ended));
+            }
+            busy
         };
-        let Some(end) = end else {
+        let Some(end) = busy else {
             return;
         };
         end.closed().await;
     }
 }
 
-/// Lets a helper start that works in the folder `resolved`, asked for by the
-/// path `spelled`, unless it is ended. The helper holds the receiver until it is
-/// reaped.
-fn enter_gate(spelled: &Path, resolved: &Path) -> Option<watch::Receiver<bool>> {
-    let now = directory_key(spelled);
-    let mut gates = gates();
-    // What the path names by now, as a link may have changed; and the path
-    // itself, under which an end of a folder that was not there is kept.
-    let closed = [resolved, now.as_path(), spelled]
-        .iter()
-        .any(|at| gates.get(*at).is_some_and(|gate| gate.closed));
-    if closed {
-        return None;
+/// The place of a helper at the gate of its folder, held until its process is
+/// reaped, or until the runtime that runs it is gone.
+struct Place(Option<watch::Receiver<bool>>);
+
+impl Place {
+    async fn told_to_end(&mut self) {
+        if let Some(end) = &mut self.0 {
+            let _ = end.wait_for(|end| *end).await;
+        }
     }
-    let gate = gates.entry(resolved.to_owned()).or_default();
-    gate.names.insert(spelled.to_owned());
-    Some(gate.end.subscribe())
 }
 
-/// Forgets the open gates that no helper holds.
-fn retire_gates() {
-    gates().retain(|_, gate| gate.closed || gate.end.receiver_count() > 0);
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut gates = gates();
+        drop(self.0.take());
+        // A gate is kept only while a helper has a place at it.
+        gates
+            .running
+            .retain(|_, gate| gate.end.receiver_count() > 0);
+    }
+}
+
+/// Lets a helper start that works in the folder `resolved`, asked for by the
+/// path `spelled`, unless it is ended.
+fn enter_gate(spelled: &Path, resolved: &Path) -> Option<Place> {
+    // What the path names by now, as a link may have changed.
+    let now = directory_key(spelled);
+    let mut gates = gates();
+    if gates.ended.contains_key(spelled) || gates.is_ended(resolved) || gates.is_ended(&now) {
+        return None;
+    }
+    let gate = gates.running.entry(resolved.to_owned()).or_default();
+    gate.names.insert(spelled.to_owned());
+    Some(Place(Some(gate.end.subscribe())))
 }
 
 /// A helper whose process is not reaped yet.
@@ -384,7 +452,7 @@ impl HelperProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         reaped_the_dropped().await;
-        let Some(ends) = enter_gate(spelled, &request.directory) else {
+        let Some(place) = enter_gate(spelled, &request.directory) else {
             return Ok(BuildOutcome::Failed {
                 reason: ENDED.to_owned(),
             });
@@ -402,7 +470,7 @@ impl HelperProcess {
         });
         tokio::spawn(async move {
             let _reaped = reaped;
-            helper.watch(command, input, request, ends, answer).await;
+            helper.watch(command, input, request, place, answer).await;
         });
         answered
             .await
@@ -414,13 +482,13 @@ impl HelperProcess {
         command: Command,
         input: Vec<u8>,
         request: BuildRequest,
-        mut ends: watch::Receiver<bool>,
+        mut place: Place,
         mut answer: oneshot::Sender<io::Result<BuildOutcome>>,
     ) {
         let outcome = match spawn(command).await {
             Ok(child) => {
                 let outcome = self
-                    .watched(child, input, &request, &mut ends, &mut answer)
+                    .watched(child, input, &request, &mut place, &mut answer)
                     .await;
                 // Nobody waits: a later helper may write that name by now.
                 if !answer.is_closed() && !matches!(outcome, Ok(BuildOutcome::Built { .. })) {
@@ -432,8 +500,7 @@ impl HelperProcess {
             Err(error) => Err(error),
         };
         // Before the answer: a caller that has it may count the helper as gone.
-        drop(ends);
-        retire_gates();
+        drop(place);
         let _ = answer.send(outcome);
     }
 
@@ -442,7 +509,7 @@ impl HelperProcess {
         mut child: Child,
         input: Vec<u8>,
         request: &BuildRequest,
-        ends: &mut watch::Receiver<bool>,
+        place: &mut Place,
         waiter: &mut oneshot::Sender<io::Result<BuildOutcome>>,
     ) -> io::Result<BuildOutcome> {
         let (stdin, stdout, stderr) =
@@ -468,7 +535,7 @@ impl HelperProcess {
         };
         let ended = tokio::select! {
             ended = work => Ok(ended),
-            () = async { let _ = ends.wait_for(|end| *end).await; } => gone(),
+            () = place.told_to_end() => gone(),
             () = waiter.closed() => gone(),
             () = stalled(pid, self.stall_limit) => Err(BuildOutcome::Failed {
                 reason: format!(
