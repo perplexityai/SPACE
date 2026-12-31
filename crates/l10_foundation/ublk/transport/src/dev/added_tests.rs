@@ -250,3 +250,17 @@ async fn a_delete_after_a_failed_open_keeps_the_claim_of_a_command_with_no_end()
         assert!(is_claimed(&other));
     }
 }
+
+#[test]
+fn the_error_of_a_queue_is_logged_once() {
+    let logged = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = std::rc::Rc::clone(&logged);
+    crate::log_order_tests::on_log(move |message| seen.borrow_mut().push(message.to_owned()));
+    let (failures, _stored) = tokio::sync::watch::channel(None);
+    let (done, result) = tokio::sync::oneshot::channel();
+    let (report, _call) = QueueReport::new(0, failures, done, LIMITS.queue_setup, None);
+    report.end(Err(super::QueueWorkError::NoResult));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(super::Queue::Running(result).poll_end(&mut context));
+    assert_eq!(*logged.borrow(), ["ublk queue failed"]);
+}

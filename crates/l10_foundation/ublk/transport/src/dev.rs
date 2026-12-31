@@ -860,11 +860,8 @@ impl Queue {
             let Poll::Ready(sent) = Pin::new(result).poll(cx) else {
                 return false;
             };
-            let end = sent.unwrap_or(Err(QueueWorkError::NoResult));
-            if let Err(err) = &end {
-                tracing::error!(?err, "queue task failed");
-            }
-            *self = Self::Ended(end, false);
+            // The report of the worker has told and logged an error.
+            *self = Self::Ended(sent.unwrap_or(Err(QueueWorkError::NoResult)), false);
         }
         true
     }
