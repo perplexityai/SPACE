@@ -11453,6 +11453,61 @@ fn teardown_suspend_claim_for_pod_compares_the_route_pod_uid_in_its_transaction(
     );
 }
 
+/// A join for one pod is refused for another pod's sandbox before anything
+/// is written. Otherwise it records the pod on the generation's active job,
+/// and with no active job for the generation it writes nothing, so an ended
+/// job isn't reopened.
+#[test]
+fn teardown_suspend_join_for_pod_records_the_pod_on_the_active_job_only() {
+    use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+    let generation = ExecutionGeneration::new(7).unwrap();
+    let own = PodUid::parse("pod-own").unwrap();
+    let conn = test_conn();
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new("sandbox-1", "sandbox1", SandboxState::Paused),
+    );
+    let route_pod = |uid: &str| {
+        conn.execute(
+            "UPDATE sandboxes SET space_api_route_pod_uid = ?1 WHERE id = 'sandbox-1'",
+            params![uid],
+        )
+        .unwrap();
+    };
+    begin_teardown_suspend_operation(&conn, "sandbox-1", generation).unwrap();
+
+    route_pod("pod-other");
+    let before = snapshot(&conn);
+    assert!(matches!(
+        join_teardown_suspend_operation_for_pod(&conn, "sandbox-1", generation, &own),
+        Err(TeardownSuspendClaimError::OtherPod(
+            OtherPodAnswer::Superseded
+        ))
+    ));
+    assert_unchanged("join for another pod", &before, &conn);
+
+    route_pod("pod-own");
+    assert!(join_teardown_suspend_operation_for_pod(&conn, "sandbox-1", generation, &own).unwrap());
+    let job = latest_teardown_suspend_operation(&conn, "sandbox-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.pod_uid, Some(own.clone()));
+    assert_eq!(job.status, TeardownSuspendOperationStatus::Running);
+
+    fail_teardown_suspend_operation(
+        &conn,
+        "sandbox-1",
+        generation,
+        TeardownSuspendFailure::Failed,
+    )
+    .unwrap();
+    let before = snapshot(&conn);
+    assert!(
+        !join_teardown_suspend_operation_for_pod(&conn, "sandbox-1", generation, &own).unwrap()
+    );
+    assert_unchanged("join after the job ended", &before, &conn);
+}
+
 /// While the route names another pod, a claim for one pod is answered by the
 /// row's state inside its transaction, for every row state and a cleanup
 /// over `deleting` and over `suspending`: a `suspended` row no cleanup owns is

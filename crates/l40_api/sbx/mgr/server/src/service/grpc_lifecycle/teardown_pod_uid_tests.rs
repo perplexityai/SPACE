@@ -933,3 +933,164 @@ async fn teardown_suspend_terminal_close_answers_another_pod_without_closing() {
         crate::db::TeardownSuspendOperationStatus::Failed
     );
 }
+
+/// A job for the generation, opened by a request without a pod UID, runs
+/// while the row is `suspending` or `suspended`. A's OBSERVE_ONLY that names
+/// its pod writes nothing and admits no driver. A's BEGIN_OR_JOIN records A
+/// on the job before admitting its driver. Once pod B's activation reaches
+/// `started` at the same generation, the driver ends the job without pausing
+/// or capturing B's runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn teardown_suspend_join_records_the_pod_on_a_job_that_records_none() {
+    for state in ["suspending", "suspended"] {
+        let (conn, sandbox_id) = paused(Some(OWN));
+        let id = sandbox_id.to_string();
+        crate::db::begin_teardown_suspend_operation(&conn, &id, generation()).unwrap();
+        conn.execute(
+            "UPDATE sandboxes SET state = ?1 WHERE id = ?2",
+            crate::db::fixture::params![state, id],
+        )
+        .unwrap();
+        let service = SandboxManagerService::for_test(conn);
+        let job = latest_job(&service, sandbox_id);
+        assert_eq!(job.pod_uid, None, "{state}");
+
+        let before = snapshot(&service.db.lock().unwrap());
+        let response = prepare(
+            &service,
+            sandbox_id,
+            GENERATION,
+            TeardownSuspendAction::ObserveOnly,
+            Some(OWN),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome(&response),
+            TeardownSuspendOutcome::Pending,
+            "{state}"
+        );
+        assert!(response.pod_uid_rule_applied, "{state}");
+        assert_unchanged(state, &before, &service.db.lock().unwrap());
+        assert!(service.teardown_suspend_drivers.is_empty(), "{state}");
+
+        let wake = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+        let response = prepare(
+            &service,
+            sandbox_id,
+            GENERATION,
+            TeardownSuspendAction::BeginOrJoin,
+            Some(OWN),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome(&response),
+            TeardownSuspendOutcome::Pending,
+            "{state}"
+        );
+        let joined = latest_job(&service, sandbox_id);
+        assert_eq!(joined.job_id, job.job_id, "{state}");
+        assert_eq!(joined.pod_uid, Some(PodUid::parse(OWN).unwrap()), "{state}");
+
+        {
+            let db = service.db.lock().unwrap();
+            db.execute(
+                "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+            write_route_pod(&db, sandbox_id, OTHER);
+        }
+        let started = runtime_columns(&service, sandbox_id);
+        drop(wake);
+        wait_for_driver(&service, sandbox_id).await;
+        assert_ended_for_other_pod(&service, sandbox_id, &job);
+        assert_eq!(runtime_columns(&service, sandbox_id), started, "{state}");
+        stop_drivers(&service).await;
+    }
+}
+
+/// A's job ends because pod B's activation took the generation. B then
+/// suspends normally, and B's BEGIN_OR_JOIN at the same generation binds
+/// that backup and is answered DURABLE on it.
+#[tokio::test]
+async fn teardown_suspend_binds_the_backup_after_a_job_ended_for_another_pod() {
+    let (conn, sandbox_id) = paused(Some(OWN));
+    let id = sandbox_id.to_string();
+    let own = PodUid::parse(OWN).unwrap();
+    crate::db::begin_teardown_suspend_operation_for_pod(&conn, &id, generation(), &own).unwrap();
+    write_route_pod(&conn, sandbox_id, OTHER);
+    assert_eq!(
+        crate::db::end_teardown_suspend_for_other_pod(&conn, &id, generation()).unwrap(),
+        Some(crate::db::OtherPodAnswer::Superseded)
+    );
+    assert!(
+        crate::db::begin_suspend(
+            &conn,
+            &id,
+            pplx_space_snapshot_model::LocalArtifactId::new()
+        )
+        .unwrap()
+    );
+    let artifact = pplx_space_snapshot_model::LocalArtifactId::new();
+    crate::db::complete_row_intent_cleanup_for_job(
+        &conn,
+        &id,
+        crate::db::CleanupCompletion::MarkSuspended,
+        Some((artifact, "/snapshot")),
+        None,
+        None,
+    )
+    .unwrap();
+    crate::db::mark_local_artifact_backup_completed(&conn, &artifact.to_string()).unwrap();
+    let service = SandboxManagerService::for_test(conn);
+    let ended = latest_job(&service, sandbox_id);
+    assert_ended_for_other_pod(&service, sandbox_id, &ended);
+
+    let response = prepare(
+        &service,
+        sandbox_id,
+        GENERATION,
+        TeardownSuspendAction::BeginOrJoin,
+        Some(OTHER),
+    )
+    .await
+    .unwrap();
+    assert_durable_on(&service, sandbox_id, &response, artifact);
+    assert_ne!(latest_job(&service, sandbox_id).job_id, ended.job_id);
+}
+
+/// A drive refused because another pod holds the sandbox has already ended
+/// its job. Its settle leaves the job B's request opened at the same
+/// generation due now.
+#[tokio::test]
+async fn teardown_suspend_settle_of_a_drive_ended_for_another_pod_leaves_the_next_job_due() {
+    let (conn, sandbox_id) = paused(Some(OTHER));
+    let id = sandbox_id.to_string();
+    let other = PodUid::parse(OTHER).unwrap();
+    crate::db::begin_teardown_suspend_operation_for_pod(&conn, &id, generation(), &other).unwrap();
+    let service = SandboxManagerService::for_test(conn);
+
+    let error = service
+        .settle_teardown_suspend_drive(
+            sandbox_id,
+            generation(),
+            Err(super::teardown_suspend::teardown_suspend_other_pod_status(
+                crate::db::OtherPodAnswer::Superseded,
+            )),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Aborted);
+    let job = latest_job(&service, sandbox_id);
+    assert_eq!(
+        job.status,
+        crate::db::TeardownSuspendOperationStatus::Running
+    );
+    assert!(
+        crate::db::teardown_suspend_retry_due(&service.db.lock().unwrap(), &id, generation())
+            .unwrap()
+    );
+    assert_eq!(job_error(&service, &job), None);
+}

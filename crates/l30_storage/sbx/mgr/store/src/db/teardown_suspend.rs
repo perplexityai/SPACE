@@ -364,6 +364,34 @@ pub fn bind_suspended_teardown_operation_for_pod(
     })
 }
 
+/// Join the active job for `execution_generation` as the execution in the
+/// pod `pod_uid`, in one IMMEDIATE transaction. A request that
+/// [`other_pod_answer`] answers is refused with
+/// [`TeardownSuspendClaimError::OtherPod`] before anything is written.
+/// Otherwise `pod_uid` is recorded on the job, replacing the pod an earlier
+/// claim recorded, and `true` is returned. With no active job for
+/// `execution_generation`, nothing is written and `false` is returned: a
+/// completed or failed job isn't reopened.
+pub fn join_teardown_suspend_operation_for_pod(
+    conn: &Connection,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+    pod_uid: &PodUid,
+) -> std::result::Result<bool, TeardownSuspendClaimError> {
+    let tx = immediate_transaction(conn)?;
+    if let Some(answer) = other_pod_answer(&tx, id, pod_uid)? {
+        return Err(TeardownSuspendClaimError::OtherPod(answer));
+    }
+    if active_teardown_suspend_operation(&tx, id)?
+        .is_none_or(|operation| operation.execution_generation != execution_generation)
+    {
+        return Ok(false);
+    }
+    record_teardown_suspend_pod(&tx, id, execution_generation, pod_uid)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 fn bind_suspended_teardown_operation_in(
     tx: &Connection,
     id: &str,
