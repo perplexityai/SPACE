@@ -121,10 +121,12 @@ The caller holds at most one `VolumeMerge` per directory at a time. A second `ta
 The request is one JSON document of at most 4 MiB, written by `write_request` and read by `read_request`. How it gets to the process is for the code that starts it.
 
 ```json
-{"version":1,"directory":"/volumes/a","run":[{"id":"00000000-0000-0000-0000-000000000001","size":4096,"mappings":3,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":"1.layer","key":null},{"id":"00000000-0000-0000-0000-000000000002","size":4096,"mappings":2,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":null,"key":"layers/2"}],"merged":"00000000-0000-0000-0000-000000000009","file":"merge-00000000-0000-0000-0000-000000000009.layer","under":null,"least_gain":{"run_mappings":5,"per_cent":20}}
+{"version":1,"directory":"/volumes/a","run":[{"id":"00000000-0000-0000-0000-000000000001","size":4096,"mappings":3,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":"1.layer","key":null},{"id":"00000000-0000-0000-0000-000000000002","size":4096,"mappings":2,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":null,"key":"layers/2"}],"merged":"00000000-0000-0000-0000-000000000009","file":"merge-00000000-0000-0000-0000-000000000009.layer","under":null,"under_stands_for":[],"stands_for":["00000000-0000-0000-0000-000000000002"],"least_gain":{"run_mappings":5,"per_cent":20}}
 ```
 
-A request is refused for another version or an unknown field; a run of fewer than 2 or more than 254 layers; an id that is in the run twice; a merged id that is in the run or equal to `under`; an `under` that is in the run; a `file` that is not the merged file's name, `merge-<merged>.layer`; a source's `file` that is not a plain name of at most 255 bytes; a source's `file` or a `key` that an earlier layer of the run has; a source's `file` that is the merged file's name or its temporary name; a source with neither `file` nor `key`; mappings that sum past a `u64`; a `run_mappings` that is not the sum of the mappings of the run; a digest that is not 64 lower-case hex characters; and a `per_cent` outside 1 to 100. The helper renames onto `file` and removes it, so no other name is taken there. Two layers that read one file would give a wrong merged layer that the compare cannot find, as it reads the same sources.
+`mappings` is `null` when they are not known. `under_stands_for` and `stands_for` are the other ids that the layer under the run and the merged layer answer to. `name_by_piece_list`, left out when off, asks for the SHA-256 of the merged file's piece list as its digest.
+
+A request is refused for another version or an unknown field; a run of fewer than 2 or more than 254 layers; an id that is in the run twice; a merged id that is in the run or equal to `under`; an `under` that is in the run; a `file` that is not the merged file's name, `merge-<merged>.layer`; a source's `file` that is not a plain name of at most 255 bytes; a source's `file` or a `key` that an earlier layer of the run has; a source's `file` that is the merged file's name or its temporary name; a source with neither `file` nor `key`; mappings that sum past a `u64`; a `least_gain` for a run with a layer of unknown mappings; a `run_mappings` that is not the sum of the mappings of the run; a digest that is not 64 lower-case hex characters; and a `per_cent` outside 1 to 100. The helper renames onto `file` and removes it, so no other name is taken there. Two layers that read one file would give a wrong merged layer that the compare cannot find, as it reads the same sources.
 
 The answer is one line of JSON, written last:
 
@@ -132,7 +134,7 @@ The answer is one line of JSON, written last:
 {"version":1,"outcome":"built","size":8192,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
 ```
 
-The other answers are `{"version":1,"outcome":"mismatch"}`, `{"version":1,"outcome":"low_gain","mappings":5}` and `{"version":1,"outcome":"failed","reason":"..."}`. A reason is at most 512 bytes and holds no control character.
+The other answers are `{"version":1,"outcome":"mismatch"}`, `{"version":1,"outcome":"low_gain","mappings":5}` `{"version":1,"outcome":"unmergeable","reason":"..."}`, `{"version":1,"outcome":"no_room","reason":"..."}` and `{"version":1,"outcome":"failed","reason":"..."}`. A reason is at most 512 bytes and holds no control character.
 
 | Exit code | Constant | Answer | What the starter makes of it |
 |---|---|---|---|
@@ -141,27 +143,43 @@ The other answers are `{"version":1,"outcome":"mismatch"}`, `{"version":1,"outco
 | 2 | `EXIT_BAD_REQUEST` | `failed` | `Failed` |
 | 10 | `EXIT_MISMATCH` | `mismatch` | `Mismatch` |
 | 11 | `EXIT_LOW_GAIN` | `low_gain` | `LowGain` |
+| 12 | `EXIT_UNMERGEABLE` | `unmergeable` | `Unmergeable` |
+| 13 | `EXIT_NO_ROOM` | `no_room` | `NoRoom` |
 
-`Built`, `Mismatch` and `LowGain` need both the exit code and the last line that is not empty. All else is `Failed`, also a killed process and an answer of more than 64 KiB. So one wrong exit code alone neither drops a job for good nor makes a file count as built.
+`Built`, `Mismatch`, `LowGain`, `Unmergeable` and `NoRoom` need both the exit code and the last line that is not empty. All else is `Failed`, also a killed process and an answer of more than 64 KiB. So one wrong exit code alone neither drops a job for good nor makes a file count as built.
 
 ### The order of the steps
 
 1. Check the request again. The directory must exist.
 2. Remove the temporary file `<file>.tmp`.
-3. Open each layer of the run, oldest first. Each must have a digest, and the opened file, whether the node's own or fetched from the store, must have that digest. This reads the run once more.
+3. Open each layer of the run, oldest first. Each must have a digest, and the opened file, whether the node's own or fetched from the store, must have that digest, of the whole file or of its piece list. This reads the run once more. A run with a layer of virtual size 0, or with layers of different virtual sizes, is answered `unmergeable`.
 4. With `least_gain`: plan. When the plan gains too little, remove a file under the final name and answer `low_gain`. Nothing is built.
-5. Build under the temporary name.
-6. Compare with the run. On a difference, remove the temporary file and a file under the final name, and answer `mismatch`.
-7. Sync the temporary file, then read it once for its size and SHA-256.
-8. Rename it to the final name and sync the directory.
+5. Build under the temporary name, with `output_bound` of the run held on the disk: the sizes of its files, 16 bytes a mapping more (the size of the file again for unknown mappings) and 64 KiB. A disk that cannot hold that is answered `no_room`.
+6. Sync the temporary file and ask the kernel to drop its cached pages.
+7. Compare with the run. On a difference, remove the temporary file and a file under the final name, and answer `mismatch`.
+8. Read the temporary file once for its size and SHA-256, and once more for its piece list when the request asks for that name.
+9. Rename it to the final name and sync the directory.
 
-A failure in steps 5 to 8 removes the temporary file. If only the sync of the directory fails, the file is already under its final name; the answer is `failed` and the next try replaces it.
+A failure in steps 5 to 9 removes the temporary file. If only the sync of the directory fails, the file is already under its final name; the answer is `failed` and the next try replaces it.
 
 A repeat does every step again. It removes a temporary file that a killed process left, and its rename replaces a file under the final name. A dropped job removes both files, but not the merged file of a job whose layer was offered.
 
 The work of `Helper::build` must end when its future is dropped. A build that goes on after its act is gone could remove or rewrite a merged file that was offered meanwhile.
 
-Not here: the three steps on layer files (plan, build and compare) and the code that starts the process.
+Not here: the code that starts the process.
+
+## The layer files
+
+`EngineFiles` is the `LayerFiles` over the sealed layer files of the node. The steps run on a runtime that the files make for themselves, so no task of a runtime may call it.
+
+- A layer is opened from the node's own file that the request names, inside `directory`, and a symbolic link is not followed. There is no store client here, so a run with a layer that has no file on the node is refused.
+- The engine opens each layer of the run with the id and the file size that the request gives for it, and refuses a file that has others. The compare opens the merged file with what was kept when it was written, so it takes no other file.
+- The merged layer is written by the engine, with `merged` as its layer id and `under` as its parent. The trailer of the oldest layer of the run must name `under`, or, when there is an `under`, an id of `under_stands_for`; else nothing is written. Each other layer of the run must name as its parent the layer before it in the run, or an id that that layer answers to. The first id of `stands_for` must be that of the newest layer of the run, and that layer must answer to the ids that follow it. A user tag that is not one of stand-ins names no ids; a tag that starts as one and does not parse is an error. The user tags of the run are not carried over.
+- The compare refuses a merged layer that does not have a record for exactly the sectors that have one in some layer of the run, nor one whose index, as it lies on the disk, has a record past the virtual size, and then reads every byte of the virtual disk.
+- A build and a compare each have up to 8 reads out at once (`with_reads_in_flight`). `with_rate_cap` caps the bytes a second that are read and written in the layer files. `EngineFiles::new` also reads both from `PPLX_MERGE_HELPER_READS_IN_FLIGHT` (1 to 8) and `PPLX_MERGE_HELPER_MIB_PER_SECOND` (0 or unset is no cap).
+- `with_read_ahead` asks the kernel to read ahead in the files of the run during the copy. It is off unless set.
+
+No test cuts the power. That the merged file is whole after a loss of power rests on the sync of the file and of its directory.
 
 ## What the crate relies on
 
@@ -174,11 +192,12 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 
 ## Not done yet
 
-- The helper has no code for the three steps on layer files, and no code starts it. There is no real control plane call or upload. Only `pplx-space-disk-mergejob` calls the crate, and nothing calls that.
+- No code starts the helper, and it cannot merge a run with a layer that is only in the store. There is no real control plane call or upload. Only `pplx-space-disk-mergejob` calls the crate, and nothing calls that.
 - The newest layer and a layer that holds a point are never in a run, so no merge lowers the mappings in those.
 - A source file is hashed once, before the build. A change of its bytes after that is not seen, as the compare reads the same file.
 - The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
 - A planned job whose run gained a point is dropped before a build is handed out. After that it does not look at points again: the control plane refuses a register when it must, and the caller takes no offer whose run holds one.
+- The job does not yet say which other ids a layer answers to, so the helper refuses a run whose newest layer is itself a merged one.
 - It does not decide when to run or how long to wait between tries; `pplx-space-disk-mergejob` does.
 - The merged file of an offered job that is dropped stays on the node. Nothing in this crate removes it. The file that a really refused offer leaves is for the planned node sweep, which removes it only with a proven second copy, or when no list names it and it is never offered again.
 - A discarded job file that could not be read may leave a merged file and a prepared row behind. So does a `discard` by a build older than the job file, which reads it as of another version.

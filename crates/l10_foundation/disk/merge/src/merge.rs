@@ -753,7 +753,14 @@ impl VolumeMerge {
                 self.drop_job()?;
                 return Ok(Committed::HeldBack { mappings });
             }
-            (State::Planned, Outcome::Build(BuildOutcome::Failed { reason }))
+            (
+                State::Planned,
+                Outcome::Build(
+                    BuildOutcome::Failed { reason }
+                    | BuildOutcome::NoRoom { reason }
+                    | BuildOutcome::Unmergeable { reason },
+                ),
+            )
             | (State::Built { .. }, Outcome::Register(RegisterOutcome::Unreachable { reason }))
             | (State::Registered { .. }, Outcome::Upload(UploadOutcome::Unreachable { reason })) => {
                 return self.failed_try(job, reason);
@@ -1000,7 +1007,7 @@ impl VolumeMerge {
                 .map(|layer| SourceLayer {
                     id: layer.id,
                     size: layer.size,
-                    mappings: layer.mappings,
+                    mappings: Some(layer.mappings),
                     digest: layer.digest.clone(),
                     file: layer.file.clone(),
                     key: layer.key.clone(),
@@ -1012,7 +1019,12 @@ impl VolumeMerge {
                 .checked_sub(1)
                 .and_then(|under| list.get(under))
                 .map(|layer| layer.id),
+            // The list does not say which other ids a layer answers to, so the
+            // helper refuses a run whose newest layer is itself a merged one.
+            under_stands_for: Vec::new(),
+            stands_for: job.run.last().copied().into_iter().collect(),
             least_gain: self.least_gain(list, first, job.run.len()),
+            name_by_piece_list: false,
         }
     }
 

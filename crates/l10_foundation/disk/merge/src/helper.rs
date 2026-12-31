@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use pplx_space_disk_pieces::PieceList;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
@@ -27,12 +28,45 @@ pub const EXIT_BAD_REQUEST: i32 = 2;
 pub const EXIT_MISMATCH: i32 = 10;
 /// The merged layer would gain less than was asked.
 pub const EXIT_LOW_GAIN: i32 = 11;
+/// The run can never be merged.
+pub const EXIT_UNMERGEABLE: i32 = 12;
+/// The disk has no room for the merged file.
+pub const EXIT_NO_ROOM: i32 = 13;
+
+/// What [`LayerFiles::build_held`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldBuild {
+    Built,
+    /// The space could not be held, and nothing was written.
+    NoRoom,
+}
 
 const VERSION: u64 = 1;
 const REQUEST_LIMIT: u64 = 4 * 1024 * 1024;
 const ANSWER_LIMIT: usize = 64 * 1024;
 const REASON_LIMIT: usize = 512;
 const NAME_LIMIT: usize = 255;
+
+/// A record of the index of a layer file.
+const RECORD_BYTES: u64 = 16;
+/// The header, the trailer and the padding of a merged file, and more.
+const FILE_FRAME_BYTES: u64 = 64 << 10;
+
+/// The most that the merged file of `run` can take.
+///
+/// A build writes one file. Its data is taken from the layers of the run, each
+/// sector once at most, so it is no more than their data. A newer record can
+/// cut an older one in two, so its index has fewer than twice their records:
+/// their sizes, which hold one index of each, and one index more. A layer of
+/// unknown mappings counts its whole size for that.
+pub fn output_bound(run: &[SourceLayer]) -> u64 {
+    run.iter().fold(FILE_FRAME_BYTES, |sum, layer| {
+        let index = layer
+            .mappings
+            .map_or(layer.size, |mappings| mappings.saturating_mul(RECORD_BYTES));
+        sum.saturating_add(layer.size).saturating_add(index)
+    })
+}
 
 /// Why a request could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -46,6 +80,29 @@ pub enum HelperError {
     Read { reason: String },
 }
 
+/// The ids that a merged layer is written with.
+#[derive(Debug, Clone, Copy)]
+pub struct MergedIds<'a> {
+    pub merged: Uuid,
+    /// The layer under the run, if there is one.
+    pub under: Option<Uuid>,
+    /// See [`BuildRequest::under_stands_for`].
+    pub under_stands_for: &'a [Uuid],
+    /// See [`BuildRequest::stands_for`].
+    pub stands_for: &'a [Uuid],
+}
+
+impl<'a> MergedIds<'a> {
+    pub fn of(request: &'a BuildRequest) -> Self {
+        Self {
+            merged: request.merged,
+            under: request.under,
+            under_stands_for: &request.under_stands_for,
+            stands_for: &request.stands_for,
+        }
+    }
+}
+
 /// The steps of the helper that read and write layer files. The calls block:
 /// the helper is its own process. An `Err` is a reason for a person to read.
 pub trait LayerFiles {
@@ -57,6 +114,21 @@ pub trait LayerFiles {
     fn open(&self, directory: &Path, layer: &SourceLayer) -> Result<Self::Source, String>;
     /// SHA-256 of the whole layer file, 64 lower-case hex characters.
     fn digest(&self, source: &Self::Source) -> Result<String, String>;
+    /// SHA-256 of the layer file's piece list, which a record may name the
+    /// layer by instead. `None` when these files have no such name.
+    fn list_sha256(&self, _source: &Self::Source) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// [`Self::list_sha256`] of the piece list of format 1, which an older
+    /// record may name the layer by.
+    fn old_list_sha256(&self, _source: &Self::Source) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// The bytes of the disk that the layer is a layer of. With `None` the
+    /// run is not checked for it before the build.
+    fn virtual_size(&self, _source: &Self::Source) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
     /// How many mappings the merged layer would have. Writes nothing.
     fn plan(&self, run: &[Self::Source]) -> Result<u64, String>;
     /// Writes the merged layer to `target`, a path that does not exist.
@@ -64,11 +136,29 @@ pub trait LayerFiles {
         &self,
         run: &[Self::Source],
         target: &Path,
-        merged: Uuid,
-        under: Option<Uuid>,
+        named: &MergedIds<'_>,
     ) -> Result<(), String>;
+    /// [`Self::build`] with `hold` bytes of the disk held for `target` while
+    /// it writes. This one holds nothing.
+    fn build_held(
+        &self,
+        run: &[Self::Source],
+        target: &Path,
+        named: &MergedIds<'_>,
+        _hold: u64,
+    ) -> Result<HeldBuild, String> {
+        self.build(run, target, named).map(|()| HeldBuild::Built)
+    }
+    /// Puts the built file on the disk before it is compared: this one syncs
+    /// it and asks the kernel to drop its cached pages.
+    fn settle(&self, target: &Path) -> Result<(), String> {
+        sync_and_drop_cache(target).map_err(|error| error.to_string())
+    }
     /// Whether the file at `target` reads the same as the run, range by range.
     fn equals_run(&self, run: &[Self::Source], target: &Path) -> Result<bool, String>;
+    /// Called before the helper itself reads `bytes` of the merged file, so
+    /// that a cap on reads covers these too. By default it does not wait.
+    fn pace_read(&self, _bytes: usize) {}
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,7 +170,12 @@ struct WireRequest {
     merged: Uuid,
     file: String,
     under: Option<Uuid>,
+    under_stands_for: Vec<Uuid>,
+    stands_for: Vec<Uuid>,
     least_gain: Option<WireGain>,
+    /// Left out when off, so that such a request reads as it did before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    name_by_piece_list: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,7 +183,7 @@ struct WireRequest {
 struct WireLayer {
     id: Uuid,
     size: u64,
-    mappings: u64,
+    mappings: Option<u64>,
     digest: Option<String>,
     file: Option<String>,
     key: Option<String>,
@@ -111,7 +206,8 @@ struct Versioned {
 ///
 /// # Errors
 ///
-/// When `out` cannot be written, or the directory's path is not UTF-8.
+/// When `out` cannot be written, the directory's path is not UTF-8, or the
+/// request is longer than [`read_request`] takes.
 pub fn write_request(request: &BuildRequest, out: &mut impl io::Write) -> io::Result<()> {
     let wire = WireRequest {
         version: VERSION,
@@ -131,12 +227,22 @@ pub fn write_request(request: &BuildRequest, out: &mut impl io::Write) -> io::Re
         merged: request.merged,
         file: request.file.clone(),
         under: request.under,
+        under_stands_for: request.under_stands_for.clone(),
+        stands_for: request.stands_for.clone(),
         least_gain: request.least_gain.map(|gain| WireGain {
             run_mappings: gain.run_mappings,
             per_cent: gain.per_cent,
         }),
+        name_by_piece_list: request.name_by_piece_list,
     };
-    out.write_all(&serde_json::to_vec(&wire)?)?;
+    let bytes = serde_json::to_vec(&wire)?;
+    if bytes.len() as u64 > REQUEST_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the request is longer than 4 MiB",
+        ));
+    }
+    out.write_all(&bytes)?;
     out.flush()
 }
 
@@ -187,6 +293,9 @@ pub fn read_request(input: &mut impl io::Read) -> Result<BuildRequest, HelperErr
         merged: wire.merged,
         file: wire.file,
         under: wire.under,
+        name_by_piece_list: wire.name_by_piece_list,
+        under_stands_for: wire.under_stands_for,
+        stands_for: wire.stands_for,
         least_gain: wire.least_gain.map(|gain| LeastGain {
             run_mappings: gain.run_mappings,
             per_cent: gain.per_cent,
@@ -270,11 +379,15 @@ fn check(request: &BuildRequest) -> Result<(), String> {
     let mappings = request
         .run
         .iter()
-        .try_fold(0u64, |sum, layer| sum.checked_add(layer.mappings))
+        .filter_map(|layer| layer.mappings)
+        .try_fold(0u64, u64::checked_add)
         .ok_or("run.mappings: the sum is past a u64")?;
     if let Some(gain) = request.least_gain {
         if !(1..=100).contains(&gain.per_cent) {
             return Err("least_gain.per_cent: not from 1 to 100".to_owned());
+        }
+        if request.run.iter().any(|layer| layer.mappings.is_none()) {
+            return Err("least_gain: a layer of the run has unknown mappings".to_owned());
         }
         // The gain is measured against it, so it has to be that of this run.
         if gain.run_mappings != mappings {
@@ -298,6 +411,8 @@ enum Outcome {
     Built { size: u64, digest: String },
     Mismatch,
     LowGain { mappings: u64 },
+    Unmergeable { reason: String },
+    NoRoom { reason: String },
     Failed { reason: String },
 }
 
@@ -307,6 +422,8 @@ impl Outcome {
             Self::Built { .. } => EXIT_BUILT,
             Self::Mismatch => EXIT_MISMATCH,
             Self::LowGain { .. } => EXIT_LOW_GAIN,
+            Self::Unmergeable { .. } => EXIT_UNMERGEABLE,
+            Self::NoRoom { .. } => EXIT_NO_ROOM,
             Self::Failed { .. } => EXIT_FAILED,
         }
     }
@@ -356,7 +473,10 @@ pub fn run_helper<L: LayerFiles>(
 }
 
 fn write_answer(mut outcome: Outcome, answer: &mut impl io::Write) -> io::Result<()> {
-    if let Outcome::Failed { reason } = &mut outcome {
+    if let Outcome::Failed { reason }
+    | Outcome::Unmergeable { reason }
+    | Outcome::NoRoom { reason } = &mut outcome
+    {
         *reason = short(reason);
     }
     let mut line = serde_json::to_vec(&Answer {
@@ -396,10 +516,27 @@ fn merge<L: LayerFiles>(request: &BuildRequest, layers: &L) -> Result<Outcome, S
         let found = layers
             .digest(&source)
             .map_err(|reason| format!("cannot hash layer {id}: {reason}"))?;
+        // The list is hashed only for a layer that the whole file does not name.
         if found != *expected {
-            return Err(format!("layer {id} has another digest"));
+            let list = layers
+                .list_sha256(&source)
+                .map_err(|reason| format!("cannot hash layer {id}: {reason}"))?;
+            if list.as_ref() != Some(expected)
+                && layers
+                    .old_list_sha256(&source)
+                    .map_err(|reason| format!("cannot hash layer {id}: {reason}"))?
+                    .as_ref()
+                    != Some(expected)
+            {
+                return Err(format!("layer {id} has another digest"));
+            }
         }
         run.push(source);
+    }
+
+    if let Some(reason) = never_mergeable(layers, &run)? {
+        discard_file(&target);
+        return Ok(Outcome::Unmergeable { reason });
     }
 
     if let Some(gain) = request.least_gain {
@@ -419,6 +556,26 @@ fn merge<L: LayerFiles>(request: &BuildRequest, layers: &L) -> Result<Outcome, S
     result
 }
 
+/// Why no merge of these layers can ever be right, if so.
+fn never_mergeable<L: LayerFiles>(layers: &L, run: &[L::Source]) -> Result<Option<String>, String> {
+    let mut first = None;
+    for source in run {
+        let size = layers
+            .virtual_size(source)
+            .map_err(|reason| format!("cannot read a virtual size: {reason}"))?;
+        let Some(size) = size else {
+            continue;
+        };
+        if size == 0 {
+            return Ok(Some("a layer has a virtual size of 0".to_owned()));
+        }
+        if size != *first.get_or_insert(size) {
+            return Ok(Some("the layers have different virtual sizes".to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 /// Builds under the temporary name, compares, and renames into place. The
 /// caller removes the temporary file after an `Err`.
 fn write_merged<L: LayerFiles>(
@@ -428,9 +585,18 @@ fn write_merged<L: LayerFiles>(
     temporary: &Path,
     target: &Path,
 ) -> Result<Outcome, String> {
-    layers
-        .build(run, temporary, request.merged, request.under)
+    let bound = output_bound(&request.run);
+    let held = layers
+        .build_held(run, temporary, &MergedIds::of(request), bound)
         .map_err(|reason| format!("cannot build the merged file: {reason}"))?;
+    if held == HeldBuild::NoRoom {
+        discard_file(temporary);
+        let reason = format!("the disk cannot hold {bound} bytes for the merged file");
+        return Ok(Outcome::NoRoom { reason });
+    }
+    layers
+        .settle(temporary)
+        .map_err(|reason| format!("cannot sync the merged file: {reason}"))?;
     let equal = layers
         .equals_run(run, temporary)
         .map_err(|reason| format!("cannot compare the merged file: {reason}"))?;
@@ -439,22 +605,67 @@ fn write_merged<L: LayerFiles>(
         discard_file(target);
         return Ok(Outcome::Mismatch);
     }
-    let (size, digest) = sync_and_hash(temporary)
+    let (size, digest) = size_and_hash(temporary, |bytes| layers.pace_read(bytes))
         .map_err(|error| format!("cannot read the merged file back: {error}"))?;
+    let digest = if request.name_by_piece_list {
+        list_root(temporary, |bytes| layers.pace_read(bytes))
+            .map_err(|error| format!("cannot list the pieces of the merged file: {error}"))?
+    } else {
+        digest
+    };
     fs::rename(temporary, target)
         .and_then(|()| File::open(&request.directory)?.sync_all())
         .map_err(|error| format!("cannot put the merged file in place: {error}"))?;
     Ok(Outcome::Built { size, digest })
 }
 
-/// Syncs the file, then reads it once for its size and SHA-256.
-fn sync_and_hash(path: &Path) -> io::Result<(u64, String)> {
-    let mut file = File::open(path)?;
+/// The SHA-256 of the piece list of the file, in lower-case hex.
+fn list_root(path: &Path, pace: impl Fn(usize)) -> io::Result<String> {
+    let file = Paced {
+        file: File::open(path)?,
+        pace,
+    };
+    Ok(hex::encode(PieceList::read_layer(file)?.root()))
+}
+
+/// A file of which each read waits for `pace` first.
+struct Paced<P> {
+    file: File,
+    pace: P,
+}
+
+impl<P: Fn(usize)> Read for Paced<P> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        (self.pace)(buffer.len());
+        self.file.read(buffer)
+    }
+}
+
+/// Syncs the file, then asks the kernel to drop its cached pages, so that a
+/// compare after this reads from the disk where the kernel agrees. The request
+/// is advice: it does not prove that a later read comes from the disk, and it
+/// says nothing about a loss of power. Not on Linux, it only syncs.
+pub(crate) fn sync_and_drop_cache(path: &Path) -> io::Result<()> {
+    let file = File::open(path)?;
     file.sync_all()?;
+    #[cfg(target_os = "linux")]
+    nix::fcntl::posix_fadvise(
+        &file,
+        0,
+        0,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+    )?;
+    Ok(())
+}
+
+/// Reads the file once for its size and SHA-256.
+fn size_and_hash(path: &Path, pace: impl Fn(usize)) -> io::Result<(u64, String)> {
+    let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
     let mut size = 0_u64;
     loop {
+        pace(buffer.len());
         let read = match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
@@ -473,7 +684,8 @@ fn sync_and_hash(path: &Path) -> io::Result<(u64, String)> {
 /// What the starter of the helper makes of its exit code and of what it wrote.
 /// `exit_code` is `None` for a process that was killed. Only a code and a last
 /// line that say the same give [`BuildOutcome::Built`],
-/// [`BuildOutcome::Mismatch`] or [`BuildOutcome::LowGain`]; all else is
+/// [`BuildOutcome::Mismatch`], [`BuildOutcome::LowGain`],
+/// [`BuildOutcome::Unmergeable`] or [`BuildOutcome::NoRoom`]; all else is
 /// [`BuildOutcome::Failed`].
 pub fn build_outcome(exit_code: Option<i32>, answer: &[u8]) -> BuildOutcome {
     let said = Some(answer)
@@ -494,6 +706,16 @@ pub fn build_outcome(exit_code: Option<i32>, answer: &[u8]) -> BuildOutcome {
         (Some(EXIT_MISMATCH), Some(Outcome::Mismatch)) => return BuildOutcome::Mismatch,
         (Some(EXIT_LOW_GAIN), Some(Outcome::LowGain { mappings })) => {
             return BuildOutcome::LowGain { mappings };
+        }
+        (Some(EXIT_UNMERGEABLE), Some(Outcome::Unmergeable { reason })) => {
+            return BuildOutcome::Unmergeable {
+                reason: short(&reason),
+            };
+        }
+        (Some(EXIT_NO_ROOM), Some(Outcome::NoRoom { reason })) => {
+            return BuildOutcome::NoRoom {
+                reason: short(&reason),
+            };
         }
         (_, Some(Outcome::Failed { reason })) => Some(reason),
         _ => None,
