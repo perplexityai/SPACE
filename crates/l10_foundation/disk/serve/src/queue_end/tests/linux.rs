@@ -157,6 +157,52 @@ fn a_stop_that_ends_while_a_panic_is_reported_does_not_return() {
     unsafe { libc::_exit(0) }
 }
 
+const POLL_BLOCKS: &str = "the queue poll blocks";
+
+/// Queues whose first poll blocks its thread for ever. It stands in for a
+/// tracing subscriber that is blocked while the poll logs. It is not the log
+/// call of the real adapter, which no test runs.
+struct BlockedPoll(TwoQueues);
+
+impl QueueEnds for BlockedPoll {
+    type Failure = &'static str;
+
+    fn failures(&self) -> watch::Receiver<Option<&'static str>> {
+        self.0.failures()
+    }
+
+    async fn next_queue_end(&mut self) -> Option<EndedQueue> {
+        // Read by the parent; nothing to do if it cannot be written.
+        let _ = writeln!(std::io::stderr(), "{POLL_BLOCKS}");
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+impl AwaitStop for BlockedPoll {
+    async fn stopped(self) -> Result<(), DevError> {
+        Ok(())
+    }
+}
+
+/// The limit of a stop holds also while the look at the queues has not
+/// returned. Takes the whole of `STOP_LIMIT`. The blocked poll stands in for a
+/// blocked subscriber, not for the log call of the real adapter.
+#[test]
+fn a_stop_whose_first_queue_poll_blocks_ends_the_process_at_the_limit() {
+    let name = "linux::a_stop_whose_first_queue_poll_blocks_ends_the_process_at_the_limit";
+    if !is_child() {
+        let (code, stderr) = in_child_for(name, "1", STOP_LIMIT + Duration::from_secs(15));
+        assert_eq!(code, Some(75), "{stderr}");
+        assert!(stderr.contains(POLL_BLOCKS), "{stderr}");
+        assert!(stderr.contains("had no end"), "{stderr}");
+        return;
+    }
+    let (device, _ends) = two_queues();
+    run(async { serving(BlockedPoll(device)).await.stop().await });
+}
+
 fn clean_end() -> Result<QueueEnd, QueueWorkError> {
     Ok(QueueEnd {
         slots: 1,

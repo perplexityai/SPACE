@@ -25,9 +25,9 @@ use tokio::sync::watch;
 /// means nothing else.
 pub const DEVICE_STANDS_EXIT_CODE: u8 = 75;
 
-/// How long the server waits for another process to stop its device. A queue
-/// waits up to 10 s for blocking work at its end, and this is three times
-/// that.
+/// How long a stop has for the look at the queues and for another process to
+/// stop the device. A queue waits up to 10 s for blocking work at its end, and
+/// this is three times that.
 pub const STOP_LIMIT: Duration = Duration::from_secs(30);
 
 /// How long the process waits for its last line to be written.
@@ -284,17 +284,29 @@ async fn wait_within(device: impl AwaitStop, limit: Duration) {
     }
 }
 
+/// The hand over for the stop and the wait for it, as one wait: one limit then
+/// covers both.
+#[cfg(target_os = "linux")]
+struct HandOverAndWait<Q: QueueEnds>(ServingDevice<Q>);
+
+#[cfg(target_os = "linux")]
+impl<Q: QueueEnds + AwaitStop> AwaitStop for HandOverAndWait<Q> {
+    async fn stopped(self) -> Result<(), DevError> {
+        self.0.into_stopping().await.stopped().await
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
-    /// The asked stop: [`Self::into_stopping`], then the wait, within
-    /// [`STOP_LIMIT`], for another process to stop the device. It returns only
+    /// The asked stop: [`Self::into_stopping`], then the wait for another
+    /// process to stop the device, both within [`STOP_LIMIT`]. It returns only
     /// when the device is stopped, and only if the wait ended before the limit.
     /// That process deletes it after this one ends.
     ///
     /// Dropping this future once it has been polled keeps the limit: the
     /// process ends at it. The owner should end the process without that wait.
     pub async fn stop(self) {
-        wait_within(self.into_stopping().await, STOP_LIMIT).await;
+        wait_within(HandOverAndWait(self), STOP_LIMIT).await;
     }
 }
 
@@ -387,7 +399,8 @@ impl<Q: QueueEnds> ServingDevice<Q> {
     /// Gives the device for the stop. A queue that has failed or ended by now
     /// ends the process instead. One that ends between this look and the stop
     /// of the device is not told apart from the ends that the stop causes. It
-    /// does not return once the process is ending.
+    /// does not return once the process is ending. It has no time limit of its
+    /// own: `stop` gives it one.
     pub async fn into_stopping(mut self) -> Q {
         let ended = {
             // Unconstrained: a task that has used up its share of the runtime

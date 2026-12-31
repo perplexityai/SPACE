@@ -62,8 +62,10 @@ a panic or another failure has already begun to end the process by the time the
 wait is over. A queue that ends between that look and the stop is not told
 apart from the ends that the stop causes.
 
-The wait has `STOP_LIMIT`, 30 s, for the stop and the end of the queues. It has
-one deadline. An end of the wait at or after it is not a stop: the process ends
+`stop` has `STOP_LIMIT`, 30 s, for the first look at the queues, the stop and
+the end of the queues. It has one deadline, set before that look, which can
+block: the transport logs a queue that ended with an error as it is looked at.
+`into_stopping` alone has no limit. An end of the wait at or after it is not a stop: the process ends
 with 75 and `stop` does not return, also while the line about the limit is still
 being written. A thread watches the time, so a wait that blocks its caller is
 ended too, and so is a wait that was dropped: only an end of the wait before the
