@@ -16,6 +16,7 @@ use crate::{
 const TABLE: &str = "[rules.must_finish]\n\
                      guarded_calls = { mode = \"required\" }\n\
                      drop_sweeps = { mode = \"required\" }\n\
+                     caller_drops = { mode = \"required\" }\n\
                      stale_entries = { mode = \"required\" }\n\
                      no_new_entries = { mode = \"required\" }\n\
                      [rules.crate_names]\nbanned_tokens = [\"common\"]\nallow = []\n\
@@ -253,4 +254,246 @@ fn a_listed_directory_stays_listed() {
     assert_eq!(kept("\"x/y\"", "\"x\""), Vec::<String>::new());
     assert_eq!(kept("\"x\"", "\"x/y\""), ["policy_changed x"]);
     assert_eq!(kept("\"x/y\"", ""), ["policy_changed x/y"]);
+}
+
+/// Each caller finding as the function, what it calls and what it does.
+fn dropped(dir: &TempDir) -> Vec<String> {
+    let mut dropped: Vec<String> = MustFinish
+        .check(&load(dir))
+        .into_iter()
+        .filter(|finding| finding.behaviour.ends_with("caller_drops"))
+        .map(|finding| {
+            let (_, rest) = finding.detail.split_once('`').expect("a callee");
+            let (callee, rest) = rest.split_once("` is called in ").expect("a caller");
+            let (function, rest) = rest.split_once(" and its future is ").expect("why");
+            let (why, _) = rest.split_once(": a drop").expect("why ends");
+            format!("{function}: {callee} {why}")
+        })
+        .collect();
+    dropped.sort();
+    dropped
+}
+
+const STOP: &str = "pub fn stop() -> Guarded<impl Future<Output = ()>, Fail> {}\n\
+                    drop_sweep! { policy: Fail, test: held, dropped_exit: 1, case: |c| {} }\n";
+
+#[test]
+fn a_future_that_must_finish_is_not_made_where_it_can_be_dropped() {
+    let callers = r#"
+pub async fn in_timeout() {
+    let _ = tokio::time::timeout(LIMIT, stop()).await;
+}
+pub async fn bound_then_timeout() {
+    let call = stop();
+    let _ = tokio::time::timeout(LIMIT, call).await;
+}
+pub async fn in_select() {
+    tokio::select! {
+        () = stop() => {}
+        () = tokio::task::yield_now() => {}
+    }
+}
+pub fn let_go() {
+    drop(stop());
+}
+pub async fn never_awaited() {
+    let _call = stop();
+}
+pub async fn wrapped() {
+    let _ = tokio::time::timeout(LIMIT, async { stop().await }).await;
+}
+pub async fn borrowed_and_left() {
+    let mut call = pin!(stop());
+    let _ = tokio::time::timeout(LIMIT, &mut call).await;
+}
+async fn limited<F>(future: F)
+where
+    F: Future,
+{
+    let _ = tokio::time::timeout(LIMIT, future).await;
+}
+pub async fn in_a_wrapper_with_a_limit() {
+    limited(async { stop().await }).await;
+}
+pub fn stored() -> Held {
+    Held { call: stop() }
+}
+// The rule follows calls: a value that arrives as a parameter is not one.
+pub async fn unseen_parameter(named: Named) {
+    let _ = tokio::time::timeout(LIMIT, named).await;
+}
+"#;
+    let dir = workspace(&format!("{STOP}{callers}"), &[]);
+    assert_eq!(
+        dropped(&dir),
+        [
+            "borrowed_and_left: stop given to a timeout",
+            "bound_then_timeout: stop given to a timeout",
+            "in_a_wrapper_with_a_limit: stop wrapped in an async block that is handed on",
+            "in_select: stop polled in a select!",
+            "in_timeout: stop given to a timeout",
+            "let_go: stop dropped without being awaited",
+            "never_awaited: stop dropped without being awaited",
+            "stored: stop stored in a struct",
+            "wrapped: stop given to a timeout",
+        ]
+    );
+}
+
+#[test]
+fn a_call_that_runs_to_its_end_is_quiet() {
+    let callers = r#"
+pub async fn awaited() {
+    stop().await;
+    let call = stop();
+    call.await;
+}
+pub async fn spawned_and_awaited() {
+    let task = tokio::spawn(stop());
+    let _ = tokio::time::timeout(LIMIT, task).await;
+    tokio::spawn(async move { stop().await }).await;
+}
+pub fn returned() -> Guarded<impl Future<Output = ()>, Fail> {
+    stop()
+}
+pub async fn joined_then_output_dropped() {
+    let call = async { stop().await };
+    let (output,) = tokio::join!(call);
+    let file = output.unwrap();
+    drop(file);
+}
+pub async fn borrowed_then_awaited() {
+    let mut call = pin!(stop());
+    let _ = tokio::time::timeout(LIMIT, &mut call).await;
+    call.await;
+}
+async fn phase<F: Future>(future: F) {
+    async move { future.await }.instrument(span()).await;
+}
+pub async fn in_a_wrapper_that_awaits() {
+    phase(async { stop().await }).await;
+}
+fn run<F: Future>(future: F) -> F::Output {
+    runtime().block_on(future)
+}
+pub fn on_a_runtime() {
+    run(async { stop().await });
+}
+"#;
+    let dir = workspace(&format!("{STOP}{callers}"), &[]);
+    assert_eq!(dropped(&dir), Vec::<String>::new());
+}
+
+#[test]
+fn a_method_call_counts_only_when_its_receiver_is_declared() {
+    let source = r#"
+pub struct Device;
+impl Device {
+    pub async fn stop(self) {}
+    pub async fn open() -> Result<Self, ()> {}
+    async fn own(self) {
+        drop(self.stop());
+    }
+}
+pub struct Holder { device: Arc<Device> }
+pub struct Other;
+impl Other {
+    async fn stop(self) {}
+}
+pub async fn parameter(device: Device) {
+    let _ = timeout(LIMIT, device.stop()).await;
+}
+pub async fn field(holder: Holder) {
+    let _ = timeout(LIMIT, holder.device.stop()).await;
+}
+pub async fn returned() {
+    let device = Device::open().await.unwrap();
+    let _ = timeout(LIMIT, device.stop()).await;
+}
+pub async fn another_type(other: Other) {
+    let _ = timeout(LIMIT, other.stop()).await;
+}
+// Not seen: nothing declares what `next` gives.
+pub async fn unknown_receiver(devices: Devices) {
+    let _ = timeout(LIMIT, devices.next().stop()).await;
+}
+"#;
+    let list = entry("a/src/lib.rs", "Device::stop");
+    let dir = workspace(source, &[("must-finish-allowlist.toml", &list)]);
+    assert_eq!(
+        dropped(&dir),
+        [
+            "Device::own: Device::stop dropped without being awaited",
+            "field: Device::stop given to a timeout",
+            "parameter: Device::stop given to a timeout",
+            "returned: Device::stop given to a timeout",
+        ]
+    );
+}
+
+fn old_caller(function: &str, callee: &str) -> String {
+    format!(
+        "[[unfinished_caller]]\nfile = \"a/src/lib.rs\"\nfunction = \"{function}\"\n\
+         callee = \"{callee}\"\nline = 999\nowner = \"a\"\nfix_by = \"2027-01-01\"\n"
+    )
+}
+
+#[test]
+fn a_listed_caller_is_quiet_once_and_stale_when_gone() {
+    let source = format!("{STOP}pub fn twice() {{ drop(stop()); drop(stop()); }}\n");
+    let list = [old_caller("twice", "stop"), old_caller("gone", "stop")].concat();
+    let dir = workspace(&source, &[("must-finish-allowlist.toml", &list)]);
+    // One entry allows one call.
+    assert_eq!(
+        found(&load(&dir)),
+        ["caller_drops stop", "stale_entries gone"]
+    );
+}
+
+#[test]
+fn the_listed_callers_cannot_grow_once_the_base_branch_has_the_rule() {
+    let source = format!("{STOP}pub fn once() {{ drop(stop()); }}\n");
+    let list = old_caller("once", "stop");
+    let dir = workspace(&source, &[("must-finish-allowlist.toml", &list)]);
+    let mut ctx = load(&dir);
+    ctx.base_allowlist = Some(Allowlist::default());
+    let base = |table: &str| {
+        let written = workspace("", &[("base.toml", table)]);
+        BaseArchitecture::load(&written.path().join("base.toml")).expect("base architecture")
+    };
+    ctx.base_architecture = base(TABLE);
+    assert_eq!(found(&ctx), ["no_new_entries once"]);
+    // The base branch whose rule does not judge callers has no list yet.
+    ctx.base_architecture = base(&TABLE.replace("caller_drops", "unknown"));
+    assert_eq!(found(&ctx), Vec::<String>::new());
+}
+
+#[test]
+fn only_test_code_may_drop_a_future_and_only_with_an_entry() {
+    let allowed = |function: &str| {
+        format!(
+            "[[allow_caller]]\nfile = \"a/src/lib.rs\"\nfunction = \"{function}\"\n\
+             callee = \"stop\"\nreason = \"the test drops it\"\n"
+        )
+    };
+    let source = format!(
+        "{STOP}pub fn production() {{ drop(stop()); }}\n\
+         #[cfg(test)]\nmod tests {{\n    #[test]\n    fn dropped() {{ drop(stop()); }}\n}}\n"
+    );
+    let list = [
+        allowed("production"),
+        allowed("tests::dropped"),
+        allowed("gone"),
+    ]
+    .concat();
+    let dir = workspace(&source, &[("must-finish-allowlist.toml", &list)]);
+    let found = found(&load(&dir));
+    assert_eq!(
+        found,
+        [
+            "caller_drops stop",
+            "stale_entries production",
+            "stale_entries gone",
+        ]
+    );
 }

@@ -1178,6 +1178,32 @@ a call that takes what it owns as an argument and does not return `Self`. It
 does not check that a sweep is compiled, or that a call does not let its guard
 go early. `scripts/move_crates.py` does not rewrite the list.
 
+### Callers
+
+A guard in the future does not stop a caller from dropping it. `caller_drops`
+fails a call of a listed or `Guarded` function whose future is given to a
+timeout, polled in a `select!` or `try_join!`, stored in a struct, never
+awaited, or inside an `async` block handed to a function that is not known to
+run it to its end. Awaiting it, spawning it, `block_on` and returning it are
+quiet, and so is a free function that only awaits the block it is given. It
+reads tests too.
+
+`must-finish-allowlist.toml` has two more parts. One entry allows one call,
+named by `file`, `function` and `callee`.
+
+- `[[unfinished_caller]]`: the calls from before the rule, with `line`,
+  `owner` and `fix_by`. It only shrinks, as `[[allow]]` does.
+- `[[allow_caller]]`: a drop that a test makes on purpose, with a `reason`.
+  Production code cannot use it.
+
+The rule has no type information, so it misses calls. It counts a method call
+only when a declaration or a return type says what the receiver is: not one from
+a generic function, a tuple, a collection or a closure parameter. It does not
+see a call a macro writes, a future that arrives as a parameter or through a
+field, or what a function other than a free one does with a block it is given.
+It does not follow control flow: a `&mut` future that a `select!` in a loop
+runs to its end is still reported.
+
 ## Configuration and modes
 
 Each behaviour has a `mode`: `advisory` findings are reported, `required` ones

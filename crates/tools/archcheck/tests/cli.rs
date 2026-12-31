@@ -12357,6 +12357,7 @@ fn must_finish_fails_an_entry_the_base_list_lacks() {
     let table = "[rules.must_finish]\n\
                  guarded_calls = { mode = \"required\" }\n\
                  drop_sweeps = { mode = \"required\" }\n\
+                 caller_drops = { mode = \"required\" }\n\
                  stale_entries = { mode = \"required\" }\n\
                  no_new_entries = { mode = \"required\" }\n";
     let list = "[[allow]]\nfile = \"crates/a/src/lib.rs\"\nfunction = \"Device::stop\"\n\

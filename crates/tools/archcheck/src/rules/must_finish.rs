@@ -14,11 +14,13 @@
 //! only shrinks.
 
 mod allowlist;
+mod callers;
+mod resolve;
 mod scan;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use allowlist::{ALLOWLIST_FILE, Allowlist, Entry};
+pub use allowlist::{ALLOWLIST_FILE, Allowlist, CallerEntry, Entry, UnfinishedCaller};
 
 use crate::{
     config::{BaseArchitecture, CONFIG_FILE, Mode, MustFinishConfig},
@@ -36,6 +38,7 @@ impl MustFinish {
 
 const RULE: &str = MustFinish::NAME;
 const GUARDED_CALLS: &str = "guarded_calls";
+const CALLER_DROPS: &str = "caller_drops";
 const DROP_SWEEPS: &str = "drop_sweeps";
 const STALE_ENTRIES: &str = "stale_entries";
 const NO_NEW_ENTRIES: &str = "no_new_entries";
@@ -102,6 +105,7 @@ impl Rule for MustFinish {
         }
         check_allowlist(ctx, config, &hits, &mut findings);
         check_free_calls_in(ctx, config, &mut findings);
+        check_callers(ctx, config, &mut findings);
         check_growth(ctx, config, &mut findings);
         findings
     }
@@ -113,6 +117,91 @@ impl Rule for MustFinish {
             )]
         } else {
             Vec::new()
+        }
+    }
+}
+
+/// No call of a future that must finish is made so that it can be dropped,
+/// but the ones listed: those from before the rule, and those a test makes on
+/// purpose.
+fn check_callers(ctx: &Context, config: &MustFinishConfig, findings: &mut Vec<Finding>) {
+    let sources = resolve::sources(ctx);
+    let index = resolve::Index::new(ctx, &sources);
+    let mut allowed: Vec<(&CallerEntry, bool)> = ctx
+        .allowlist
+        .allow_caller
+        .iter()
+        .map(|entry| (entry, false))
+        .collect();
+    let mut unfinished: Vec<(&UnfinishedCaller, bool)> = ctx
+        .allowlist
+        .unfinished_caller
+        .iter()
+        .map(|entry| (entry, false))
+        .collect();
+    for drop in callers::drops(&index, &sources, &ctx.allowlist.allow) {
+        let entry = unfinished.iter_mut().find(|(entry, taken)| {
+            !taken
+                && entry.file == drop.file
+                && entry.function == drop.function
+                && entry.callee == drop.callee
+        });
+        if let Some((_, taken)) = entry {
+            *taken = true;
+            continue;
+        }
+        let entry = allowed.iter_mut().find(|(entry, taken)| {
+            !taken
+                && drop.test_code
+                && entry.file == drop.file
+                && entry.function == drop.function
+                && entry.callee == drop.callee
+                && !entry.reason.trim().is_empty()
+        });
+        if let Some((_, taken)) = entry {
+            *taken = true;
+            continue;
+        }
+        findings.push(finding(
+            config.caller_drops.mode,
+            CALLER_DROPS,
+            &drop.file,
+            drop.line,
+            format!(
+                ": `{}` is called in {} and its future is {}: a drop can stop it partway. Await \
+                 it where it is called, or in a spawned task that is awaited.",
+                drop.callee, drop.function, drop.why
+            ),
+        ));
+    }
+    for (entry, taken) in unfinished {
+        if !taken {
+            findings.push(finding(
+                config.stale_entries.mode,
+                STALE_ENTRIES,
+                &entry.file,
+                entry.line,
+                format!(
+                    ": {ALLOWLIST_FILE} lists `{}` as dropping `{}`, which it no longer does. \
+                     Remove the entry.",
+                    entry.function, entry.callee
+                ),
+            ));
+        }
+    }
+    for (entry, taken) in allowed {
+        if !taken {
+            findings.push(finding(
+                config.stale_entries.mode,
+                STALE_ENTRIES,
+                &entry.file,
+                1,
+                format!(
+                    ": {ALLOWLIST_FILE} allows test code `{}` to drop `{}`, which it does not, or \
+                     the entry gives no reason. Remove or correct it.",
+                    entry.function, entry.callee
+                ),
+            ));
         }
     }
 }
@@ -129,10 +218,10 @@ fn check_free_calls_in(ctx: &Context, config: &MustFinishConfig, findings: &mut 
     let BaseArchitecture::Loaded(base) = &ctx.base_architecture else {
         return;
     };
-    let Ok(Some(dirs)) = &base.must_finish else {
+    let Ok(Some(policy)) = &base.must_finish else {
         return;
     };
-    for dir in dirs {
+    for dir in &policy.free_calls_in {
         if !config.free_calls_in.iter().any(|kept| is_under(dir, kept)) {
             findings.push(finding(
                 Mode::Required,
@@ -228,6 +317,7 @@ fn check_growth(ctx: &Context, config: &MustFinishConfig, findings: &mut Vec<Fin
     {
         return;
     }
+    check_caller_growth(ctx, config, base, findings);
     let mut left: BTreeMap<Key, usize> = BTreeMap::new();
     for entry in &base.allow {
         *left.entry(entry.key()).or_default() += 1;
@@ -254,6 +344,48 @@ fn check_growth(ctx: &Context, config: &MustFinishConfig, findings: &mut Vec<Fin
                 format!(
                     ": {ALLOWLIST_FILE} gains an entry for `{}`, which the base branch's list \
                      does not have. The list only shrinks: guard the call instead.",
+                    entry.function
+                ),
+            )),
+        }
+    }
+}
+
+/// The listed callers only shrink, once the base branch has the rule.
+fn check_caller_growth(
+    ctx: &Context,
+    config: &MustFinishConfig,
+    base: &Allowlist,
+    findings: &mut Vec<Finding>,
+) {
+    if let BaseArchitecture::Loaded(architecture) = &ctx.base_architecture
+        && matches!(&architecture.must_finish, Ok(Some(policy)) if !policy.caller_drops)
+    {
+        return;
+    }
+    let mut left: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    for entry in &base.unfinished_caller {
+        *left.entry(entry.key()).or_default() += 1;
+    }
+    for entry in &ctx.allowlist.unfinished_caller {
+        let mut key = entry.key();
+        if let Some(old) = ctx
+            .renames
+            .as_ref()
+            .and_then(|renames| renames.source(&entry.file))
+        {
+            key.0 = old.to_owned();
+        }
+        match left.get_mut(&key) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => findings.push(finding(
+                config.no_new_entries.mode,
+                NO_NEW_ENTRIES,
+                &entry.file,
+                entry.line,
+                format!(
+                    ": {ALLOWLIST_FILE} gains a caller entry for `{}`, which the base branch's \
+                     list does not have. The list only shrinks: await the call instead.",
                     entry.function
                 ),
             )),

@@ -1128,6 +1128,7 @@ free_calls_in = [
     "crates/l50_app/volmgr",
 ]
 guarded_calls = { mode = "required" }
+caller_drops = { mode = "required" }
 drop_sweeps = { mode = "required" }
 stale_entries = { mode = "required" }
 no_new_entries = { mode = "required" }

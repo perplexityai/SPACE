@@ -10,7 +10,7 @@ mod test_features;
 pub(crate) use crate_names::CrateNames;
 pub(crate) use layers::Layers;
 pub(crate) use must_finish::MustFinish;
-pub use must_finish::{ALLOWLIST_FILE, Allowlist, Entry};
+pub use must_finish::{ALLOWLIST_FILE, Allowlist, CallerEntry, Entry};
 pub(crate) use pattern_ratchet::PatternRatchet;
 pub(crate) use ratchet::CountRule;
 pub(crate) use test_features::TestFeatures;

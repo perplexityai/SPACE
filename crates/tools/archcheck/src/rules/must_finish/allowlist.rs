@@ -14,6 +14,49 @@ pub const ALLOWLIST_FILE: &str = "must-finish-allowlist.toml";
 pub struct Allowlist {
     #[serde(default)]
     pub allow: Vec<Entry>,
+    #[serde(default)]
+    pub allow_caller: Vec<CallerEntry>,
+    #[serde(default)]
+    pub unfinished_caller: Vec<UnfinishedCaller>,
+}
+
+/// One call whose future could be dropped before the rule existed. Like
+/// `allow`, this part only shrinks.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnfinishedCaller {
+    pub file: String,
+    /// The function the call is in.
+    pub function: String,
+    pub callee: String,
+    /// The line when the entry was made. Lines move, so it is not matched.
+    pub line: usize,
+    pub owner: String,
+    /// `YYYY-MM-DD`. It is not enforced.
+    pub fix_by: String,
+}
+
+impl UnfinishedCaller {
+    pub(super) fn key(&self) -> (String, String, String) {
+        (
+            self.file.clone(),
+            self.function.clone(),
+            self.callee.clone(),
+        )
+    }
+}
+
+/// One place where test code drops such a future on purpose.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallerEntry {
+    pub file: String,
+    /// The function the call is in, such as `tests::a_dropped_stop`.
+    pub function: String,
+    /// The call, such as `Device::stop`.
+    pub callee: String,
+    /// Why the test drops it.
+    pub reason: String,
 }
 
 /// One call. `file` and `function` name it; the rest is a record.

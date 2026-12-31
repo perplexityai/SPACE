@@ -342,6 +342,7 @@ pub struct MustFinishConfig {
     #[serde(default)]
     pub free_calls_in: BTreeSet<String>,
     pub guarded_calls: BehaviourConfig,
+    pub caller_drops: BehaviourConfig,
     pub drop_sweeps: BehaviourConfig,
     pub stale_entries: BehaviourConfig,
     pub no_new_entries: BehaviourConfig,
@@ -366,7 +367,7 @@ pub struct BasePolicies {
     pub pattern_ratchet: BasePolicy<BTreeSet<String>>,
     /// Whether it has `[rules.must_finish]`: without it, the base branch's
     /// allowlist is being made.
-    pub must_finish: BasePolicy<BTreeSet<String>>,
+    pub must_finish: BasePolicy<MustFinishPolicy>,
 }
 
 /// One rule's table of the base branch's copy: `Ok(None)` when the copy has
@@ -413,9 +414,16 @@ fn pattern_ratchet_instances(text: &str) -> Result<Option<BTreeSet<String>>, tom
         .map(|instances| instances.into_keys().collect()))
 }
 
-/// The `free_calls_in` of `text`'s `[rules.must_finish]`, or `None` without the
-/// table. Its other keys are not read.
-fn must_finish_table(text: &str) -> Result<Option<BTreeSet<String>>, toml::de::Error> {
+/// What `text`'s `[rules.must_finish]` says that comparisons need.
+#[derive(Debug)]
+pub struct MustFinishPolicy {
+    pub free_calls_in: BTreeSet<String>,
+    /// Without it, the base branch's list of callers is being made.
+    pub caller_drops: bool,
+}
+
+/// The policy of `text`, or `None` without the table.
+fn must_finish_table(text: &str) -> Result<Option<MustFinishPolicy>, toml::de::Error> {
     #[derive(Deserialize)]
     struct File {
         #[serde(default)]
@@ -429,9 +437,13 @@ fn must_finish_table(text: &str) -> Result<Option<BTreeSet<String>>, toml::de::E
     struct Table {
         #[serde(default)]
         free_calls_in: BTreeSet<String>,
+        caller_drops: Option<toml::Value>,
     }
     let file: File = toml::from_str(text)?;
-    Ok(file.rules.must_finish.map(|table| table.free_calls_in))
+    Ok(file.rules.must_finish.map(|table| MustFinishPolicy {
+        free_calls_in: table.free_calls_in,
+        caller_drops: table.caller_drops.is_some(),
+    }))
 }
 
 /// `flatten` and `untagged` would lose the spans, so each behaviour is a

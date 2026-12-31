@@ -2184,3 +2184,247 @@ crate = "pplx-space-node-api-sim"
 resource = "simulator for tests"
 owner = "crates/test_support/node"
 fix_by = "2027-03-31"
+
+# Calls that made a future a drop can stop partway before the rule judged
+# callers. This part only shrinks too: CI fails on an entry the base branch
+# does not have and on an entry with no such call. One entry allows one call,
+# named by `file`, `function` and `callee`.
+
+[[unfinished_caller]]
+file = "crates/l40_api/cluster/controller/server/src/warm_pool/sweeps.rs"
+function = "Reconciler::delete_claimed_slot_pod"
+callee = "Tx::commit"
+line = 614
+owner = "crates/l40_api/cluster"
+fix_by = "2027-01-15"
+
+[[unfinished_caller]]
+file = "crates/l40_api/cluster/controller/server/src/warm_pool/sweeps.rs"
+function = "Reconciler::delete_cleanup_pending_slot"
+callee = "Tx::commit"
+line = 646
+owner = "crates/l40_api/cluster"
+fix_by = "2027-01-15"
+
+[[unfinished_caller]]
+file = "crates/l40_api/control/plane/src/controllers/sandbox/updates.rs"
+function = "LifecycleController::set_access_idle_timeout"
+callee = "Tx::commit"
+line = 530
+owner = "crates/l40_api/control"
+fix_by = "2027-01-15"
+
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/mergejob/src/driver.rs"
+function = "Driver::start"
+callee = "Act::run"
+line = 999
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-29"
+
+[[unfinished_caller]]
+file = "crates/l40_api/net/gateway/server/src/run.rs"
+function = "run"
+callee = "AdmittedConnections::supervise"
+line = 479
+owner = "crates/l40_api/net"
+fix_by = "2027-02-15"
+
+# Not a real drop: the loop ends only when this future does. The rule does
+# not follow control flow.
+[[unfinished_caller]]
+file = "crates/l40_api/spaced/guest/server/src/platform/unix/run.rs"
+function = "serve"
+callee = "SpacedGuestService::run"
+line = 171
+owner = "crates/l40_api/spaced"
+fix_by = "2027-02-15"
+
+[[unfinished_caller]]
+file = "crates/l40_api/sbx/mgr/server/src/btrfs_via_nodemgr.rs"
+function = "probe_volume_manager_streams_btrfs_send"
+callee = "connect"
+line = 471
+owner = "crates/l40_api/sbx"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l40_api/sbx/mgr/server/src/guest_config.rs"
+function = "probe_spaced_guest_version"
+callee = "SpacedHostClient::new_with_config"
+line = 218
+owner = "crates/l40_api/sbx"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l40_api/sbx/mgr/server/src/guest_config.rs"
+function = "apply_guest_config_to_spaced"
+callee = "SpacedHostClient::new_with_config"
+line = 247
+owner = "crates/l40_api/sbx"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l40_api/sbx/mgr/server/src/guest_filesystem_flush.rs"
+function = "flush_guest_root_filesystem_before_stop"
+callee = "SpacedHostClient::new_with_config"
+line = 98
+owner = "crates/l40_api/sbx"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l40_api/sbx/mgr/server/src/service/activation_support.rs"
+function = "wait_ready_via_spaced_host"
+callee = "SpacedHostClient::new_with_config"
+line = 1023
+owner = "crates/l40_api/sbx"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l40_api/sbx/mgr/server/src/watchdog.rs"
+function = "read_guest_status_via_spaced_host"
+callee = "SpacedHostClient::new_with_config"
+line = 2733
+owner = "crates/l40_api/sbx"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l40_api/sbx/mgr/server/src/watchdog.rs"
+function = "probe_spaced_host_health"
+callee = "SpacedHostClient::new_with_config"
+line = 2802
+owner = "crates/l40_api/sbx"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l40_api/volmgr/server/src/btrfs_receive.rs"
+function = "run_supervised_pull_btrfs_receive"
+callee = "exchange_credentials"
+line = 769
+owner = "crates/l40_api/volmgr"
+fix_by = "2027-03-31"
+
+[[unfinished_caller]]
+file = "crates/l50_app/volmgr/svc/src/main.rs"
+function = "main"
+callee = "check"
+line = 211
+owner = "crates/l50_app/volmgr"
+fix_by = "2027-03-31"
+
+# A test time limit: a drop fails the test.
+[[unfinished_caller]]
+file = "crates/l10_foundation/connection/admission/src/tests.rs"
+function = "terminal_failure_survives_tonic_incoming_error_handling"
+callee = "AdmittedConnections::supervise"
+line = 512
+owner = "crates/l10_foundation/connection"
+fix_by = "2027-03-31"
+
+# A test time limit: a drop fails the test.
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/tests/port_readonly.rs"
+function = "open_files_ro_of_no_file_ends_with_an_error"
+callee = "open_files_ro"
+line = 583
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+# Only checked to be spawnable: it is never polled.
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/tests/port_readonly.rs"
+function = "the_futures_of_the_opens_the_stack_and_the_reads_are_send"
+callee = "open_files_ro"
+line = 1560
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+# A test that drops it on purpose, or bounds it with a time limit.
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/tests/port_undo_dropped.rs"
+function = "synced_write_after_a_dropped_undo_stays"
+callee = "undo_unfinished_seal"
+line = 112
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+# A test time limit: a drop fails the test.
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/tests/port_undo.rs"
+function = "an_undo_waits_for_the_cut_of_a_seal_that_was_dropped"
+callee = "undo_unfinished_seal"
+line = 1113
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+# A test that drops it on purpose, or bounds it with a time limit.
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/tests/port_undo.rs"
+function = "drop_in_the_cut"
+callee = "undo_unfinished_seal"
+line = 1338
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+# A test time limit: a drop fails the test.
+[[unfinished_caller]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/tests/port_undo.rs"
+function = "two_undos_that_ask_at_the_same_time_are_never_both_at_work"
+callee = "undo_unfinished_seal"
+line = 1823
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+# A test that drops it on purpose, or bounds it with a time limit.
+[[unfinished_caller]]
+file = "crates/l10_foundation/keyed/lock/src/tests/owned.rs"
+function = "dropped_waiter_leaves_no_entry"
+callee = "OwnedKeyedLockGate::lock"
+line = 59
+owner = "crates/l10_foundation/keyed"
+fix_by = "2027-03-31"
+
+# A test time limit: a drop fails the test.
+[[unfinished_caller]]
+file = "crates/l40_api/net/gateway/server/src/run/tests.rs"
+function = "fatal_accept_error_reaches_supervision_without_backoff"
+callee = "AdmittedConnections::supervise"
+line = 147
+owner = "crates/l40_api/net"
+fix_by = "2027-03-31"
+
+# A test that drops it on purpose, or bounds it with a time limit.
+[[unfinished_caller]]
+file = "crates/l40_api/node/runtime/core/src/volume_slot/record/tests.rs"
+function = "a_caller_that_goes_away_while_it_waits_takes_no_lock"
+callee = "RecordFile::lock_async"
+line = 601
+owner = "crates/l40_api/node"
+fix_by = "2027-03-31"
+
+# A test that drops it on purpose, or bounds it with a time limit.
+[[unfinished_caller]]
+file = "crates/l40_api/node/runtime/core/src/volume_slot/record/tests.rs"
+function = "a_caller_that_goes_away_while_it_waits_takes_no_lock"
+callee = "RecordFile::lock_async"
+line = 607
+owner = "crates/l40_api/node"
+fix_by = "2027-03-31"
+
+# A test that drops it on purpose, or bounds it with a time limit.
+[[unfinished_caller]]
+file = "crates/l40_api/node/runtime/core/src/volume_slot/record/tests.rs"
+function = "a_caller_that_goes_away_while_it_waits_keeps_no_thread"
+callee = "RecordFile::lock_async"
+line = 1484
+owner = "crates/l40_api/node"
+fix_by = "2027-03-31"
+
+# A test time limit: a drop fails the test.
+[[unfinished_caller]]
+file = "crates/l40_api/spaced/host/server/tests/support/fixture.rs"
+function = "connect_client"
+callee = "SpacedHostClient::new_with_config"
+line = 101
+owner = "crates/l40_api/spaced"
+fix_by = "2027-03-31"
