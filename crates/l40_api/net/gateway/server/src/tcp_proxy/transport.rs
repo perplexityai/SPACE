@@ -1,9 +1,8 @@
 //! Establish a marked outbound TCP connection, directly or through the
 //! configured upstream proxy.
 use crate::orig_dst;
-use crate::upstream_proxy::{ProxyDialPlan, ResolvedUpstreamProxy, Route};
+use crate::upstream_proxy::{Route, UpstreamProxy};
 use std::{
-    future::Future,
     io,
     net::{SocketAddr, SocketAddrV4},
     time::Duration,
@@ -77,25 +76,21 @@ impl Error {
 /// Dials the origin of a flow that policy has already admitted. The address
 /// given to [`Dialer::connect`] is the admitted destination, and it is the
 /// only target that the proxy is asked to reach.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Dialer {
-    upstream_proxy: Option<ResolvedUpstreamProxy>,
+    upstream_proxy: Option<UpstreamProxy>,
 }
 
 impl Dialer {
-    pub(super) const fn new(upstream_proxy: Option<ResolvedUpstreamProxy>) -> Self {
+    pub(super) const fn new(upstream_proxy: Option<UpstreamProxy>) -> Self {
         Self { upstream_proxy }
     }
 
-    pub(super) async fn connect(&self, dst: SocketAddr) -> Result<TcpStream, Error> {
-        let Some(proxy) = &self.upstream_proxy else {
-            return connect_marked(dst).await;
-        };
-        proxy.refresh_if_stale().await;
-        match ResolvedUpstreamProxy::route(Some(proxy), dst) {
+    pub(super) async fn connect(self, dst: SocketAddr) -> Result<TcpStream, Error> {
+        match UpstreamProxy::route(self.upstream_proxy, dst) {
             Route::Direct => connect_marked(dst).await,
             Route::ProxyAddress => Err(Error::ProxyAddress),
-            Route::Proxy(plan) => connect_through(proxy, plan, dst, CONNECT_TIMEOUT).await,
+            Route::Proxy(proxy) => connect_through(proxy, dst, CONNECT_TIMEOUT).await,
         }
     }
 }
@@ -103,154 +98,21 @@ impl Dialer {
 /// The deadline covers the proxy handshake too, so a proxy that accepts and
 /// then stalls holds the guest no longer than an unreachable origin.
 async fn connect_through(
-    proxy: &ResolvedUpstreamProxy,
-    plan: ProxyDialPlan,
+    proxy: SocketAddrV4,
     dst: SocketAddr,
     deadline: Duration,
 ) -> Result<TcpStream, Error> {
-    connect_through_with(proxy, plan, dst, deadline, |addr, timeout| {
-        connect_marked_with_timeout(SocketAddr::V4(addr), timeout)
+    tokio::time::timeout(deadline, async {
+        let stream = connect_marked(SocketAddr::V4(proxy)).await?;
+        connect_tunnel(stream, dst).await
     })
     .await
-}
-
-enum CandidateAttempt<S> {
-    Connected(S),
-    /// The proxy answered or failed the `CONNECT` handshake (or stalled after
-    /// accepting TCP), so trying other proxy addresses is not appropriate.
-    Terminal(Error),
-    /// TCP connect to every candidate failed (`Io` or `Timeout`).
-    ConnectFailed(Error),
-}
-
-async fn connect_through_with<C, Fut, S>(
-    proxy: &ResolvedUpstreamProxy,
-    plan: ProxyDialPlan,
-    dst: SocketAddr,
-    deadline: Duration,
-    connect: C,
-) -> Result<S, Error>
-where
-    C: Fn(SocketAddrV4, Duration) -> Fut,
-    Fut: Future<Output = Result<S, Error>>,
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let deadline_at = tokio::time::Instant::now() + deadline;
-    let mut tried = Vec::with_capacity(plan.addresses.len());
-    let last_error =
-        match try_proxy_candidates(&plan.addresses, &mut tried, dst, deadline_at, &connect).await {
-            CandidateAttempt::Connected(stream) => return Ok(stream),
-            CandidateAttempt::Terminal(error) => {
-                if plan.is_dynamic && matches!(error, Error::Timeout) {
-                    proxy.mark_stale();
-                }
-                return Err(error);
-            }
-            CandidateAttempt::ConnectFailed(error) => error,
-        };
-
-    if !plan.is_dynamic {
-        return Err(last_error);
-    }
-
-    let remaining = deadline_at.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        proxy.mark_stale();
-        return Err(last_error);
-    }
-
-    // All cached A records failed TCP connect. Re-resolve once and try any
-    // newly discovered addresses within the remaining connect deadline.
-    proxy
-        .refresh_after_connect_failure(plan.attempt_seq, remaining)
-        .await;
-    let refreshed_plan = match ResolvedUpstreamProxy::route(Some(proxy), dst) {
-        Route::Proxy(new_plan) => new_plan,
-        Route::ProxyAddress => return Err(Error::ProxyAddress),
-        Route::Direct => return Err(last_error),
-    };
-    let untried: Vec<SocketAddrV4> = refreshed_plan
-        .addresses
-        .into_iter()
-        .filter(|addr| !tried.contains(addr))
-        .collect();
-    if untried.is_empty() {
-        return Err(last_error);
-    }
-
-    match try_proxy_candidates(&untried, &mut tried, dst, deadline_at, &connect).await {
-        CandidateAttempt::Connected(stream) => Ok(stream),
-        CandidateAttempt::Terminal(error) => Err(error),
-        CandidateAttempt::ConnectFailed(error) => {
-            if deadline_at
-                .saturating_duration_since(tokio::time::Instant::now())
-                .is_zero()
-            {
-                proxy.mark_stale();
-            }
-            Err(error)
-        }
-    }
-}
-
-async fn try_proxy_candidates<C, Fut, S>(
-    candidates: &[SocketAddrV4],
-    tried: &mut Vec<SocketAddrV4>,
-    dst: SocketAddr,
-    deadline_at: tokio::time::Instant,
-    connect: &C,
-) -> CandidateAttempt<S>
-where
-    C: Fn(SocketAddrV4, Duration) -> Fut,
-    Fut: Future<Output = Result<S, Error>>,
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut last_error = Error::Timeout;
-    for (index, &proxy_addr) in candidates.iter().enumerate() {
-        let remaining = deadline_at.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return CandidateAttempt::ConnectFailed(last_error);
-        }
-        tried.push(proxy_addr);
-        // Divide the remaining budget across untried candidates so one
-        // blackholed A record cannot exhaust the deadline before trying its
-        // peers. Fast failures like ECONNREFUSED leave the full remaining
-        // budget for the next candidate.
-        let remaining_candidates = u32::try_from(candidates.len() - index).unwrap_or(u32::MAX);
-        let connect_timeout = (remaining / remaining_candidates)
-            .max(Duration::from_millis(1))
-            .min(remaining);
-        let stream = match connect(proxy_addr, connect_timeout).await {
-            Ok(stream) => stream,
-            Err(error @ (Error::Io(_) | Error::Timeout)) => {
-                last_error = error;
-                continue;
-            }
-            Err(error) => return CandidateAttempt::Terminal(error),
-        };
-        let tunnel_budget = deadline_at.saturating_duration_since(tokio::time::Instant::now());
-        if tunnel_budget.is_zero() {
-            return CandidateAttempt::Terminal(Error::Timeout);
-        }
-        return match tokio::time::timeout(tunnel_budget, connect_tunnel(stream, dst)).await {
-            Ok(Ok(stream)) => CandidateAttempt::Connected(stream),
-            Ok(Err(error)) => CandidateAttempt::Terminal(error),
-            Err(_) => CandidateAttempt::Terminal(Error::Timeout),
-        };
-    }
-    CandidateAttempt::ConnectFailed(last_error)
+    .map_err(|_| Error::Timeout)?
 }
 
 /// `SO_MARK` keeps the reply from being re-captured by this gateway's own TPROXY
 /// rule, which would otherwise make it connect to itself.
 async fn connect_marked(dst: SocketAddr) -> Result<TcpStream, Error> {
-    connect_marked_with_timeout(dst, CONNECT_TIMEOUT).await
-}
-
-async fn connect_marked_with_timeout(
-    dst: SocketAddr,
-    timeout: Duration,
-) -> Result<TcpStream, Error> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::STREAM,
@@ -267,7 +129,7 @@ async fn connect_marked_with_timeout(
     // A non-blocking connect signals completion by becoming writable, and
     // reports failure only through SO_ERROR — a failed connect is writable too.
     let upstream = TcpStream::from_std(std::net::TcpStream::from(socket))?;
-    tokio::time::timeout(timeout, upstream.writable())
+    tokio::time::timeout(CONNECT_TIMEOUT, upstream.writable())
         .await
         .map_err(|_| Error::Timeout)??;
     match upstream.take_error()? {

@@ -30,7 +30,7 @@ use crate::sniff;
 use crate::state::{GatewayNetworkState, PolicyNotReady, TrafficPolicy};
 use crate::stats::ProxyStats;
 use crate::tls_interception::{TlsInterception, TlsInterceptionError};
-use crate::upstream_proxy::ResolvedUpstreamProxy;
+use crate::upstream_proxy::UpstreamProxy;
 
 mod accounting;
 mod admission;
@@ -93,7 +93,7 @@ pub struct TcpProxyConfig {
     pub debug_state: GatewayDebugState,
     /// When set, admitted TCP flows to globally routable IPv4 addresses are
     /// dialed through this proxy.
-    pub upstream_proxy: Option<ResolvedUpstreamProxy>,
+    pub upstream_proxy: Option<UpstreamProxy>,
     pub shutdown_token: CancellationToken,
 }
 
@@ -654,11 +654,9 @@ impl TcpProxy {
         match admitted {
             AdmittedTcp::Tunnel(destination) => self.pass_through(client, destination).await,
             AdmittedTcp::HostBoundHttp(destination) => {
-                let dialer = self.dialer.clone();
-                self.host_bound_http(client, destination, move |dst| async move {
-                    dialer.connect(dst).await
-                })
-                .await
+                let dialer = self.dialer;
+                self.host_bound_http(client, destination, move |dst| dialer.connect(dst))
+                    .await
             }
         }
     }

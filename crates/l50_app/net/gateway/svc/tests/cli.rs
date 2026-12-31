@@ -110,29 +110,7 @@ fn invalid_upstream_proxy_stops_startup_without_printing_the_value() {
 }
 
 #[test]
-fn upstream_proxy_hostname_resolving_to_reserved_ip_stops_startup() {
-    let output = Command::new(gateway_binary())
-        .args([
-            "--socket",
-            "/nonexistent/net-gateway.sock",
-            "--sandbox-id",
-            "00000000-0000-4000-8000-000000000000",
-        ])
-        .env("SPACE_NET_GATEWAY_UPSTREAM_PROXY", "http://localhost:3128")
-        .output()
-        .expect("run space-netgtw-svc");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert!(!output.status.success(), "reserved hostname proxy started");
-    assert!(
-        stderr.contains("SPACE_NET_GATEWAY_UPSTREAM_PROXY")
-            && stderr.contains("cannot be an upstream proxy address"),
-        "unexpected stderr: {stderr}"
-    );
-}
-
-#[test]
-fn unresolvable_upstream_proxy_hostname_stops_startup() {
+fn upstream_proxy_hostname_stops_startup_without_printing_the_value() {
     let output = Command::new(gateway_binary())
         .args([
             "--socket",
@@ -142,18 +120,21 @@ fn unresolvable_upstream_proxy_hostname_stops_startup() {
         ])
         .env(
             "SPACE_NET_GATEWAY_UPSTREAM_PROXY",
-            "http://nonexistent.invalid:3128",
+            "http://proxy.example:3128",
         )
         .output()
         .expect("run space-netgtw-svc");
     let stderr = String::from_utf8_lossy(&output.stderr);
 
+    assert!(!output.status.success(), "hostname proxy was accepted");
     assert!(
-        !output.status.success(),
-        "unresolvable hostname proxy started"
+        stderr.contains("invalid SPACE_NET_GATEWAY_UPSTREAM_PROXY")
+            && stderr.contains("IPv4 literal")
+            && stderr.contains("hostnames are not supported"),
+        "unexpected stderr: {stderr}"
     );
     assert!(
-        stderr.contains("SPACE_NET_GATEWAY_UPSTREAM_PROXY") && stderr.contains("failed to resolve"),
-        "unexpected stderr: {stderr}"
+        !stderr.contains("proxy.example") && !stderr.contains("3128"),
+        "stderr leaked the value: {stderr}"
     );
 }

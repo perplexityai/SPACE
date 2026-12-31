@@ -467,14 +467,7 @@ async fn upstream_proxy_refuses_udp_to_a_global_address_only() {
             reserved_dns: crate::reserved_dns::test_support::test_core(
                 crate::egress::allows_dns_query,
             ),
-            upstream_proxy: Some(
-                "http://10.0.0.5:3128"
-                    .parse::<crate::upstream_proxy::UpstreamProxy>()
-                    .unwrap()
-                    .resolve()
-                    .await
-                    .unwrap(),
-            ),
+            upstream_proxy: Some("http://10.0.0.5:3128".parse().unwrap()),
             shutdown_token: CancellationToken::new(),
         },
         TaskTracker::new(),
@@ -504,91 +497,6 @@ async fn upstream_proxy_refuses_udp_to_a_global_address_only() {
             .await;
         // A marker on the same socket bounds the observation: a datagram that
         // was sent arrives before it.
-        upstream_socket.send(b"marker").await.unwrap();
-        let expected: &[&[u8]] = if sent {
-            &[b"guest", b"marker"]
-        } else {
-            &[b"marker"]
-        };
-        for wire in expected {
-            let mut received = [0; 16];
-            let length = tokio::time::timeout(Duration::from_secs(1), receiver.recv(&mut received))
-                .await
-                .expect("the receiver must get the datagram")
-                .unwrap();
-            assert_eq!(&received[..length], *wire, "{destination}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn upstream_proxy_hostname_refuses_udp_to_all_resolved_proxy_addresses() {
-    let resolver = Arc::new(|_host: &str, _port: u16| {
-        Box::pin(async {
-            Ok(vec![
-                "10.0.0.5".parse::<std::net::IpAddr>().unwrap(),
-                "10.0.0.6".parse::<std::net::IpAddr>().unwrap(),
-            ])
-        })
-            as std::pin::Pin<
-                Box<
-                    dyn std::future::Future<Output = std::io::Result<Vec<std::net::IpAddr>>> + Send,
-                >,
-            >
-    });
-    let resolved = crate::upstream_proxy::ResolvedUpstreamProxy::for_test_hostname(
-        "http://proxy.corp:3128",
-        resolver,
-        Duration::from_secs(30),
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-        false,
-    )
-    .await
-    .unwrap();
-
-    let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let mut proxy = UdpProxy::new(
-        UdpProxyConfig {
-            sandbox_id: "test",
-            listener,
-            stats: Arc::new(ProxyStats::new()),
-            network_state: ready_network_state(NetworkPolicyV1::allow_all()).await,
-            known_egress_state: KnownEgressState::default(),
-            reserved_dns: crate::reserved_dns::test_support::test_core(
-                crate::egress::allows_dns_query,
-            ),
-            upstream_proxy: Some(resolved),
-            shutdown_token: CancellationToken::new(),
-        },
-        TaskTracker::new(),
-    )
-    .unwrap();
-
-    for (destination, sent) in [
-        ("10.0.0.5:3128", false),
-        ("10.0.0.6:53", false),
-        ("10.0.0.7:9000", true),
-    ] {
-        let destination: SocketAddrV4 = destination.parse().unwrap();
-        let flow = FlowKey {
-            guest_src: "127.0.0.1:10000".parse().unwrap(),
-            orig_dst: SocketAddr::V4(destination),
-        };
-        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let session = test_session(1).await;
-        session
-            .upstream_socket
-            .connect(receiver.local_addr().unwrap())
-            .await
-            .unwrap();
-        let upstream_socket = Arc::clone(&session.upstream_socket);
-        proxy.sessions.put(flow, session);
-
-        proxy
-            .handle_guest_datagram(flow.guest_src, destination, b"guest")
-            .await;
         upstream_socket.send(b"marker").await.unwrap();
         let expected: &[&[u8]] = if sent {
             &[b"guest", b"marker"]

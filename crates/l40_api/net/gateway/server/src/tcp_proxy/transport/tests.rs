@@ -1,13 +1,6 @@
 use super::*;
-use crate::upstream_proxy::UpstreamProxy;
-use std::collections::VecDeque;
-use std::net::IpAddr;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
 
 const TARGET: &str = "203.0.113.9:443";
-const GLOBAL_TARGET: &str = "93.184.216.34:443";
 
 /// Runs [`connect_tunnel`] against a scripted proxy and returns the request
 /// the proxy received, the outcome, and the bytes the client side can read
@@ -37,46 +30,6 @@ async fn handshake(reply: &[u8]) -> (Vec<u8>, Result<Vec<u8>, Error>) {
         Err(error) => Err(error),
     };
     (proxy_side.await.unwrap(), outcome)
-}
-
-fn ok_proxy_stream(reply: &'static [u8]) -> tokio::io::DuplexStream {
-    let (client, mut proxy) = tokio::io::duplex(4096);
-    tokio::spawn(async move {
-        let mut request = Vec::new();
-        while !request.ends_with(b"\r\n\r\n") {
-            let mut byte = [0_u8; 1];
-            if proxy.read(&mut byte).await.unwrap() == 0 {
-                return;
-            }
-            request.push(byte[0]);
-        }
-        let _ = proxy.write_all(reply).await;
-    });
-    client
-}
-
-type TestResolver = Arc<
-    dyn Fn(&str, u16) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send>>
-        + Send
-        + Sync,
->;
-
-fn scripted_resolver(
-    replies: impl IntoIterator<Item = io::Result<Vec<IpAddr>>>,
-) -> (TestResolver, Arc<AtomicUsize>) {
-    let queue = Arc::new(StdMutex::new(replies.into_iter().collect::<VecDeque<_>>()));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let resolver_calls = Arc::clone(&calls);
-    let resolver: TestResolver = Arc::new(move |_host, _port| {
-        resolver_calls.fetch_add(1, Ordering::SeqCst);
-        let next = queue
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| Err(io::Error::other("unexpected extra lookup")));
-        Box::pin(async move { next })
-    });
-    (resolver, calls)
 }
 
 #[tokio::test]
@@ -190,295 +143,13 @@ async fn connect_stops_reading_an_unbounded_reply_head() {
 
 #[tokio::test]
 async fn dialer_refuses_the_proxy_address_without_dialing() {
-    let proxy = "http://10.0.0.5:3128"
-        .parse::<UpstreamProxy>()
-        .unwrap()
-        .resolve()
-        .await
-        .unwrap();
-    let dialer = Dialer::new(Some(proxy));
+    let dialer = Dialer::new(Some("http://10.0.0.5:3128".parse().unwrap()));
 
     let error = dialer
         .connect("10.0.0.5:22".parse().unwrap())
         .await
         .unwrap_err();
     assert!(matches!(error, Error::ProxyAddress), "{error:?}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn dialer_refuses_newly_resolved_proxy_address_after_refresh_interval() {
-    let (resolver, calls) = scripted_resolver([
-        Ok(vec!["10.0.0.5".parse().unwrap()]),
-        Ok(vec!["10.0.0.6".parse().unwrap()]),
-    ]);
-    let proxy = ResolvedUpstreamProxy::for_test_hostname(
-        "http://proxy.corp:3128",
-        resolver,
-        Duration::from_secs(30),
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-        false,
-    )
-    .await
-    .unwrap();
-    let dialer = Dialer::new(Some(proxy));
-
-    let error = dialer
-        .connect("10.0.0.5:22".parse().unwrap())
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::ProxyAddress), "{error:?}");
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-    // After the refresh interval expires, a guest trying to connect directly
-    // to the newly rotated proxy IP must be refused immediately.
-    tokio::time::advance(Duration::from_secs(31)).await;
-    let error = dialer
-        .connect("10.0.0.6:3128".parse().unwrap())
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::ProxyAddress), "{error:?}");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn multi_a_failover_tries_other_records_then_re_resolves_on_connect_failure() {
-    let (resolver, calls) = scripted_resolver([
-        Ok(vec![
-            "10.0.0.5".parse().unwrap(),
-            "10.0.0.6".parse().unwrap(),
-        ]),
-        // Re-resolve after both cached addresses fail TCP connect.
-        Ok(vec!["10.0.0.7".parse().unwrap()]),
-    ]);
-    let proxy = ResolvedUpstreamProxy::for_test_hostname(
-        "http://proxy.corp:3128",
-        resolver,
-        Duration::from_secs(30),
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-        false,
-    )
-    .await
-    .unwrap();
-    let dst: SocketAddr = GLOBAL_TARGET.parse().unwrap();
-
-    // First dial: 10.0.0.5 refuses TCP connect, falls over to cached 10.0.0.6
-    // without triggering an unnecessary re-resolve.
-    let plan = match ResolvedUpstreamProxy::route(Some(&proxy), dst) {
-        Route::Proxy(plan) => plan,
-        other => panic!("expected proxy route, got {other:?}"),
-    };
-    let dialed = Arc::new(StdMutex::new(Vec::new()));
-    let dialed_clone = Arc::clone(&dialed);
-    let mut stream = connect_through_with(
-        &proxy,
-        plan,
-        dst,
-        Duration::from_secs(5),
-        move |addr, _timeout| {
-            dialed_clone.lock().unwrap().push(addr);
-            async move {
-                if *addr.ip() == std::net::Ipv4Addr::new(10, 0, 0, 6) {
-                    Ok(ok_proxy_stream(b"HTTP/1.1 200 OK\r\n\r\npeer-ok"))
-                } else {
-                    Err(Error::Io(io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        "down",
-                    )))
-                }
-            }
-        },
-    )
-    .await
-    .unwrap();
-    let mut rest = Vec::new();
-    stream.read_to_end(&mut rest).await.unwrap();
-    assert_eq!(rest, b"peer-ok");
-    assert_eq!(
-        *dialed.lock().unwrap(),
-        vec![
-            "10.0.0.5:3128".parse().unwrap(),
-            "10.0.0.6:3128".parse().unwrap(),
-        ]
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-    // Second dial: both 10.0.0.5 and 10.0.0.6 fail TCP connect -> forces
-    // re-resolve -> discovers 10.0.0.7 and succeeds on the same flow!
-    let plan = match ResolvedUpstreamProxy::route(Some(&proxy), dst) {
-        Route::Proxy(plan) => plan,
-        other => panic!("expected proxy route, got {other:?}"),
-    };
-    let dialed = Arc::new(StdMutex::new(Vec::new()));
-    let dialed_clone = Arc::clone(&dialed);
-    let mut stream = connect_through_with(
-        &proxy,
-        plan,
-        dst,
-        Duration::from_secs(5),
-        move |addr, _timeout| {
-            dialed_clone.lock().unwrap().push(addr);
-            async move {
-                if *addr.ip() == std::net::Ipv4Addr::new(10, 0, 0, 7) {
-                    Ok(ok_proxy_stream(b"HTTP/1.1 200 OK\r\n\r\nrotated-ok"))
-                } else {
-                    Err(Error::Io(io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        "rotated",
-                    )))
-                }
-            }
-        },
-    )
-    .await
-    .unwrap();
-    let mut rest = Vec::new();
-    stream.read_to_end(&mut rest).await.unwrap();
-    assert_eq!(rest, b"rotated-ok");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(proxy.addresses(), vec!["10.0.0.7:3128".parse().unwrap()]);
-    assert_eq!(
-        dialed.lock().unwrap().last().copied(),
-        Some("10.0.0.7:3128".parse().unwrap())
-    );
-    // And the newly resolved IP is immediately blocked as a guest destination.
-    assert_eq!(
-        ResolvedUpstreamProxy::route(Some(&proxy), "10.0.0.7:443".parse().unwrap()),
-        Route::ProxyAddress
-    );
-}
-
-#[tokio::test]
-async fn proxy_http_refusal_does_not_fail_over_or_re_resolve() {
-    let (resolver, calls) = scripted_resolver([Ok(vec![
-        "10.0.0.5".parse().unwrap(),
-        "10.0.0.6".parse().unwrap(),
-    ])]);
-    let proxy = ResolvedUpstreamProxy::for_test_hostname(
-        "http://proxy.corp:3128",
-        resolver,
-        Duration::from_secs(30),
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-        false,
-    )
-    .await
-    .unwrap();
-    let dst: SocketAddr = GLOBAL_TARGET.parse().unwrap();
-    let plan = match ResolvedUpstreamProxy::route(Some(&proxy), dst) {
-        Route::Proxy(plan) => plan,
-        other => panic!("expected proxy route, got {other:?}"),
-    };
-    let dialed = Arc::new(StdMutex::new(Vec::new()));
-    let dialed_clone = Arc::clone(&dialed);
-    let err = connect_through_with(
-        &proxy,
-        plan,
-        dst,
-        Duration::from_secs(5),
-        move |addr, _timeout| {
-            dialed_clone.lock().unwrap().push(addr);
-            async move { Ok(ok_proxy_stream(b"HTTP/1.1 403 Forbidden\r\n\r\n")) }
-        },
-    )
-    .await
-    .unwrap_err();
-
-    assert!(
-        matches!(err, Error::Proxy(ProxyError::Refused(403))),
-        "{err:?}"
-    );
-    assert_eq!(
-        *dialed.lock().unwrap(),
-        vec!["10.0.0.5:3128".parse().unwrap()]
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn re_resolve_on_connect_failure_blocks_target_if_it_becomes_proxy_ip() {
-    let (resolver, calls) = scripted_resolver([
-        Ok(vec!["10.0.0.5".parse().unwrap()]),
-        Ok(vec!["93.184.216.34".parse().unwrap()]),
-    ]);
-    let proxy = ResolvedUpstreamProxy::for_test_hostname(
-        "http://proxy.corp:3128",
-        resolver,
-        Duration::from_secs(30),
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-        false,
-    )
-    .await
-    .unwrap();
-    let dst: SocketAddr = GLOBAL_TARGET.parse().unwrap();
-    let plan = match ResolvedUpstreamProxy::route(Some(&proxy), dst) {
-        Route::Proxy(plan) => plan,
-        other => panic!("expected proxy route, got {other:?}"),
-    };
-    let err = connect_through_with(
-        &proxy,
-        plan,
-        dst,
-        Duration::from_secs(5),
-        |_addr, _timeout| async move {
-            Err::<tokio::io::DuplexStream, _>(Error::Io(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "down",
-            )))
-        },
-    )
-    .await
-    .unwrap_err();
-
-    assert!(matches!(err, Error::ProxyAddress), "{err:?}");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn failed_re_resolve_on_connect_failure_keeps_last_good_and_returns_error() {
-    let (resolver, calls) = scripted_resolver([
-        Ok(vec!["10.0.0.5".parse().unwrap()]),
-        Err(io::Error::other("dns unavailable")),
-    ]);
-    let proxy = ResolvedUpstreamProxy::for_test_hostname(
-        "http://proxy.corp:3128",
-        resolver,
-        Duration::from_secs(30),
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-        false,
-    )
-    .await
-    .unwrap();
-    let dst: SocketAddr = GLOBAL_TARGET.parse().unwrap();
-    let plan = match ResolvedUpstreamProxy::route(Some(&proxy), dst) {
-        Route::Proxy(plan) => plan,
-        other => panic!("expected proxy route, got {other:?}"),
-    };
-    let err = connect_through_with(
-        &proxy,
-        plan,
-        dst,
-        Duration::from_secs(5),
-        |_addr, _timeout| async move {
-            Err::<tokio::io::DuplexStream, _>(Error::Io(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "down",
-            )))
-        },
-    )
-    .await
-    .unwrap_err();
-
-    assert!(matches!(err, Error::Io(_)), "{err:?}");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(proxy.addresses(), vec!["10.0.0.5:3128".parse().unwrap()]);
-    assert_eq!(
-        ResolvedUpstreamProxy::route(Some(&proxy), "10.0.0.5:3128".parse().unwrap()),
-        Route::ProxyAddress
-    );
 }
 
 /// A proxy that accepts the connection and never replies must not hold the
@@ -495,20 +166,9 @@ async fn a_proxy_that_accepts_and_stalls_fails_at_the_deadline() {
         drop(connection);
     });
 
-    let resolved = ResolvedUpstreamProxy::for_test(address);
-    let plan = ProxyDialPlan {
-        addresses: vec![address],
-        attempt_seq: 0,
-        is_dynamic: false,
-    };
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
-        connect_through(
-            &resolved,
-            plan,
-            TARGET.parse().unwrap(),
-            Duration::from_millis(200),
-        ),
+        connect_through(address, TARGET.parse().unwrap(), Duration::from_millis(200)),
     )
     .await
     .expect("the deadline must end the stalled handshake");
