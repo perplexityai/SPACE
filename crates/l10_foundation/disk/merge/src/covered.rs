@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use pplx_space_disk_engine::lsmt_file::io::virtual_file::VirtualFile;
-use pplx_space_disk_engine::lsmt_file::{read_seal_proof, read_sealed_parent_uuid, read_stand_ins};
+use pplx_space_disk_engine::lsmt_file::{read_seal_proof, read_sealed_parent_uuid};
 use tokio::runtime::Builder;
 use uuid::Uuid;
 
-use crate::engine_files::{NodeFile, open_regular};
+use crate::engine_files::{NodeFile, open_regular, stand_ins_of};
 
 /// A layer as the record names it, and its sealed file.
 #[derive(Debug, Clone, Copy)]
@@ -111,7 +111,7 @@ async fn said(layer: LayerFile<'_>) -> Option<Said> {
     // with this, and the parent and the other ids come from the file too.
     let id = read_seal_proof(&file).await.ok()?.uuid();
     let parent = read_sealed_parent_uuid(&file).await.ok()?;
-    let stands = read_stand_ins(&file).await.ok()?;
+    let stands = stand_ins_of(&file).await.ok()?;
     let stands_for = stands.map_or_else(Vec::new, |stands| stands.ids().to_vec());
     (id == layer.id).then_some(Said {
         id,

@@ -935,6 +935,63 @@ fn a_layer_with_another_user_tag_lies_under_the_next_one() {
     assert!(matches!(outcome, BuildOutcome::Built { .. }), "{outcome:?}");
 }
 
+#[test]
+fn a_newest_layer_with_another_user_tag_is_merged() {
+    let mut layers: Vec<Layer> = (0..2).map(|at| layer(&[(at * 8, 8, 1)], &[])).collect();
+    layers[1].tag = b"application".to_vec();
+    let volume = Volume::new(SIZE, &layers);
+    let request = volume.request(0..2, 9);
+
+    let outcome = volume.helper(&request, &volume.engine());
+
+    assert!(matches!(outcome, BuildOutcome::Built { .. }), "{outcome:?}");
+}
+
+/// Another version of the tag, and a byte that must be zero and is not.
+#[test]
+fn a_stand_in_tag_that_does_not_parse_is_not_taken_for_another_tag() {
+    for (at, byte) in [(7, 2), (9, 1)] {
+        let mut layers: Vec<Layer> = (0..2).map(|at| layer(&[(at * 8, 8, 1)], &[])).collect();
+        let stands = StandIns::new(&[layer_id(7)]).unwrap();
+        let mut tag = stand_in_tag(layer_id(1), &stands).unwrap().to_vec();
+        tag[at] = byte;
+        layers[1].tag = tag;
+        let volume = Volume::new(SIZE, &layers);
+        let request = volume.request(0..2, 9);
+
+        let outcome = volume.helper(&request, &volume.engine());
+
+        assert!(
+            matches!(&outcome, BuildOutcome::Failed { reason } if reason.contains("not a stand-in tag")),
+            "{at}: {outcome:?}"
+        );
+        assert!(!volume.path(&request.file).exists());
+    }
+}
+
+/// The files of a run say which cut layers its merged layer covers, also
+/// where one of them has a user tag of another use.
+#[test]
+fn a_cut_layer_with_another_user_tag_is_seen_as_covered() {
+    let mut layers: Vec<Layer> = (0..3).map(|at| layer(&[(at * 8, 8, 1)], &[])).collect();
+    layers[1].tag = b"application".to_vec();
+    let volume = Volume::new(SIZE, &layers);
+    let request = volume.request(1..3, 9);
+    let outcome = volume.helper(&request, &volume.engine());
+    assert!(matches!(outcome, BuildOutcome::Built { .. }), "{outcome:?}");
+    let paths = ["0.layer", "1.layer", "2.layer", &request.file].map(|name| volume.path(name));
+    let file = |at: usize, id| crate::LayerFile {
+        id,
+        file: &paths[at],
+    };
+    let merged = file(3, Uuid::from_u128(9));
+    let cuts = [file(1, layer_id(1)), file(2, layer_id(2))];
+
+    let covered = crate::covered_cuts(merged, &[file(0, layer_id(0)), merged], &cuts);
+
+    assert_eq!(covered, [layer_id(2), layer_id(1)]);
+}
+
 /// A merged layer under the next one answers to the ids that it stands for.
 #[test]
 fn an_inner_layer_may_name_an_id_that_the_one_under_it_stands_for() {

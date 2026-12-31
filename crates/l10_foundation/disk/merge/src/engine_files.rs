@@ -29,7 +29,7 @@ use pplx_space_disk_engine::lsmt_file::merge::copy::CopyReads;
 use pplx_space_disk_engine::lsmt_file::merge::plan_merge;
 use pplx_space_disk_engine::lsmt_file::merge::write::write_merged_layer_in_flight;
 use pplx_space_disk_engine::lsmt_file::{
-    LSMTReadOnlyFile, SealProof, SealedLayer, StandIns, meta_sha256, open_file_ro,
+    LSMTReadOnlyFile, SealProof, SealedLayer, StandInError, StandIns, meta_sha256, open_file_ro,
     open_files_ro_unchecked, read_seal_proof, read_sealed_parent_uuid, read_stand_ins,
     stand_in_tag,
 };
@@ -50,6 +50,9 @@ use crate::ports::SourceLayer;
 /// ids that the layer answers to.
 const OTHER_STAND_INS: &str =
     "the newest layer of the run answers to other ids than the record names";
+
+/// The first bytes of a stand-in tag, of any version of it.
+const STAND_IN_NAME: &[u8] = b"SPSTAND";
 
 /// Bytes of one read of a digest or a compare.
 const CHUNK: usize = 1024 * 1024;
@@ -497,15 +500,7 @@ fn covered(index: &ReadOnlyIndex, end: u64) -> Vec<(u64, u64, bool)> {
 /// opened.
 async fn records_end_by(file: &Arc<dyn VirtualFile>, end: u64) -> Result<bool, String> {
     const RECORD: usize = size_of::<DiskSegmentMapping>();
-    let size = file.size().await.map_err(text)?;
-    let at = size
-        .checked_sub(HeaderTrailer::SPACE)
-        .ok_or("the file has no trailer")?;
-    let block = file
-        .read_at(at, size_of::<HeaderTrailer>())
-        .await
-        .map_err(text)?;
-    let trailer = HeaderTrailer::read_from_bytes(&block).map_err(|_| "the trailer is short")?;
+    let trailer = read_trailer(file).await?;
     let mut offset = trailer.index_offset.get();
     let mut left = trailer
         .index_size
@@ -531,6 +526,38 @@ async fn records_end_by(file: &Arc<dyn VirtualFile>, end: u64) -> Result<bool, S
         left -= len as u64;
     }
     Ok(true)
+}
+
+/// The trailer of the file as it is, with no check of it.
+async fn read_trailer(file: &Arc<dyn VirtualFile>) -> Result<HeaderTrailer, String> {
+    let size = file.size().await.map_err(text)?;
+    let at = size
+        .checked_sub(HeaderTrailer::SPACE)
+        .ok_or("the file has no trailer")?;
+    let block = file
+        .read_at(at, size_of::<HeaderTrailer>())
+        .await
+        .map_err(text)?;
+    HeaderTrailer::read_from_bytes(&block).map_err(|_| "the trailer is short".to_owned())
+}
+
+/// [`read_stand_ins`], but a user tag that is not one of stand-ins names none.
+/// A tag that starts as one and does not parse is still an error.
+pub(crate) async fn stand_ins_of(file: &Arc<dyn VirtualFile>) -> Result<Option<StandIns>, String> {
+    match read_stand_ins(file).await {
+        Err(error @ StandInError::Malformed { .. }) => {
+            if read_trailer(file)
+                .await?
+                .user_tag
+                .starts_with(STAND_IN_NAME)
+            {
+                Err(text(error))
+            } else {
+                Ok(None)
+            }
+        }
+        read => read.map_err(text),
+    }
 }
 
 /// Holds `bytes` of the disk for `file` and leaves its length.
@@ -594,9 +621,8 @@ impl EngineFiles {
                 // The tag is read only for another id: the user tag of a
                 // layer may hold other things than stand-ins.
                 let lies_on_it = match parent {
-                    Some(parent) if parent != id => read_stand_ins(&lower.file)
-                        .await
-                        .map_err(text)?
+                    Some(parent) if parent != id => stand_ins_of(&lower.file)
+                        .await?
                         .is_some_and(|ids| ids.contains(parent)),
                     parent => parent.is_some(),
                 };
@@ -615,7 +641,7 @@ impl EngineFiles {
             if named.stands_for.first() != Some(&newest.proof.uuid()) {
                 return Err(OTHER_STAND_INS.to_owned());
             }
-            let written = read_stand_ins(&newest.file).await.map_err(text)?;
+            let written = stand_ins_of(&newest.file).await?;
             let rest = named.stands_for.get(1..).unwrap_or_default();
             let recorded = (!rest.is_empty()).then(|| StandIns::new(rest));
             if written != recorded.transpose().map_err(text)? {
