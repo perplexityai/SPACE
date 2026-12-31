@@ -21,6 +21,13 @@ permissions. ECW does not add its implicit DNS permissions to a full policy.
 Explicit and platform denies retain their usual precedence. Existing server
 policy additions, including deployment-wide TLS exemptions, still apply.
 
+A `wildcard_domain` of `*.example.com` matches names one or more labels below
+`example.com`; `*.*.example.com` matches only names two or more labels below
+it. Neither matches the apex, and no other `*` placement is accepted. TLS
+interception exemptions accept only the `*.example.com` form. Readers that
+predate `*.*.` reject a policy that uses it, so upgrade every policy reader
+before callers send one.
+
 Do not combine `network.policy` with `network`, `allow_internet_access`
 (`allowInternetAccess`), or `network.tls_interception`: ECW returns HTTP 400
 rather than choosing precedence. SDK callers must omit these fields entirely,

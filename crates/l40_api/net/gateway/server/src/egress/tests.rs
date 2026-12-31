@@ -203,3 +203,35 @@ fn authorize_host_applies_allow_ports_to_the_destination_port() {
         Err(HostBindingError::HostNotAllowed)
     ));
 }
+
+#[test]
+fn two_label_wildcard_allow_admits_only_names_two_labels_below_its_suffix() {
+    use crate::dns::test_fixtures::a_response;
+    use pplx_space_net_common::EgressDestinationV1;
+
+    let mut policy = v1_deny_all();
+    policy.egress.allow =
+        vec![EgressDestinationV1::WildcardDomain("*.*.svc.example.test".parse().unwrap()).into()];
+    let cache = DnsAllowCache::default();
+    for (name, allowed) in [
+        ("s-1.svc.example.test", false),
+        ("192-0-2-1.t-1.svc.example.test", true),
+    ] {
+        let host: DomainName = name.parse().unwrap();
+        assert_eq!(allows_dns_query(&policy, &host), allowed, "{name}");
+        assert_eq!(
+            cache.observe_response(&a_response(name, [203, 0, 113, 10], 60), &policy),
+            allowed,
+            "{name}"
+        );
+        let admitted = authorize_host(&policy, dst(), &host, &cache);
+        if allowed {
+            admitted.unwrap();
+        } else {
+            assert!(
+                matches!(admitted, Err(HostBindingError::HostNotAllowed)),
+                "{name}: {admitted:?}"
+            );
+        }
+    }
+}

@@ -1663,6 +1663,23 @@ fn forward_rule_destination_is_not_exempt() {
 
 #[cfg(feature = "serde")]
 #[test]
+fn two_label_wildcards_decode_as_egress_rules_but_not_as_tls_exemptions() {
+    let wildcard = || EgressDestinationV1::WildcardDomain("*.*.svc.example.test".parse().unwrap());
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.egress.allow = vec![wildcard().into()];
+    policy.egress.deny = vec![wildcard()];
+    assert_eq!(decodes(&policy), policy);
+
+    policy.tls_interception = TlsInterception::On;
+    policy.tls_interception_exemptions = vec![wildcard()];
+    assert_rejected(
+        &policy,
+        NetworkPolicyValidationError::TwoLabelWildcardExemption("*.*.svc.example.test".into()),
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
 fn forward_rules_reject_address_exemptions() {
     for exemption in [
         EgressDestinationV1::Ip("198.51.100.7".parse().unwrap()),

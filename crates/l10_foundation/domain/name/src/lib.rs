@@ -2,7 +2,8 @@
 //!
 //! `DomainName` is a lowercased host name of at least two labels; parsing
 //! trims surrounding whitespace and trailing dots. `WildcardDomainName` is a
-//! `*.suffix` pattern that matches names strictly below its suffix.
+//! `*.suffix` pattern that matches names one or more labels below its suffix,
+//! or a `*.*.suffix` pattern that matches names two or more labels below it.
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -66,9 +67,25 @@ impl<'de> Deserialize<'de> for DomainName {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct WildcardDomainName(DomainName);
+pub struct WildcardDomainName {
+    suffix: DomainName,
+    depth: WildcardDepth,
+}
+
+/// How many labels a name needs below the suffix: `*.` takes one or more,
+/// `*.*.` two or more. No other `*` placement parses.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum WildcardDepth {
+    OneOrMore,
+    TwoOrMore,
+}
 
 impl WildcardDomainName {
+    /// Whether this is the `*.*.suffix` form.
+    pub fn requires_two_labels(&self) -> bool {
+        self.depth == WildcardDepth::TwoOrMore
+    }
+
     pub fn matches(&self, domain: &str) -> bool {
         domain
             .parse::<DomainName>()
@@ -76,11 +93,20 @@ impl WildcardDomainName {
     }
 
     pub fn matches_domain_name(&self, domain: &DomainName) -> bool {
-        let suffix = self.0.as_str();
-        domain
+        // A parsed name has no empty labels, so a non-empty prefix holds one
+        // label per dot plus one.
+        let Some(prefix) = domain
             .as_str()
-            .strip_suffix(suffix)
-            .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+            .strip_suffix(self.suffix.as_str())
+            .and_then(|prefix| prefix.strip_suffix('.'))
+            .filter(|prefix| !prefix.is_empty())
+        else {
+            return false;
+        };
+        match self.depth {
+            WildcardDepth::OneOrMore => true,
+            WildcardDepth::TwoOrMore => prefix.contains('.'),
+        }
     }
 }
 
@@ -88,20 +114,24 @@ impl FromStr for WildcardDomainName {
     type Err = DomainNameParseError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let Some(suffix) = value.strip_prefix("*.") else {
-            return Err(DomainNameParseError::InvalidWildcardDomain(
-                value.to_string(),
-            ));
+        let invalid = || DomainNameParseError::InvalidWildcardDomain(value.to_string());
+        let rest = value.strip_prefix("*.").ok_or_else(invalid)?;
+        let (depth, suffix) = match rest.strip_prefix("*.") {
+            Some(suffix) => (WildcardDepth::TwoOrMore, suffix),
+            None => (WildcardDepth::OneOrMore, rest),
         };
-        let suffix = DomainName::from_str(suffix)
-            .map_err(|_| DomainNameParseError::InvalidWildcardDomain(value.to_string()))?;
-        Ok(Self(suffix))
+        let suffix = DomainName::from_str(suffix).map_err(|_| invalid())?;
+        Ok(Self { suffix, depth })
     }
 }
 
 impl fmt::Display for WildcardDomainName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "*.{}", self.0)
+        let stars = match self.depth {
+            WildcardDepth::OneOrMore => "*.",
+            WildcardDepth::TwoOrMore => "*.*.",
+        };
+        write!(formatter, "{stars}{}", self.suffix)
     }
 }
 

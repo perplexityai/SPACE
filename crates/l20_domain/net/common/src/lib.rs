@@ -134,6 +134,8 @@ pub enum NetworkPolicyValidationError {
     ForwardRuleDestinationExempt(String),
     #[error("forward rules cannot be combined with address or CIDR TLS interception exemptions")]
     ForwardRulesWithAddressExemption,
+    #[error("TLS interception exemption '{0}' must use the *.example.com wildcard form")]
+    TwoLabelWildcardExemption(String),
     #[error("a policy can carry at most {MAX_EGRESS_FORWARD_RULES} forward rules")]
     TooManyForwardRules,
     #[error(
@@ -433,6 +435,13 @@ impl<'de> Deserialize<'de> for NetworkPolicyV1 {
             &mut value.network_credential_rules,
         )
         .map_err(de::Error::custom)?;
+        if let Some((_, wildcard)) =
+            two_label_wildcard_exemption(&value.tls_interception_exemptions)
+        {
+            return Err(de::Error::custom(
+                NetworkPolicyValidationError::TwoLabelWildcardExemption(wildcard.to_string()),
+            ));
+        }
         let mut policy = Self {
             version: value.version,
             egress: value.egress,
@@ -1450,6 +1459,17 @@ impl TryFrom<&proto::NetworkPolicyV1> for NetworkPolicyV1 {
             "tls_interception_exemptions",
             &policy.tls_interception_exemptions,
         )?;
+        if let Some((index, wildcard)) = two_label_wildcard_exemption(&tls_interception_exemptions)
+        {
+            return Err(NetworkPolicyProtoError::InvalidDestination {
+                field: "tls_interception_exemptions",
+                index,
+                message: NetworkPolicyValidationError::TwoLabelWildcardExemption(
+                    wildcard.to_string(),
+                )
+                .to_string(),
+            });
+        }
         let tls_interception = match proto::TlsInterception::try_from(policy.tls_interception) {
             Ok(proto::TlsInterception::Unspecified | proto::TlsInterception::Off) => {
                 TlsInterception::Off
@@ -1715,6 +1735,22 @@ impl NetworkPolicyProtoError {
             message: error.to_string(),
         }
     }
+}
+
+/// The first `*.*.suffix` exemption, which no exemption reader accepts: the
+/// two-label form narrows egress allows and denies only.
+pub(crate) fn two_label_wildcard_exemption(
+    exemptions: &[EgressDestinationV1],
+) -> Option<(usize, &WildcardDomainName)> {
+    exemptions
+        .iter()
+        .enumerate()
+        .find_map(|(index, destination)| match destination {
+            EgressDestinationV1::WildcardDomain(wildcard) if wildcard.requires_two_labels() => {
+                Some((index, wildcard))
+            }
+            _ => None,
+        })
 }
 
 fn proto_destinations_to_common(
