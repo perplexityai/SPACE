@@ -273,13 +273,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the pinned toolchain and tools
+      - name: Install protoc and the pinned toolchain
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
           (cd lints/dropped_must_finish && rustup toolchain install)
-          cargo install --locked cargo-dylint@6.8.0 dylint-link@6.8.0
+      - uses: ./.github/actions/dropped-must-finish-tools
       - name: Lint the workspace
         run: lints/dropped_must_finish/run.sh
 

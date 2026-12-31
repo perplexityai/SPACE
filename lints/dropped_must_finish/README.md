@@ -8,6 +8,9 @@ resolve.
 
 The Pull CI job `dropped-must-finish-lint (advisory)` runs `run.sh`. It is not
 part of the required `space-pull-ci` check, and it prints how long the lint ran.
+It restores `cargo-dylint`, `dylint-link` and the downloaded crates from caches
+that Main CI saves. It caches no build or lint output, so each run compiles the
+workspace.
 
 ## Limits
 

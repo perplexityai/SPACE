@@ -1,0 +1,61 @@
+name: Set up the dropped_must_finish lint tools
+description: >-
+  Installs the pinned cargo-dylint and dylint-link, caching them and the
+  downloaded crates. It caches no build or lint output, so every run lints from
+  scratch. Both keys hash every pin and have no restore-keys.
+
+inputs:
+  save:
+    description: >-
+      "true" fills the caches and saves them. Only main does that: its caches are
+      the ones every pull request can read.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - id: tools
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/bin/cargo-dylint
+          ~/.cargo/bin/dylint-link
+        key: dylint-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.github/actions/dropped-must-finish-tools/action.yml') }}
+        lookup-only: ${{ inputs.save }}
+    - id: crates
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: dylint-crates-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'lints/dropped_must_finish/Cargo.lock', 'lints/dropped_must_finish/rust-toolchain.toml', '.github/actions/dropped-must-finish-tools/action.yml') }}
+        lookup-only: ${{ inputs.save }}
+    - name: Install the pinned tools
+      if: steps.tools.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo install --locked cargo-dylint@6.8.0 dylint-link@6.8.0
+    - name: Save the tools
+      if: inputs.save == 'true' && steps.tools.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/bin/cargo-dylint
+          ~/.cargo/bin/dylint-link
+        key: ${{ steps.tools.outputs.cache-primary-key }}
+    - name: Download the crates
+      if: inputs.save == 'true' && steps.crates.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo fetch --locked
+        (cd lints/dropped_must_finish && cargo fetch --locked)
+    - name: Save the crates
+      if: inputs.save == 'true' && steps.crates.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: ${{ steps.crates.outputs.cache-primary-key }}
