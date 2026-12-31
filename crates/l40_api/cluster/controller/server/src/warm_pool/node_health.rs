@@ -97,6 +97,14 @@ impl<'a> NodeEvictionScope<'a> {
     }
 }
 
+/// Budget granted for move creates beyond a config's target, together with the
+/// settled forward-rules worker names that those move Pods must target.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct MoveBudgetGrant {
+    pub(super) granted: usize,
+    pub(super) settled_workers: Vec<String>,
+}
+
 /// Since when each base worker has published, or gone without, the egress
 /// forward-rules label, kept by the reconciler across passes. An entry starts
 /// over when the label changes, a pass does not see the node, or the node has
@@ -614,30 +622,37 @@ impl NodeHealthSnapshot {
         egress_forward_rules: bool,
     ) -> (usize, Option<u64>) {
         self.reserve_within_room(desired, pc, pl, req, egress_forward_rules, false)
-            .map_or((desired, None), |(granted, avail)| (granted, Some(avail)))
+            .map_or((desired, None), |(granted, avail, _)| {
+                (granted, Some(avail))
+            })
     }
 
     /// Reserves up to `desired` slots beyond a forward-rules config's target.
     /// They take only free network slots of workers that have published the
     /// label for the whole [`FORWARD_RULES_LABEL_WAIT`], less the slots held
-    /// for Pods outside the warm pool. None when no worker's free network
-    /// slots are known.
+    /// for Pods outside the warm pool, and return the settled worker names
+    /// those move Pods must target. Empty when no worker's free network slots
+    /// are known.
     pub(super) fn reserve_move_budget(
         &self,
         desired: usize,
         pc: &SandboxPodConfigValues,
         pl: Option<&NodeGroupPlacement>,
         req: Option<&EnvironmentReference>,
-    ) -> usize {
+    ) -> MoveBudgetGrant {
         self.reserve_within_room(desired, pc, pl, req, true, true)
-            .map_or(0, |(granted, _)| granted)
+            .map_or_else(MoveBudgetGrant::default, |(granted, _, settled_workers)| {
+                MoveBudgetGrant {
+                    granted,
+                    settled_workers,
+                }
+            })
     }
 
     /// Reserves up to `desired` slots from the free network slots of the
-    /// workers that can schedule the config, and returns the grant with the
-    /// free slots before it. With `for_move`, only the workers and the room
-    /// [`Self::reserve_move_budget`] describes. `None` when no worker's free
-    /// network slots are known.
+    /// workers that can schedule the config, and returns the grant, the free
+    /// slots before it, and (for `for_move`) the settled candidate worker
+    /// names. `None` when no worker's free network slots are known.
     fn reserve_within_room(
         &self,
         desired: usize,
@@ -646,7 +661,7 @@ impl NodeHealthSnapshot {
         req: Option<&EnvironmentReference>,
         egress_forward_rules: bool,
         for_move: bool,
-    ) -> Option<(usize, u64)> {
+    ) -> Option<(usize, u64, Vec<String>)> {
         let mut state = self.lock_budget();
         if !self.ensure_budget_initialized(&mut state, pc) {
             return None;
@@ -670,10 +685,17 @@ impl NodeHealthSnapshot {
         let room = avail.saturating_sub(held_back);
         let granted = usize::try_from(u64::try_from(desired).unwrap_or(u64::MAX).min(room))
             .unwrap_or(desired);
+        let settled_workers = if for_move && granted > 0 {
+            let mut names: Vec<String> = cand.iter().map(|w| w.name.clone()).collect();
+            names.sort();
+            names
+        } else {
+            Vec::new()
+        };
         for _ in 0..granted {
             subtract_pod_slots(&mut cand, 1);
         }
-        Some((granted, avail))
+        Some((granted, avail, settled_workers))
     }
 
     /// Network slots requested by Pods outside the warm pool that the budget

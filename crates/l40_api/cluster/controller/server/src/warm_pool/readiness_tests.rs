@@ -29,7 +29,7 @@ use pplx_space_sandbox_pod::{
     ENVIRONMENT_USABLE_LABEL_VALUE, NODE_SERVICES_NOT_READY_VALUE, NODE_SERVICES_READY_LABEL,
     NodeGroupPlacement, SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_NODE_GROUP_LABEL,
     SANDBOX_POOL_CONFIG_ID_KEY, SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_ROLE_WARM,
-    environment_label_key,
+    SANDBOX_POOL_SLOT_ID_KEY, environment_label_key,
 };
 use pplx_space_sql_locator::sql;
 use pplx_space_template_model::{TemplateName, TemplateVisibility};
@@ -2102,13 +2102,18 @@ impl MoveSim {
             .iter()
             .map(|slot| {
                 let name = &slot.pod_name;
-                match (&slot.k8s_node_name, self.placed.get(name)) {
+                let mut pod = match (&slot.k8s_node_name, self.placed.get(name)) {
                     (Some(node), _) => wpod(name, id, node, true),
                     (None, Some(node)) => wpod_state(name, id, Some(node), "Pending"),
                     (None, None) if self.failing => wpod_state(name, id, Some("w-new"), "Failed"),
                     (None, None) if self.unschedulable => wpod_unsched(name, id),
                     (None, None) => wpod_state(name, id, None, "Pending"),
-                }
+                };
+                pod.metadata
+                    .annotations
+                    .get_or_insert_default()
+                    .insert(SANDBOX_POOL_SLOT_ID_KEY.into(), slot.id.to_string());
+                pod
             })
             .collect())
     }
@@ -2595,7 +2600,7 @@ fn replacements_leave_room_for_pods_outside_the_warm_pool() {
         }
 
         assert_eq!(
-            snapshot.reserve_move_budget(5, &cfg, None, None),
+            snapshot.reserve_move_budget(5, &cfg, None, None).granted,
             expected,
             "{case}"
         );
@@ -2817,4 +2822,318 @@ fn the_label_wait_starts_over_when_the_worker_changes() {
         );
         assert!(long(vec![worker("u1", false)], start + 2 * wait), "{case}");
     }
+}
+
+/// A concurrent claim or `FOR UPDATE` lock on another ready slot prevents
+/// `delete_excess_in_move` from fencing a ready slot and dropping below the
+/// ready floor, even when the sweep's snapshot saw spare ready capacity.
+#[tokio::test]
+async fn concurrent_claim_or_lock_prevents_move_delete_below_ready_floor() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x98, 2).await?;
+    sim.pass().await?;
+    sim.promote(1).await?;
+    let slots = move_slots(&sim).await?;
+    let (picked_idx, _) = next_move_delete(&slots, 2, true).expect("one spare ready slot");
+    let picked_id = slots[picked_idx].slot.id;
+    let other_ready_id = slots
+        .iter()
+        .find(|slot| slot.slot.state == PoolSlotState::Ready && slot.slot.id != picked_id)
+        .expect("another ready slot")
+        .slot
+        .id;
+    let config = seeded_pool_config(&sim.p.store, sim.p.config_id).await;
+
+    // Hold a `FOR UPDATE` lock on another ready slot (simulating an in-flight
+    // claim) so only one unlocked other ready slot remains (< target 2).
+    let mut lock_tx = db.pool.begin().await?;
+    let locked: Uuid = sqlx::query_scalar(sql!(
+        "SELECT id FROM kubernetes_pool_slots WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(other_ready_id)
+    .fetch_one(&mut *lock_tx)
+    .await?;
+    assert_eq!(locked, other_ready_id);
+
+    let summary_locked = sim
+        .reconciler
+        .delete_excess_in_move(&config, slots.clone(), 2, true)
+        .await?;
+    assert_eq!(summary_locked.deleted_excess_slots, 0);
+    assert!(sim.deleted.lock().unwrap().is_empty());
+    lock_tx.rollback().await?;
+    assert_eq!(sim.ready_count().await?, 3);
+
+    // Now commit a concurrent claim on `other_ready_id` so only two ready rows
+    // remain in Postgres while the stale snapshot still lists three.
+    sqlx::query(sql!(
+        "UPDATE kubernetes_pool_slots
+         SET state = 'claimed', claim_id = $2, claimed_at = NOW()
+         WHERE id = $1"
+    ))
+    .bind(other_ready_id)
+    .bind(Uuid::now_v7())
+    .execute(&db.pool)
+    .await?;
+
+    let summary_claimed = sim
+        .reconciler
+        .delete_excess_in_move(&config, slots, 2, true)
+        .await?;
+    assert_eq!(summary_claimed.deleted_excess_slots, 0);
+    assert!(sim.deleted.lock().unwrap().is_empty());
+    assert_eq!(sim.ready_count().await?, 2);
+    Ok(())
+}
+
+/// A warming slot's cached Pod lookup matches `PoolSlotId`, so a Pod with a
+/// mismatched `PoolSlotId` is neither matched nor fenced. When `PoolSlotId`
+/// matches, fencing persists the Pod UID atomically on the slot row so a
+/// subsequent stale-claim reap still deletes with that UID precondition.
+#[tokio::test]
+async fn warming_move_delete_checks_pool_slot_id_and_persists_uid_atomically() -> TestResult {
+    let db = pg_test_db().await?;
+    let p = SeededPool::new(&db.pool, 0x99).await?;
+    set_seeded_template_policy(&p, true, 3).await?;
+    p.set_target_ready(1).await?;
+    let ready = p.ready("space-sbx-ready-0", "w-old").await?;
+    let warming = p.warming("space-sbx-warming-0").await?;
+    let config = seeded_pool_config(&p.store, p.config_id).await;
+
+    let faults = Arc::new(MockKubeFaults::default());
+    let (kube, deleted, _) = mock_kube_faults(Some(Arc::clone(&faults)));
+    let mut reconciler = reconcile_test_reconciler(kube, p.store.clone(), db.pool.clone());
+
+    let cfg = &reconciler.pod_config;
+    let nodes = node_store_from([
+        wnode_slots("w-old", false, true, OK, Some("8")),
+        forward_rules_labeled(wnode_slots("w-new", false, true, OK, Some("8"))),
+    ]);
+
+    let make_pods = |warming_slot_id: Uuid, warming_uid: &str| {
+        let mut ready_pod = wpod(&ready.pod_name, p.config_id, "w-old", true);
+        ready_pod
+            .metadata
+            .annotations
+            .get_or_insert_default()
+            .insert(SANDBOX_POOL_SLOT_ID_KEY.into(), ready.id.to_string());
+        let mut warming_pod = wpod_state(&warming.pod_name, p.config_id, Some("w-old"), "Pending");
+        warming_pod.metadata.uid = Some(warming_uid.into());
+        warming_pod
+            .metadata
+            .annotations
+            .get_or_insert_default()
+            .insert(SANDBOX_POOL_SLOT_ID_KEY.into(), warming_slot_id.to_string());
+        vec![ready_pod, warming_pod]
+    };
+
+    let now = Instant::now();
+    // Part A: Pod has the right name/config/role but a mismatched PoolSlotId.
+    let mismatched_pods = make_pods(Uuid::now_v7(), "uid-mismatched-slot");
+    reconciler.pod_cache = pod_cache_from(mismatched_pods.clone());
+    let mut snapshot = NodeHealthSnapshot::capture(&nodes, &reconciler.pod_cache.store, cfg);
+    snapshot.record_forward_rules_labels(
+        &mut reconciler.forward_rules_label_ages.lock().unwrap(),
+        cfg,
+        now,
+    );
+    let mut moving = false;
+    let summary = reconciler
+        .delete_excess_open_slots(&config, Some(None), &snapshot, &mut moving)
+        .await?;
+    assert_eq!(summary.deleted_excess_slots, 0);
+    assert!(deleted.lock().unwrap().is_empty());
+    let (state, pod_uid): (String, Option<String>) = sqlx::query_as(sql!(
+        "SELECT state, pod_uid FROM kubernetes_pool_slots WHERE id = $1"
+    ))
+    .bind(warming.id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((state.as_str(), pod_uid.as_deref()), ("warming", None));
+
+    // Part B: Pod has the matching PoolSlotId. Make DELETE fail with a 409
+    // while the same UID is still live so the slot stays fenced in `claimed`
+    // and we can inspect the persisted `pod_uid`.
+    let matching_pods = make_pods(warming.id, "uid-matching-warming");
+    reconciler.pod_cache = pod_cache_from(matching_pods.clone());
+    let mut snapshot = NodeHealthSnapshot::capture(&nodes, &reconciler.pod_cache.store, cfg);
+    snapshot.record_forward_rules_labels(
+        &mut reconciler.forward_rules_label_ages.lock().unwrap(),
+        cfg,
+        now,
+    );
+    *faults.live_pod_uid.lock().unwrap() = Some("uid-matching-warming".into());
+    faults.conflict_delete_once.store(true, Ordering::SeqCst);
+
+    let err = reconciler
+        .delete_excess_open_slots(&config, Some(None), &snapshot, &mut moving)
+        .await;
+    assert!(err.is_err(), "expected failed delete to leave slot fenced");
+
+    let (state, pod_uid): (String, Option<String>) = sqlx::query_as(sql!(
+        "SELECT state, pod_uid FROM kubernetes_pool_slots WHERE id = $1"
+    ))
+    .bind(warming.id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        (state.as_str(), pod_uid.as_deref()),
+        ("claimed", Some("uid-matching-warming"))
+    );
+    Ok(())
+}
+
+/// Move-created Pods must carry a required `kubernetes.io/hostname` affinity
+/// restricted to settled forward-rules workers (excluding newly-labeled
+/// unsettled workers), while ordinary refill Pods keep normal placement.
+#[tokio::test]
+async fn move_created_slots_require_settled_workers() -> TestResult {
+    let db = pg_test_db().await?;
+    let p = SeededPool::new(&db.pool, 0x9a).await?;
+    set_seeded_template_policy(&p, true, 3).await?;
+    p.set_target_ready(2).await?;
+    set_pool_max_warming(&db.pool, p.config_id, 10).await?;
+    p.ready("space-sbx-old-0", "w-old").await?;
+    p.ready("space-sbx-old-1", "w-old").await?;
+
+    let (kube, _, created) = mock_kube();
+    let mut reconciler = reconcile_test_reconciler(kube, p.store.clone(), db.pool.clone());
+    let cfg = &reconciler.pod_config;
+    let start = Instant::now();
+
+    // First pass at `start`: `w-settled` is labeled, `w-fresh` is not yet labeled.
+    let initial_nodes = node_store_from([
+        wnode_slots("w-old", false, true, OK, Some("8")),
+        forward_rules_labeled(wnode_slots("w-settled", false, true, OK, Some("4"))),
+        wnode_slots("w-fresh", false, true, OK, Some("4")),
+    ]);
+    NodeHealthSnapshot::capture(&initial_nodes, &reconciler.pod_cache.store, cfg)
+        .record_forward_rules_labels(
+            &mut reconciler.forward_rules_label_ages.lock().unwrap(),
+            cfg,
+            start,
+        );
+
+    // After `FORWARD_RULES_LABEL_WAIT`: `w-settled` is settled and `w-fresh`
+    // has just been labeled (unsettled).
+    let now = start + FORWARD_RULES_LABEL_WAIT;
+    let later_nodes = node_store_from([
+        wnode_slots("w-old", false, true, OK, Some("8")),
+        forward_rules_labeled(wnode_slots("w-settled", false, true, OK, Some("4"))),
+        forward_rules_labeled(wnode_slots("w-fresh", false, true, OK, Some("4"))),
+    ]);
+    let open = p.store.open_slots(p.config_id).await?;
+    let pods: Vec<Pod> = open
+        .iter()
+        .map(|slot| {
+            let mut pod = wpod(&slot.pod_name, p.config_id, "w-old", true);
+            pod.metadata
+                .annotations
+                .get_or_insert_default()
+                .insert(SANDBOX_POOL_SLOT_ID_KEY.into(), slot.id.to_string());
+            pod
+        })
+        .collect();
+    reconciler.pod_cache = pod_cache_from(pods);
+    let mut snapshot = NodeHealthSnapshot::capture(&later_nodes, &reconciler.pod_cache.store, cfg);
+    snapshot.record_forward_rules_labels(
+        &mut reconciler.forward_rules_label_ages.lock().unwrap(),
+        cfg,
+        now,
+    );
+
+    let config = seeded_pool_config(&p.store, p.config_id).await;
+    let summaries = reconcile_pass(&reconciler, &[&config], &snapshot, now).await?;
+    assert_eq!(summaries[0].created_slots, 2);
+
+    let hostname_values = |pod: &Pod| -> Vec<String> {
+        pod.spec
+            .as_ref()
+            .and_then(|s| s.affinity.as_ref())
+            .and_then(|a| a.node_affinity.as_ref())
+            .and_then(|na| {
+                na.required_during_scheduling_ignored_during_execution
+                    .as_ref()
+            })
+            .into_iter()
+            .flat_map(|req| req.node_selector_terms.iter())
+            .flat_map(|term| term.match_expressions.iter().flatten())
+            .filter(|expr| expr.key == "kubernetes.io/hostname" && expr.operator == "In")
+            .flat_map(|expr| expr.values.iter().flatten().cloned())
+            .collect()
+    };
+
+    let move_pods = created.lock().unwrap().clone();
+    assert_eq!(move_pods.len(), 2);
+    for pod in &move_pods {
+        assert_eq!(
+            hostname_values(pod),
+            vec!["w-settled".to_string()],
+            "move-created Pod must target only settled workers"
+        );
+    }
+
+    // Mixed pass (target raised to 5 while 4 open and 2 old): creates 1
+    // ordinary refill Pod (no hostname restriction) and 2 move Pods (restricted
+    // to `w-settled`).
+    created.lock().unwrap().clear();
+    p.set_target_ready(5).await?;
+    let config = seeded_pool_config(&p.store, p.config_id).await;
+    let mut snapshot = NodeHealthSnapshot::capture(&later_nodes, &reconciler.pod_cache.store, cfg);
+    snapshot.record_forward_rules_labels(
+        &mut reconciler.forward_rules_label_ages.lock().unwrap(),
+        cfg,
+        now + Duration::from_secs(10),
+    );
+    let summaries = reconcile_pass(
+        &reconciler,
+        &[&config],
+        &snapshot,
+        now + Duration::from_secs(10),
+    )
+    .await?;
+    assert_eq!(summaries[0].created_slots, 3);
+    let mixed_pods = created.lock().unwrap().clone();
+    assert_eq!(mixed_pods.len(), 3);
+    let unrestricted = mixed_pods
+        .iter()
+        .filter(|pod| hostname_values(pod).is_empty())
+        .count();
+    let settled_only = mixed_pods
+        .iter()
+        .filter(|pod| hostname_values(pod) == vec!["w-settled".to_string()])
+        .count();
+    assert_eq!(
+        (unrestricted, settled_only),
+        (1, 2),
+        "ordinary refill keeps normal placement while move creates stay restricted to settled workers"
+    );
+    Ok(())
+}
+
+/// When placement resolution fails with `NoCompatibleNodeGroup`, a shrinking
+/// forward-rules pool still trims excess slots with UID-safe deletes while
+/// building no new slots.
+#[tokio::test]
+async fn no_compatible_node_group_trims_excess_slots_without_building() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x9b, 3).await?;
+    pplx_space_template_store::templates::update_visibility(
+        &db.pool,
+        sim.p.tname.as_str(),
+        TemplateVisibility::OrgSpecific,
+        None,
+    )
+    .await?;
+    sim.target = 2;
+    sim.p.set_target_ready(2).await?;
+    sim.reconciler.node_group_placement =
+        super::NodeGroupPlacementResolver::new(db.pool.clone(), true);
+
+    let pass = sim.pass().await?;
+
+    assert_eq!(pass.deleted.len(), 1);
+    assert_eq!(pass.created, 0);
+    assert_eq!(sim.ready_count().await?, 2);
+    Ok(())
 }
