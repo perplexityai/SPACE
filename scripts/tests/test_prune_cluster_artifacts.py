@@ -179,6 +179,22 @@ def sandbox_candidate(sandbox_id: str) -> prune.SandboxCandidate:
     return prune.classify_sandbox_candidates([sandbox_row(sandbox_id)], {})[0]
 
 
+def old_generation_candidate(
+    sandbox_id: str, generation: int
+) -> prune.OldGenerationCandidate:
+    return prune.OldGenerationCandidate(
+        sandbox_id=sandbox_id,
+        generation=generation,
+        pod_name="pod",
+        state="stopped",
+        active="false",
+        created_at="",
+        updated_at="",
+        live_pod_phase="",
+        decision="delete_db",
+    )
+
+
 def template_candidate() -> prune.TemplateCandidate:
     return prune.TemplateCandidate(
         template_release_id=TEMPLATE_RELEASE,
@@ -512,6 +528,18 @@ def execute_script_with_copy(runner: PostgresRunner, script: str) -> str:
     runner.execute_script(before_copy)
     output = runner.copy_stdout(f"COPY ({copy_body}) TO STDOUT WITH CSV HEADER;")
     runner.execute_script(suffix)
+    return output
+
+
+def execute_script_whole(runner: PostgresRunner, script: str) -> str:
+    """Runs a script without splitting it, which would cut a DO block."""
+    before, _, rest = script.partition("COPY (")
+    body, _, after = rest.partition(") TO STDOUT WITH CSV HEADER;")
+    if before.strip():
+        runner.execute(before)
+    output = runner.copy_stdout(f"COPY ({body}) TO STDOUT WITH CSV HEADER;")
+    if after.strip():
+        runner.execute(after)
     return output
 
 
@@ -1044,6 +1072,180 @@ class PruneClusterArtifactsTests(unittest.TestCase):
             runner.execute("SET search_path TO public")
             runner.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
 
+    def test_writer_cutoffs_of_listing_and_delete_agree_in_postgres(self) -> None:
+        runner = postgres_runner_or_skip(self)
+        schema = f"prune_cluster_artifacts_test_{uuid.uuid4().hex}"
+        early, twice, no_run, untimed, untimed_too = sorted(
+            str(uuid.uuid4()) for _ in range(5)
+        )
+        with_runs = (early, twice, untimed, untimed_too)
+
+        def execute_script(_args: argparse.Namespace, script: str) -> str:
+            return execute_script_whole(runner, script)
+
+        try:
+            runner.execute(f"CREATE SCHEMA {schema}")
+            runner.execute(f"SET search_path TO {schema}")
+            runner.execute(
+                "CREATE TABLE sandbox_k8s_executions (sandbox_id uuid, generation bigint,"
+                " pod_name text, state text, active boolean,"
+                " created_at timestamptz, updated_at timestamptz)"
+            )
+            runner.execute(
+                "CREATE TABLE volume_mounts (sandbox_id uuid, access text,"
+                " created_at timestamptz)"
+            )
+            for sandbox_id in with_runs:
+                for generation in (1, 2, 3, 4):
+                    day = f"2026-01-0{generation * 2}"
+                    runner.execute(
+                        "INSERT INTO sandbox_k8s_executions"
+                        " VALUES (%s, %s, 'pod', 'stopped', %s, %s, %s)",
+                        (sandbox_id, generation, generation == 4, day, day),
+                    )
+            for sandbox_id, created_at in (
+                # One write before the first run keeps every run.
+                (early, "2026-01-01"),
+                (early, "2026-01-07"),
+                # The earlier of two writes, in the second run, decides.
+                (twice, "2026-01-07"),
+                (twice, "2026-01-05"),
+                (no_run, "2026-01-05"),
+                # A write with no time keeps every run, beside a timed one or not.
+                (untimed, None),
+                (untimed, "2026-01-07"),
+                (untimed_too, None),
+            ):
+                runner.execute(
+                    "INSERT INTO volume_mounts VALUES (%s, 'write', %s)",
+                    (sandbox_id, created_at),
+                )
+            deletable = [(twice, 1)]
+
+            with mock.patch.object(prune, "psql_script", side_effect=execute_script):
+                rows = prune.old_generation_rows(make_args("/tmp"))
+                self.assertEqual(
+                    [(row["sandbox_id"], int(row["generation"])) for row in rows],
+                    deletable,
+                )
+                deleted = prune.delete_old_generation_batch(
+                    make_args("/tmp"),
+                    [
+                        old_generation_candidate(sandbox_id, generation)
+                        for sandbox_id in with_runs
+                        for generation in (1, 2, 3)
+                    ],
+                )
+            self.assertEqual(
+                [(row["sandbox_id"], int(row["generation"])) for row in deleted],
+                deletable,
+            )
+        finally:
+            runner.execute("SET search_path TO public")
+            runner.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            runner.connection.close()
+
+    def test_a_volume_table_that_appears_mid_run_guards_the_delete_in_postgres(
+        self,
+    ) -> None:
+        runner = postgres_runner_or_skip(self)
+        schema = f"prune_cluster_artifacts_test_{uuid.uuid4().hex}"
+        plain, held = sorted(str(uuid.uuid4()) for _ in range(2))
+
+        def execute_script(_args: argparse.Namespace, script: str) -> str:
+            output = execute_script_whole(runner, script)
+            # After the first batch commits, so does a hold in a new table.
+            if "DELETE FROM sandbox_k8s_executions" in script and not appeared:
+                appeared.append(True)
+                runner.execute(
+                    "CREATE TABLE volume_mounts (sandbox_id uuid, access text,"
+                    " created_at timestamptz)"
+                )
+                runner.execute(
+                    "INSERT INTO volume_mounts VALUES (%s, 'write', '2026-01-05')",
+                    (held,),
+                )
+            return output
+
+        appeared: list[bool] = []
+        try:
+            runner.execute(f"CREATE SCHEMA {schema}")
+            runner.execute(f"SET search_path TO {schema}")
+            runner.execute(
+                "CREATE TABLE sandbox_k8s_executions (sandbox_id uuid, generation bigint,"
+                " pod_name text, state text, active boolean,"
+                " created_at timestamptz, updated_at timestamptz)"
+            )
+            # Equal times list in id order: the first batch is the plain one.
+            for sandbox_id in (plain, held):
+                for generation in (1, 2, 3, 4):
+                    day = f"2026-01-0{generation * 2}"
+                    runner.execute(
+                        "INSERT INTO sandbox_k8s_executions"
+                        " VALUES (%s, %s, 'pod', 'stopped', %s, %s, %s)",
+                        (sandbox_id, generation, generation == 4, day, day),
+                    )
+
+            with tempfile.TemporaryDirectory() as tmp:
+                args = make_args(tmp)
+                args.batch_size = 1
+                with (
+                    mock.patch.object(prune, "psql_script", side_effect=execute_script),
+                    mock.patch.object(prune, "load_live_pods", return_value={}),
+                ):
+                    prune.run_old_generations(args)
+            self.assertTrue(appeared)
+            left = runner.fetchone(
+                "SELECT array_agg(sandbox_id::text || ':' || generation"
+                " ORDER BY sandbox_id, generation) FROM sandbox_k8s_executions"
+            )[0]
+            # The write was made in the second run: that run and the later stay.
+            self.assertEqual(
+                left,
+                [f"{plain}:4", f"{held}:2", f"{held}:3", f"{held}:4"],
+            )
+        finally:
+            runner.execute("SET search_path TO public")
+            runner.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            runner.connection.close()
+
+    def test_a_volume_table_that_appears_mid_run_holds_node_cache_in_postgres(
+        self,
+    ) -> None:
+        runner = postgres_runner_or_skip(self)
+        schema = f"prune_cluster_artifacts_test_{uuid.uuid4().hex}"
+        held, plain = sorted(str(uuid.uuid4()) for _ in range(2))
+
+        def execute_script(_args: argparse.Namespace, script: str) -> str:
+            return execute_script_whole(runner, script)
+
+        def mount_appears(*_args: object) -> list[dict[str, str]]:
+            # Between the listing and the node cache cleanup.
+            runner.execute("CREATE TABLE volume_mounts (sandbox_id uuid)")
+            runner.execute("INSERT INTO volume_mounts VALUES (%s)", (held,))
+            return []
+
+        try:
+            runner.execute(f"CREATE SCHEMA {schema}")
+            runner.execute(f"SET search_path TO {schema}")
+            rows = [sandbox_row(held), sandbox_row(plain)]
+            with tempfile.TemporaryDirectory() as tmp:
+                with (
+                    mock.patch.object(prune, "psql_script", side_effect=execute_script),
+                    mock.patch.object(prune, "db_cutoff", return_value={"cutoff": "c"}),
+                    mock.patch.object(prune, "load_live_pods", return_value={}),
+                    mock.patch.object(prune, "snapshot_s3_bucket", return_value="b"),
+                    mock.patch.object(prune, "sandbox_candidate_rows", return_value=rows),
+                    mock.patch.object(prune, "snapshot_storage_rows", side_effect=mount_appears),
+                    mock.patch.object(prune, "run_node_cleanup", return_value=[]) as node,
+                ):
+                    prune.run_old_sandboxes(make_args(tmp), node_cache_only=True)
+            self.assertEqual([c.sandbox_id for c in node.call_args.args[1]], [plain])
+        finally:
+            runner.execute("SET search_path TO public")
+            runner.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            runner.connection.close()
+
     def test_old_sandboxes_that_hold_a_volume_are_kept_in_postgres(self) -> None:
         runner = postgres_runner_or_skip(self)
         schema = f"prune_cluster_artifacts_test_{uuid.uuid4().hex}"
@@ -1146,6 +1348,23 @@ class PruneClusterArtifactsTests(unittest.TestCase):
                         sorted(c.sandbox_id for c in node.call_args.args[1]),
                         [ended, plain],
                     )
+
+                    # A limit the list fills: only the listed ids are asked about.
+                    args.oldest_limit = len(stale)
+                    with (
+                        mock.patch.object(prune, "db_cutoff", return_value={"cutoff": cutoff}),
+                        mock.patch.object(prune, "load_live_pods", return_value={}),
+                        mock.patch.object(prune, "snapshot_s3_bucket", return_value="b"),
+                        mock.patch.object(prune, "sandbox_candidate_rows", return_value=stale),
+                        mock.patch.object(prune, "snapshot_storage_rows", return_value=[]),
+                        mock.patch.object(prune, "run_node_cleanup", return_value=[]) as node,
+                    ):
+                        prune.run_old_sandboxes(args, node_cache_only=True)
+                    self.assertEqual(
+                        sorted(c.sandbox_id for c in node.call_args.args[1]),
+                        [ended, plain],
+                    )
+                    args.oldest_limit = 0
 
                     # The delete looks again, whatever the list said.
                     deleted = prune.delete_sandbox_batch(
