@@ -252,15 +252,25 @@ async fn a_delete_after_a_failed_open_keeps_the_claim_of_a_command_with_no_end()
 }
 
 #[test]
-fn the_error_of_a_queue_is_logged_once() {
-    let logged = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let seen = std::rc::Rc::clone(&logged);
-    crate::log_order_tests::on_log(move |message| seen.borrow_mut().push(message.to_owned()));
-    let (failures, _stored) = tokio::sync::watch::channel(None);
-    let (done, result) = tokio::sync::oneshot::channel();
-    let (report, _call) = QueueReport::new(0, failures, done, LIMITS.queue_setup, None);
-    report.end(Err(super::QueueWorkError::NoResult));
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(super::Queue::Running(result).poll_end(&mut context));
-    assert_eq!(*logged.borrow(), ["ublk queue failed"]);
+fn the_end_of_a_queue_is_read_while_a_subscriber_blocks() {
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let (read, at_read) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let (failures, _stored) = tokio::sync::watch::channel(None);
+        let (done, result) = tokio::sync::oneshot::channel();
+        let (report, _call) = QueueReport::new(0, failures, done, LIMITS.queue_setup, None);
+        report.end(Err(super::QueueWorkError::NoResult));
+        // Every log from here on waits for the release.
+        crate::log_order_tests::on_log(move |_| {
+            let _ = blocked.recv();
+        });
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let ended = super::Queue::Running(result).poll_end(&mut context);
+        read.send(ended).unwrap();
+    });
+    let ended = at_read.recv_timeout(Duration::from_secs(10));
+    // Released before the check, so that a failed check leaves no thread waiting.
+    drop(release);
+    reader.join().unwrap();
+    assert_eq!(ended, Ok(true));
 }

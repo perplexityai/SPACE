@@ -1,8 +1,8 @@
 //! A subscriber can block at any log, so the record of a failure is made
 //! before its log. Each test looks for the record from inside the log.
 //!
-//! The ring of the failed fetch is the real one, on a plain file. The other
-//! ring is a script: no plain file gives a request or a panic of a slot job.
+//! The ring is a script: no plain file gives a request or a panic of a slot
+//! job, and not every machine that runs the tests gives an `io_uring`.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -18,13 +18,10 @@ use tracing::{Event, Metadata, Subscriber, span};
 
 use crate::failure::publish;
 use crate::queue::ring::sealed;
-use crate::queue_thread::spawn_queue;
-use crate::served::{CharDev, numbers};
 use crate::server_lock::taken;
-use crate::uring::Ring;
 use crate::{
-    DeviceTarget, IOBuffer, QueueReport, QueueRing, QueueThreads, ServeFailure, ServeFailureKind,
-    ServerLock, UVMUblkQueue, UVMUblkTarget, WriteGuard, WriteMethod, basic_params,
+    DeviceTarget, IOBuffer, QueueReport, QueueRing, ServeFailure, ServeFailureKind, ServerLock,
+    UVMUblkQueue, UVMUblkTarget, WriteGuard, WriteMethod, basic_params,
 };
 
 type OnLog = Box<dyn FnMut(&str)>;
@@ -215,43 +212,22 @@ fn a_failure_is_stored_before_its_log() {
     assert_eq!(seen.try_iter().collect::<Vec<_>>(), [true]);
 }
 
-/// The kernel refuses a command for a plain file, so the fetch of the real ring
-/// fails.
 #[test]
 fn a_failed_slot_is_told_before_its_log() {
     let (failures, stored) = watch::channel(None);
-    let (seen, at_log) = mpsc::channel();
-    let make = move || {
-        on_log(move |message| {
-            if message == "ublk queue slot failed" {
-                seen.send(stored.borrow().is_some()).unwrap();
-            }
-        });
-        Ring::new(64)
-    };
-    let dev_id = u32::MAX - 17;
-    let info = ublk_sys::ublksrv_ctrl_dev_info {
-        dev_id,
-        ..one_slot()
-    };
-    let served = numbers().serve(dev_id).unwrap();
-    let cdev = Arc::new(CharDev::new(descriptors(0), served));
-    let (done, result) = oneshot::channel();
-    let limit = Duration::from_secs(10);
-    let (report, call) = QueueReport::new(0, failures, done, limit, None);
-    let threads = QueueThreads {
-        end_limit: limit,
-        submit_limit: limit,
-    };
-    let target = DeviceTarget::from(Arc::new(Target {
+    let seen = at_log("ublk queue slot failed", move || stored.borrow().is_some());
+    let target = Target {
         lock: None,
         answer: None,
-    }));
-    spawn_queue(threads, make, 0, info, cdev, target, report).unwrap();
-    call.succeeded();
-    let end = result.blocking_recv().unwrap().unwrap();
-    assert_eq!(end.failed.len(), 1, "{end:?}");
-    assert_eq!(at_log.try_iter().collect::<Vec<_>>(), [true]);
+    };
+    // The answer to the fetch is an error that is not the end of the device.
+    serve(
+        ublk_sys::UBLK_IO_OP_READ,
+        &[-libc::EINVAL],
+        target,
+        failures,
+    );
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), [true]);
 }
 
 #[test]
