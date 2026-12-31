@@ -50,7 +50,8 @@ after the device is deleted, so a later panic gives 75 too.
 
 Some ends do not reach the hook and give no code: a stack overflow, a panic
 message whose own formatting panics (the process aborts), and `resume_unwind`,
-which runs no hook.
+which runs no hook. The standard library makes the message of a panic before it
+runs the hook, so a message that is never made ends nothing.
 
 `start`, `resume`, `into_stopping`, `check_witness` and
 `end_process_if_device_stands` do not return once the process is ending, also
@@ -98,6 +99,11 @@ made before any error that they are to hear. The kernel keeps, for each open
 file, which errors it has been told of. A file opened after a sync of the writer
 returned the error does not hear it.
 
+A limit of zero, or one that runs out before the files are duplicated or the
+thread is started, answers `CouldNotRun` with `TimedOut`. After `start` or
+`resume` has set the panic hook, a panic of the thread of the syncs ends the
+process with 75 and does not answer `Failed`.
+
 Call it once per unclean end: it syncs duplicates of the given files, which
 share that record with them. Anything but `WitnessVerdict::Ok` means that the
 volume has failed.
@@ -106,8 +112,9 @@ It has one deadline for the whole call. With no end of the syncs by then the
 answer is `NotKnown`, also for syncs that succeed later and are read before the
 caller gave up: the time they ended counts. The error of a sync that is read by
 then is `Failed`, also when it came after the deadline; once the caller has stopped
-waiting, the answer is `NotKnown` and a later error is not heard. No try to
-start the check begins after the deadline, and the thread of the syncs looks at
+waiting, the answer is `NotKnown` and a later error is not heard. A try to
+start the check is made only when time is left, which the thread can be paused
+after, and the thread of the syncs looks at
 the time before each sync. It can be paused between that look and the sync, so
 a sync can still begin after the deadline, also after `check_witness` has
 returned `NotKnown`, and use up an error. Such a sync never gives `Ok`. Where a file could not be

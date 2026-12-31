@@ -40,7 +40,9 @@ pub enum WitnessVerdict {
 /// one that did not. Anything but `Ok` means that the volume has failed.
 ///
 /// It blocks, so do not call it on a thread that serves requests. `limit` is one
-/// deadline for the whole check: no try to start it begins after it, and syncs
+/// deadline for the whole check: a try to start it is made only when time is
+/// left, which the thread can be paused after. A check that did not start in
+/// time is [`WitnessVerdict::CouldNotRun`] with `TimedOut`, and syncs
 /// that ended after it are not [`WitnessVerdict::Ok`], however early their
 /// answer is read. The error of a sync is [`WitnessVerdict::Failed`] only if it
 /// is read before the caller gives up; after that the answer is
@@ -49,7 +51,8 @@ pub enum WitnessVerdict {
 /// can begin after the deadline, also after this has returned, and use up an
 /// error of its file. It logs nothing,
 /// as a log call can block past any limit. The system calls of the setup have no
-/// limit of their own.
+/// limit of their own. In a process that has started or resumed a device, a
+/// panic of the thread of the syncs ends the process and gives no answer.
 ///
 /// The syncs run on a thread of their own. One that has no end keeps that thread
 /// and the duplicated files for as long as the process lives.
