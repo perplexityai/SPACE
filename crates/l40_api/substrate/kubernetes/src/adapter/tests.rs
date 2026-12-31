@@ -1059,42 +1059,47 @@ fn an_adoption_annotates_an_inheritor_only_with_its_confirmed_template_reference
     }
 }
 
-/// One patch names all four annotations: the policy, its generation and
-/// authority, and its reference, with null for each one not written.
+/// One patch names all five annotations: the sandbox policy, its generation
+/// and authority, the template policy, and its reference, with null for each
+/// one not written.
 #[test]
 fn an_adopted_pod_takes_or_drops_its_policy_annotations_in_one_patch() {
     use super::pooled::{AdoptedPolicyAnnotations, adopted_network_policy_patch};
     use pplx_space_sandbox_pod::{
         SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION, SANDBOX_NETWORK_POLICY_ANNOTATION,
         SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION, SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
+        SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION,
     };
 
     let reference = adopted_template_ref(4);
     let pod_uid = pplx_space_k8s_ids::PodUid::parse("pod-uid").expect("a pod UID");
-    let written = |generation, reference| {
+    let written = |inherited, generation, reference| {
         Some(AdoptedPolicyAnnotations {
             policy_json: "{}".to_string(),
+            inherited,
             generation,
             authority: PolicyAuthority::Cluster,
             reference,
         })
     };
-    for (written, policy, generation, authority, expected_ref) in [
+    for (written, policy, generation, authority, template_policy, expected_ref) in [
         (
-            written(0, Some(&reference)),
+            written(true, 0, Some(&reference)),
+            None,
+            None,
+            None,
             Some("{}"),
-            Some("0"),
-            Some("cluster"),
             Some(reference.to_string()),
         ),
         (
-            written(3, None),
+            written(false, 3, None),
             Some("{}"),
             Some("3"),
             Some("cluster"),
             None,
+            None,
         ),
-        (None, None, None, None, None),
+        (None, None, None, None, None, None),
     ] {
         assert_eq!(
             adopted_network_policy_patch(&pod_uid, written),
@@ -1102,6 +1107,7 @@ fn an_adopted_pod_takes_or_drops_its_policy_annotations_in_one_patch() {
                 (SANDBOX_NETWORK_POLICY_ANNOTATION): policy,
                 (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): generation,
                 (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): authority,
+                (SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION): template_policy,
                 (SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): expected_ref,
             } } })
         );

@@ -926,7 +926,29 @@ mod policy_reference {
             }),
         )))
         .await?;
-        let mut substrate = substrate_without_store(worker.port);
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
+        insert_claimed_pool_execution(&db.pool, &inputs.claim, None).await?;
+        sqlx::query(
+            "UPDATE sandboxes
+             SET network_policy_override_json = $1, network_policy_generation = 4
+             WHERE id = $2",
+        )
+        .bind(serde_json::to_value(&kept)?)
+        .bind(inputs.claim.sandbox_id)
+        .execute(&db.pool)
+        .await?;
+        let (client, _requests) = scripted_kube_client(|request| match request.method {
+            axum::http::Method::PATCH => pod_reply(&sandbox_pod_on_node(
+                POOLED_POD_NAME,
+                "node-a",
+                1,
+                "Running",
+            )),
+            _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+        });
+        let mut substrate = substrate_with_claimed_pod_store(&db.pool, worker.port);
+        substrate.k8s.client = client;
         emit_policy_refs(&mut substrate);
 
         let outcome = prepare(&substrate, &inputs, false).await;
@@ -939,26 +961,28 @@ mod policy_reference {
         Ok(())
     }
 
-    /// An adoption with its own policy records it on the pod once applied,
-    /// over the policy the pod was built with, and without a reference drops
-    /// the one it was built with. When the sandbox keeps a newer override,
-    /// the pod's policy annotations are dropped, and a pod built without any
-    /// gets no patch.
+    /// An adoption with an override records the confirmed override on the pod,
+    /// whether this request applied it or the sandbox kept a newer cluster
+    /// override, clearing any template-policy annotation the slot was built
+    /// with.
     #[rstest::rstest]
-    #[case::applied(false, true)]
-    #[case::applied_to_a_pod_without_annotations(false, false)]
-    #[case::newer_override_kept(true, true)]
-    #[case::newer_override_kept_for_a_pod_without_annotations(true, false)]
+    #[case::applied(false, true, false)]
+    #[case::applied_to_a_pod_without_annotations(false, false, false)]
+    #[case::newer_override_kept(true, true, true)]
+    #[case::newer_override_kept_for_a_pod_without_annotations(true, false, true)]
+    #[case::newer_override_kept_without_emission(true, true, false)]
     #[tokio::test(flavor = "current_thread")]
     async fn adoption_leaves_the_pod_only_the_policy_it_applied(
         #[case] kept: bool,
         #[case] annotated: bool,
+        #[case] emit: bool,
     ) -> TestResult {
         use pplx_space_net_common::proto::NetworkPolicyApplyDecision::{Apply, Skip};
         use pplx_space_sandbox_pod::{
             SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION, SANDBOX_NETWORK_POLICY_ANNOTATION,
             SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION,
             SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
+            SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION,
         };
         if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
@@ -966,10 +990,334 @@ mod policy_reference {
         let mut inputs = PooledInputs::new();
         let requested = NetworkPolicyV1::allow_all();
         inputs.network_policy_override = Some(requested.clone());
-        let (decision, generation, held) = if kept {
+        let sandbox = inputs.claim.sandbox_id.to_string();
+        let (decision, generation, held, applied_ref) = if kept {
+            let newer = NetworkPolicyV1::deny_all();
+            let reference = emit
+                .then(|| policy_ref(EffectiveNetworkPolicyRefScope::Sandbox, &sandbox, 4, &newer));
+            (Skip, 4, newer, reference)
+        } else {
+            (Apply, 3, requested.clone(), None)
+        };
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: Some((&held).into()),
+                effective_generation: generation,
+                apply_decision: decision as i32,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                applied_policy_ref: applied_ref.clone().unwrap_or_default(),
+                ..Default::default()
+            }),
+        )))
+        .await?;
+        let (client, requests) = scripted_kube_client(|request| match request.method {
+            axum::http::Method::PATCH => pod_reply(&sandbox_pod_on_node(
+                POOLED_POD_NAME,
+                "node-a",
+                1,
+                "Running",
+            )),
+            _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+        });
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        // A kept newer override is checked against the sandbox's row.
+        let mut substrate = if kept {
+            insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
+            insert_claimed_pool_execution(&db.pool, &inputs.claim, None).await?;
+            sqlx::query(
+                "UPDATE sandboxes
+                 SET network_policy_override_json = $1, network_policy_generation = $2
+                 WHERE id = $3",
+            )
+            .bind(serde_json::to_value(&held)?)
+            .bind(i64::try_from(generation)?)
+            .bind(inputs.claim.sandbox_id)
+            .execute(&db.pool)
+            .await?;
+            substrate_with_claimed_pod_store(&db.pool, worker.port)
+        } else {
+            substrate_without_store(worker.port)
+        };
+        if emit {
+            emit_policy_refs(&mut substrate);
+        }
+        substrate.k8s.client = client;
+        let mut pod = k8s_openapi::api::core::v1::Pod::default();
+        pod.metadata.name = Some(inputs.claim.pod_name.clone());
+        pod.metadata.namespace = Some(substrate.k8s.sandbox_namespace.clone());
+        pod.metadata.uid = inputs
+            .claim
+            .pod_uid
+            .as_ref()
+            .map(|uid| uid.as_str().to_string());
+        pod.metadata.annotations = annotated.then(|| {
+            [
+                (
+                    SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION.to_string(),
+                    serde_json::to_string(&requested).expect("policy encodes"),
+                ),
+                (
+                    SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION.to_string(),
+                    template_ref(TEMPLATE_GENERATION, &requested),
+                ),
+            ]
+            .into()
+        });
+        let (pod_store, _, mut writer) = super::super::super::sandbox_pod_view::sandbox_pod_cache();
+        writer.apply_watcher_event(&kube::runtime::watcher::Event::Apply(pod.into()));
+        substrate.pod_store = pod_store;
+
+        prepare(&substrate, &inputs, false).await?;
+
+        let patches: Vec<_> = requests
+            .lock()
+            .expect("kube log mutex poisoned")
+            .iter()
+            .filter(|request| request.method == axum::http::Method::PATCH)
+            .map(|request| request.body.clone().unwrap()["metadata"]["annotations"].clone())
+            .collect();
+        let policy_json = serde_json::to_string(&held)?;
+        let expected = vec![serde_json::json!({
+            (SANDBOX_NETWORK_POLICY_ANNOTATION): policy_json,
+            (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): generation.to_string(),
+            (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): "cluster",
+            (SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION): null,
+            (SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): applied_ref,
+        })];
+        assert_eq!(patches, expected);
+        Ok(())
+    }
+
+    /// A pre-annotated warm slot awaits its UID-fenced Pod annotation patch,
+    /// retrying only 429 throttling and rolling back before wake on exhausted
+    /// throttling or ambiguous 408/5xx errors without retrying them.
+    #[rstest::rstest]
+    #[case::transient_429_recovers(1, StatusCode::TOO_MANY_REQUESTS, true, 2)]
+    #[case::persistent_429_rolls_back(3, StatusCode::TOO_MANY_REQUESTS, false, 3)]
+    #[case::ambiguous_500_does_not_retry(1, StatusCode::INTERNAL_SERVER_ERROR, false, 1)]
+    #[case::ambiguous_408_does_not_retry(1, StatusCode::REQUEST_TIMEOUT, false, 1)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn pre_annotated_pod_patch_retries_transient_errors_and_rolls_back_on_failure(
+        #[case] fail_attempts: usize,
+        #[case] fail_status: StatusCode,
+        #[case] adopted: bool,
+        #[case] expected_attempts: usize,
+    ) -> TestResult {
+        use pplx_space_sandbox_pod::{
+            SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
+            SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let mut inputs = PooledInputs::new();
+        let override_policy = NetworkPolicyV1::allow_all();
+        inputs.network_policy_override = Some(override_policy.clone());
+        let sandbox = inputs.claim.sandbox_id.to_string();
+        let installed = policy_ref(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            &sandbox,
+            3,
+            &override_policy,
+        );
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: Some((&override_policy).into()),
+                effective_generation: 3,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                applied_policy_ref: installed,
+                ..Default::default()
+            }),
+        )))
+        .await?;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_in_client = Arc::clone(&seen);
+        let (client, _requests) = scripted_kube_client(move |request| {
+            if request.method != axum::http::Method::PATCH {
+                return kube_status(StatusCode::BAD_REQUEST, "BadRequest");
+            }
+            let attempt = seen_in_client.fetch_add(1, Ordering::SeqCst);
+            if attempt < fail_attempts {
+                kube_status(fail_status, "TransientError")
+            } else {
+                pod_reply(&sandbox_pod_on_node(
+                    POOLED_POD_NAME,
+                    "node-a",
+                    1,
+                    "Running",
+                ))
+            }
+        });
+        let mut substrate = substrate_without_store(worker.port);
+        emit_policy_refs(&mut substrate);
+        substrate.k8s.client = client;
+        let mut pod = k8s_openapi::api::core::v1::Pod::default();
+        pod.metadata.name = Some(inputs.claim.pod_name.clone());
+        pod.metadata.namespace = Some(substrate.k8s.sandbox_namespace.clone());
+        pod.metadata.uid = inputs
+            .claim
+            .pod_uid
+            .as_ref()
+            .map(|uid| uid.as_str().to_string());
+        pod.metadata.annotations = Some(
+            [
+                (
+                    SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION.to_string(),
+                    serde_json::to_string(&inputs.create.template_policy)?,
+                ),
+                (
+                    SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION.to_string(),
+                    template_ref(TEMPLATE_GENERATION, &inputs.create.template_policy),
+                ),
+            ]
+            .into(),
+        );
+        let (pod_store, _, mut writer) = super::super::super::sandbox_pod_view::sandbox_pod_cache();
+        writer.apply_watcher_event(&kube::runtime::watcher::Event::Apply(pod.into()));
+        substrate.pod_store = pod_store;
+
+        let outcome = prepare(&substrate, &inputs, false).await;
+
+        if adopted {
+            assert_adopted(&outcome, &worker);
+        } else {
+            assert_rolled_back(&outcome, &worker);
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), expected_attempts);
+        Ok(())
+    }
+
+    /// An override (applied or kept newer cluster override) whose serialized
+    /// JSON exceeds the 128 KiB Pod annotation cap returns a fixed-text 503
+    /// before Wake instead of clearing all five Pod annotations.
+    #[rstest::rstest]
+    #[case::applied_override(false)]
+    #[case::kept_newer_override(true)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn oversized_override_policy_returns_service_unavailable_before_wake(
+        #[case] kept_newer_override: bool,
+    ) -> TestResult {
+        use pplx_space_net_common::EgressDestinationV1;
+        use pplx_space_net_common::proto::NetworkPolicyApplyDecision::{Apply, Skip};
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let mut oversized = NetworkPolicyV1::deny_all();
+        oversized.egress.allow = (0..3_000)
+            .map(|idx| {
+                EgressDestinationV1::Domain(
+                    format!("host-{idx:04}.oversized-policy-annotation.example.test")
+                        .parse()
+                        .expect("valid domain"),
+                )
+                .into()
+            })
+            .collect();
+        assert!(
+            serde_json::to_string(&oversized)?.len() > 128 * 1024,
+            "test fixture must exceed the 128 KiB Pod annotation cap"
+        );
+        let mut inputs = PooledInputs::new();
+        inputs.network_policy_override = Some(if kept_newer_override {
+            NetworkPolicyV1::allow_all()
+        } else {
+            oversized.clone()
+        });
+        let (decision, generation) = if kept_newer_override {
+            (Skip, 4)
+        } else {
+            (Apply, 3)
+        };
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: Some((&oversized).into()),
+                effective_generation: generation,
+                apply_decision: decision as i32,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                ..Default::default()
+            }),
+        )))
+        .await?;
+        let (client, requests) = scripted_kube_client(|_request| {
+            kube_status(StatusCode::INTERNAL_SERVER_ERROR, "UnexpectedPatch")
+        });
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        // A kept newer override is checked against the sandbox's row.
+        let mut substrate = if kept_newer_override {
+            insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
+            insert_claimed_pool_execution(&db.pool, &inputs.claim, None).await?;
+            sqlx::query(
+                "UPDATE sandboxes
+                 SET network_policy_override_json = $1, network_policy_generation = $2
+                 WHERE id = $3",
+            )
+            .bind(serde_json::to_value(&oversized)?)
+            .bind(i64::try_from(generation)?)
+            .bind(inputs.claim.sandbox_id)
+            .execute(&db.pool)
+            .await?;
+            substrate_with_claimed_pod_store(&db.pool, worker.port)
+        } else {
+            substrate_without_store(worker.port)
+        };
+        substrate.k8s.client = client;
+
+        let outcome = prepare(&substrate, &inputs, false).await;
+
+        assert_rolled_back(&outcome, &worker);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            err.to_string(),
+            "pooled sandbox network policy exceeds pod annotation size limit; rolling back"
+        );
+        let patch_count = requests
+            .lock()
+            .expect("kube log mutex poisoned")
+            .iter()
+            .filter(|request| request.method == axum::http::Method::PATCH)
+            .count();
+        assert_eq!(
+            patch_count, 0,
+            "oversized override must roll back without clearing Pod annotations"
+        );
+        Ok(())
+    }
+
+    /// Adoption awaits the UID-fenced Pod annotation patch (rolling back on
+    /// PATCH failure) when the cached Pod has a differing UID, when the cached
+    /// Pod carries `space.pplx.net/network-policy`, or when keeping a newer
+    /// cluster override on an unannotated exact-UID Pod.
+    #[rstest::rstest]
+    #[case::differing_cached_uid(false, false, false)]
+    #[case::cached_network_policy_annotation(true, true, false)]
+    #[case::kept_newer_override_on_unannotated_pod(true, false, true)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn adoption_awaits_patch_on_uid_mismatch_policy_annotation_or_kept_override(
+        #[case] matching_uid: bool,
+        #[case] has_network_policy_annotation: bool,
+        #[case] kept_newer_override: bool,
+    ) -> TestResult {
+        use pplx_space_net_common::proto::NetworkPolicyApplyDecision::{Apply, Skip};
+        use pplx_space_sandbox_pod::SANDBOX_NETWORK_POLICY_ANNOTATION;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let mut inputs = PooledInputs::new();
+        let override_policy = NetworkPolicyV1::allow_all();
+        inputs.network_policy_override = Some(override_policy.clone());
+        let (decision, generation, held) = if kept_newer_override {
             (Skip, 4, NetworkPolicyV1::deny_all())
         } else {
-            (Apply, 3, requested.clone())
+            (Apply, 3, override_policy.clone())
         };
         let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
             inputs.accepted(),
@@ -983,17 +1331,52 @@ mod policy_reference {
             }),
         )))
         .await?;
-        let (client, requests) =
-            scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
-        let mut substrate = substrate_without_store(worker.port);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_in_client = Arc::clone(&seen);
+        let (client, _requests) = scripted_kube_client(move |request| {
+            if request.method == axum::http::Method::PATCH {
+                seen_in_client.fetch_add(1, Ordering::SeqCst);
+            }
+            kube_status(StatusCode::INTERNAL_SERVER_ERROR, "PatchFailed")
+        });
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        // A kept newer override is checked against the sandbox's row.
+        let mut substrate = if kept_newer_override {
+            insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
+            insert_claimed_pool_execution(&db.pool, &inputs.claim, None).await?;
+            sqlx::query(
+                "UPDATE sandboxes
+                 SET network_policy_override_json = $1, network_policy_generation = $2
+                 WHERE id = $3",
+            )
+            .bind(serde_json::to_value(&held)?)
+            .bind(i64::try_from(generation)?)
+            .bind(inputs.claim.sandbox_id)
+            .execute(&db.pool)
+            .await?;
+            substrate_with_claimed_pod_store(&db.pool, worker.port)
+        } else {
+            substrate_without_store(worker.port)
+        };
         substrate.k8s.client = client;
         let mut pod = k8s_openapi::api::core::v1::Pod::default();
         pod.metadata.name = Some(inputs.claim.pod_name.clone());
         pod.metadata.namespace = Some(substrate.k8s.sandbox_namespace.clone());
-        pod.metadata.annotations = annotated.then(|| {
+        pod.metadata.uid = Some(if matching_uid {
+            inputs
+                .claim
+                .pod_uid
+                .as_ref()
+                .expect("claim carries pod_uid")
+                .as_str()
+                .to_string()
+        } else {
+            "other-pod-uid".to_string()
+        });
+        pod.metadata.annotations = has_network_policy_annotation.then(|| {
             [(
-                SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION.to_string(),
-                template_ref(TEMPLATE_GENERATION, &requested),
+                SANDBOX_NETWORK_POLICY_ANNOTATION.to_string(),
+                serde_json::to_string(&NetworkPolicyV1::allow_all()).expect("policy encodes"),
             )]
             .into()
         });
@@ -1001,37 +1384,101 @@ mod policy_reference {
         writer.apply_watcher_event(&kube::runtime::watcher::Event::Apply(pod.into()));
         substrate.pod_store = pod_store;
 
-        prepare(&substrate, &inputs, false).await?;
+        let outcome = prepare(&substrate, &inputs, false).await;
 
-        // The adoption doesn't wait for its annotation patch. This runtime
-        // has one thread, so a started patch reaches the client in this wait.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let patches: Vec<_> = requests
-            .lock()
-            .expect("kube log mutex poisoned")
-            .iter()
-            .filter(|request| request.method == axum::http::Method::PATCH)
-            .map(|request| request.body.clone().unwrap()["metadata"]["annotations"].clone())
-            .collect();
-        let policy_json = serde_json::to_string(&requested)?;
-        let expected = if !kept {
-            vec![serde_json::json!({
-                (SANDBOX_NETWORK_POLICY_ANNOTATION): policy_json,
-                (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): "3",
-                (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): "cluster",
-                (SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): null,
-            })]
-        } else if annotated {
-            vec![serde_json::json!({
-                (SANDBOX_NETWORK_POLICY_ANNOTATION): null,
-                (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): null,
-                (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): null,
-                (SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): null,
-            })]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(patches, expected);
+        assert_rolled_back(&outcome, &worker);
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    /// On an exact-UID cached Pod carrying no policy annotations on a normal
+    /// apply, the best-effort Pod annotation patch completes inline before
+    /// `SetAutoLifecycle` and `Wake`, and adoption still succeeds if that
+    /// best-effort patch returns an error.
+    #[rstest::rstest]
+    #[case::succeeds(StatusCode::OK)]
+    #[case::errors_but_still_adopts(StatusCode::INTERNAL_SERVER_ERROR)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn bare_pod_patch_runs_inline_before_auto_lifecycle_and_adopts_on_error(
+        #[case] patch_status: StatusCode,
+    ) -> TestResult {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let mut inputs = PooledInputs::new();
+        let override_policy = NetworkPolicyV1::allow_all();
+        inputs.network_policy_override = Some(override_policy.clone());
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: Some((&override_policy).into()),
+                effective_generation: 3,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                ..Default::default()
+            }),
+        )))
+        .await?;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_in_client = Arc::clone(&seen);
+        let patch_entered = Arc::new(tokio::sync::Notify::new());
+        let patch_entered_in_client = Arc::clone(&patch_entered);
+        let release_patch = Arc::new(tokio::sync::Notify::new());
+        let release_patch_in_client = Arc::clone(&release_patch);
+        let (client, _requests) = scripted_kube_client_async(move |request| {
+            let seen = Arc::clone(&seen_in_client);
+            let patch_entered = Arc::clone(&patch_entered_in_client);
+            let release_patch = Arc::clone(&release_patch_in_client);
+            async move {
+                if request.method != axum::http::Method::PATCH {
+                    return kube_status(StatusCode::BAD_REQUEST, "BadRequest");
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                let released = release_patch.notified();
+                patch_entered.notify_one();
+                released.await;
+                if patch_status == StatusCode::OK {
+                    pod_reply(&sandbox_pod_on_node(
+                        POOLED_POD_NAME,
+                        "node-a",
+                        1,
+                        "Running",
+                    ))
+                } else {
+                    kube_status(patch_status, "BestEffortPatchFailed")
+                }
+            }
+        });
+        let mut substrate = substrate_without_store(worker.port);
+        substrate.k8s.client = client;
+
+        let entered = patch_entered.notified();
+        let adoption = tokio::spawn(async move { prepare(&substrate, &inputs, false).await });
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("bare-pod annotation patch should start before lifecycle setup");
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !adoption.is_finished(),
+            "adoption must wait for the bare-pod annotation patch before continuing"
+        );
+        assert!(
+            worker.received(SET_AUTO_LIFECYCLE).is_empty(),
+            "SetAutoLifecycle must not run while the bare-pod annotation patch is pending"
+        );
+        assert!(
+            worker.received(WAKE).is_empty(),
+            "Wake must not run while the bare-pod annotation patch is pending"
+        );
+
+        release_patch.notify_one();
+        let outcome = adoption.await?;
+
+        assert_adopted(&outcome, &worker);
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
         Ok(())
     }
 
@@ -1188,6 +1635,329 @@ mod policy_reference {
         } else {
             assert_rolled_back(&outcome, &worker);
         }
+        Ok(())
+    }
+
+    /// A typed template-policy dependency `Aborted` status maps to HTTP 503
+    /// with fixed text, while an unmarked `Aborted` maps to HTTP 500.
+    #[rstest::rstest]
+    #[case::template_dependency(true, StatusCode::SERVICE_UNAVAILABLE)]
+    #[case::unmarked_aborted(false, StatusCode::INTERNAL_SERVER_ERROR)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn adoption_maps_template_policy_dependency_aborted_to_service_unavailable(
+        #[case] template_dependency: bool,
+        #[case] expected_status: StatusCode,
+    ) -> TestResult {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let inputs = PooledInputs::new();
+        let status = tonic::Status::aborted("template goaway default changed");
+        let status = if template_dependency {
+            pplx_space_sbx_mgr_client::template_policy_dependency_status(status)
+        } else {
+            status
+        };
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::Status(status),
+        )))
+        .await?;
+        let mut substrate = substrate_without_store(worker.port);
+        emit_policy_refs(&mut substrate);
+
+        let error = prepare(&substrate, &inputs, false)
+            .await
+            .expect_err("an aborted SetNetworkPolicy must fail the adoption");
+
+        assert_eq!(error.status(), expected_status, "{error:?}");
+        assert!(worker.received(SET_AUTO_LIFECYCLE).is_empty());
+        assert!(worker.received(WAKE).is_empty());
+        if template_dependency {
+            assert!(
+                !error.to_string().to_ascii_lowercase().contains("goaway"),
+                "fixed-text 503 must not echo template text: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    /// When a skipped update reports a newer node override (e.g. g4 allow)
+    /// while Postgres has already moved to a still-newer policy (g5 deny),
+    /// adoption reloads Postgres and resyncs g5 before Wake.
+    #[tokio::test(flavor = "current_thread")]
+    async fn adoption_resyncs_when_store_moves_past_a_skipped_newer_override() -> TestResult {
+        use pplx_space_net_common::proto::NetworkPolicyApplyDecision::{Apply, Skip};
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let inputs = PooledInputs::new();
+        let sandbox = inputs.claim.sandbox_id.to_string();
+        let node_g4 = NetworkPolicyV1::allow_all();
+        let store_g5 = NetworkPolicyV1::deny_all();
+        let g4_ref = policy_ref(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            &sandbox,
+            4,
+            &node_g4,
+        );
+        let g5_ref = policy_ref(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            &sandbox,
+            5,
+            &store_g5,
+        );
+
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::Sequence(
+                vec![
+                    ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                        effective_policy: Some((&node_g4).into()),
+                        inherited: false,
+                        effective_generation: 4,
+                        apply_decision: Skip as i32,
+                        authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                        applied_policy_ref: g4_ref,
+                        ..Default::default()
+                    }),
+                    ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                        effective_policy: Some((&store_g5).into()),
+                        inherited: false,
+                        effective_generation: 5,
+                        apply_decision: Apply as i32,
+                        authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                        applied_policy_ref: g5_ref.clone(),
+                        ..Default::default()
+                    }),
+                ]
+                .into(),
+            ),
+        )))
+        .await?;
+
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
+        insert_claimed_pool_execution(&db.pool, &inputs.claim, None).await?;
+        sqlx::query(
+            "UPDATE sandboxes
+             SET network_policy_override_json = $1, network_policy_generation = 5
+             WHERE id = $2",
+        )
+        .bind(serde_json::to_value(&store_g5)?)
+        .bind(inputs.claim.sandbox_id)
+        .execute(&db.pool)
+        .await?;
+        let mut substrate = substrate_with_claimed_pod_store(&db.pool, worker.port);
+        emit_policy_refs(&mut substrate);
+
+        let outcome = prepare(&substrate, &inputs, false).await;
+
+        assert_adopted(&outcome, &worker);
+        let wake = worker.first_call(WAKE).expect("adoption must Wake");
+        let policy_positions = worker.call_positions(SET_NETWORK_POLICY);
+        assert_eq!(
+            policy_positions.len(),
+            2,
+            "adoption must resync authoritative g5 policy before Wake"
+        );
+        assert!(
+            policy_positions.iter().all(|&pos| pos < wake),
+            "every {SET_NETWORK_POLICY} call ({policy_positions:?}) must precede {WAKE} ({wake})"
+        );
+        let calls = worker.received(SET_NETWORK_POLICY);
+        let resync = sbx::SetNetworkPolicyRequest::decode(calls[1].clone())?;
+        assert_eq!(resync.policy_generation, 5);
+        assert!(!resync.inherit_template);
+        assert_eq!(resync.expected_policy_ref, g5_ref);
+        assert_eq!(
+            resync
+                .policy
+                .as_ref()
+                .map(NetworkPolicyV1::try_from)
+                .transpose()?,
+            Some(store_g5)
+        );
+        Ok(())
+    }
+
+    /// Invalid stored network policy JSON during authoritative resync returns a
+    /// fixed-text 503 and rolls back before Wake.
+    #[tokio::test(flavor = "current_thread")]
+    async fn adoption_returns_fixed_text_503_on_invalid_stored_policy_json() -> TestResult {
+        use pplx_space_net_common::proto::NetworkPolicyApplyDecision::Skip;
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let inputs = PooledInputs::new();
+        let sandbox = inputs.claim.sandbox_id.to_string();
+        let node_g4 = NetworkPolicyV1::allow_all();
+        let g4_ref = policy_ref(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            &sandbox,
+            4,
+            &node_g4,
+        );
+
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: Some((&node_g4).into()),
+                effective_generation: 4,
+                apply_decision: Skip as i32,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                applied_policy_ref: g4_ref,
+                ..Default::default()
+            }),
+        )))
+        .await?;
+
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
+        insert_claimed_pool_execution(&db.pool, &inputs.claim, None).await?;
+        sqlx::query(
+            "UPDATE sandboxes
+             SET network_policy_override_json = $1, network_policy_generation = 5
+             WHERE id = $2",
+        )
+        .bind(serde_json::json!({"version": "invalid"}))
+        .bind(inputs.claim.sandbox_id)
+        .execute(&db.pool)
+        .await?;
+        let mut substrate = substrate_with_claimed_pod_store(&db.pool, worker.port);
+        emit_policy_refs(&mut substrate);
+
+        let outcome = prepare(&substrate, &inputs, false).await;
+
+        assert_rolled_back(&outcome, &worker);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            err.to_string(),
+            "pooled sandbox authoritative network policy could not be decoded; rolling back"
+        );
+        Ok(())
+    }
+
+    /// When a skipped update reports a newer node override, adoption verifies
+    /// the claim's active execution UID in Postgres and rolls back if it no
+    /// longer matches.
+    #[tokio::test(flavor = "current_thread")]
+    async fn adoption_rolls_back_when_claim_uid_changes_before_skipped_override_check() -> TestResult
+    {
+        use pplx_space_net_common::proto::NetworkPolicyApplyDecision::Skip;
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let inputs = PooledInputs::new();
+        let sandbox = inputs.claim.sandbox_id.to_string();
+        let node_g4 = NetworkPolicyV1::allow_all();
+        let g4_ref = policy_ref(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            &sandbox,
+            4,
+            &node_g4,
+        );
+
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: Some((&node_g4).into()),
+                inherited: false,
+                effective_generation: 4,
+                apply_decision: Skip as i32,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                applied_policy_ref: g4_ref,
+                ..Default::default()
+            }),
+        )))
+        .await?;
+
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
+        insert_claimed_pool_execution(&db.pool, &inputs.claim, None).await?;
+        sqlx::query(
+            "UPDATE sandboxes
+             SET network_policy_override_json = $1, network_policy_generation = 4
+             WHERE id = $2",
+        )
+        .bind(serde_json::to_value(&node_g4)?)
+        .bind(inputs.claim.sandbox_id)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE sandbox_k8s_executions
+             SET pod_uid = 'different-pod-uid'
+             WHERE sandbox_id = $1 AND active",
+        )
+        .bind(inputs.claim.sandbox_id)
+        .execute(&db.pool)
+        .await?;
+        let mut substrate = substrate_with_claimed_pod_store(&db.pool, worker.port);
+        emit_policy_refs(&mut substrate);
+
+        let outcome = prepare(&substrate, &inputs, false).await;
+
+        assert_rolled_back(&outcome, &worker);
+        Ok(())
+    }
+
+    /// When a skipped update reports a newer node override that disagrees with
+    /// Postgres at the same generation, adoption rolls back instead of waking.
+    #[tokio::test(flavor = "current_thread")]
+    async fn adoption_rolls_back_when_store_disagrees_with_skipped_override() -> TestResult {
+        use pplx_space_net_common::proto::NetworkPolicyApplyDecision::Skip;
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let inputs = PooledInputs::new();
+        let sandbox = inputs.claim.sandbox_id.to_string();
+        let node_g4 = NetworkPolicyV1::allow_all();
+        let store_g4 = NetworkPolicyV1::deny_all();
+        let g4_ref = policy_ref(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            &sandbox,
+            4,
+            &node_g4,
+        );
+
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: Some((&node_g4).into()),
+                inherited: false,
+                effective_generation: 4,
+                apply_decision: Skip as i32,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                applied_policy_ref: g4_ref,
+                ..Default::default()
+            }),
+        )))
+        .await?;
+
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
+        insert_claimed_pool_execution(&db.pool, &inputs.claim, None).await?;
+        sqlx::query(
+            "UPDATE sandboxes
+             SET network_policy_override_json = $1, network_policy_generation = 4
+             WHERE id = $2",
+        )
+        .bind(serde_json::to_value(&store_g4)?)
+        .bind(inputs.claim.sandbox_id)
+        .execute(&db.pool)
+        .await?;
+        let mut substrate = substrate_with_claimed_pod_store(&db.pool, worker.port);
+        emit_policy_refs(&mut substrate);
+
+        let outcome = prepare(&substrate, &inputs, false).await;
+
+        assert_rolled_back(&outcome, &worker);
         Ok(())
     }
 }
