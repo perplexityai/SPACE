@@ -327,8 +327,13 @@ async fn reaped_the_dropped() {
 }
 
 /// Builds in a new process: `program args.. merge-layers`, which is to call
-/// [`confine_helper`] before it reads the request. It starts with `env` and
-/// nothing else of this process's environment. Its stderr goes to the log.
+/// [`confine_helper`] before it reads the request. Nothing of this process's
+/// environment is passed on. The variables of the new one are set in this
+/// order, a later one over an earlier one of the same name:
+/// `TOKIO_WORKER_THREADS=2`; `env`; the pace variables, if
+/// [`HelperProcess::with_pace`] was used; and `PPLX_MERGE_HELPER_DIRECTORY`,
+/// `PPLX_MERGE_HELPER_DATA_LIMIT` and `PPLX_MERGE_HELPER_PARENT`. Its stderr
+/// goes to the log.
 /// Dropping the future, or [`end_helper`], kills it and reaps it. A build
 /// that comes to start a helper while one of a dropped future is not reaped
 /// waits for that; a start that is already past this wait is not held. The path
