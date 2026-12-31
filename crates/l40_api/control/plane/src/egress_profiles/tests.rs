@@ -193,7 +193,10 @@ fn from_env_rejects_two_label_wildcard_profile_when_flag_is_off() {
     let raw = r#"{"relay":{"allow":[{"wildcard_domain":"*.*.relay.example.test","ports":"443"}]}}"#;
     if !pplx_space_test_env::enter_test_process(&[
         (ENV_VAR, Some(std::ffi::OsStr::new(raw))),
-        (crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV, None),
+        (
+            crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+            None,
+        ),
     ]) {
         return;
     }

@@ -619,7 +619,8 @@ async fn native_fork_rejects_two_label_wildcard_when_flag_is_off() -> TestDbResu
     let db = pg_test_db().await?;
     let source_id = seed_sandbox(&db.pool, suspending_policy()).await?;
     let app = app(&db.pool).await?;
-    let policy = serde_json::to_value(crate::test_support::policy_with_two_label_wildcard_domain())?;
+    let policy =
+        serde_json::to_value(crate::test_support::policy_with_two_label_wildcard_domain())?;
 
     let (status, body) = post_fork(
         &app,
@@ -667,5 +668,94 @@ async fn native_fork_accepts_two_label_wildcard_when_flag_is_on() -> TestDbResul
     .expect("fork payload stored");
     let decoded = decode_fork_payload(raw_payload)?;
     assert_eq!(decoded.requested_network_policy(), Some(&policy));
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_fork_replays_recorded_two_label_wildcard_when_flag_is_off() -> TestDbResult<()> {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        None,
+    )]) {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let source_id = seed_sandbox(&db.pool, suspending_policy()).await?;
+    let app = app(&db.pool).await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let actor_user_id = UserId::from_uuid(SEED_USER_ID);
+    let policy = crate::test_support::policy_with_two_label_wildcard_domain();
+    let key = pplx_space_public_api::IdempotencyKey::parse("native-fork-two-label-replay")?;
+    let fork_request = crate::fork_operations::ForkRequest::from_wire(None, None)
+        .expect("default fork request")
+        .with_network_policy(Some(policy.clone()));
+    let empty_profiles = pplx_space_net_egress_profiles::EgressProfileSelection::default();
+    let store = PublicOperationStore::new(pplx_space_postgres_pool::Db::from(db.pool.clone()));
+    let admission = crate::fork_operations::begin_native_fork_operation_admission(
+        &store,
+        org_id,
+        source_id,
+        &fork_request,
+        None,
+        &key,
+        &empty_profiles,
+        None,
+    )
+    .await?;
+    let (created, expected_child_id) = crate::fork_operations::admit_locked_native_fork_operation(
+        admission,
+        crate::fork_operations::AdmitNativeForkOperation {
+            org_id,
+            actor_user_id: Some(actor_user_id),
+            source_sandbox_id: source_id,
+            request: fork_request,
+            hard_deadline: std::time::Duration::from_secs(60),
+            federated_owner: None,
+            federated_service_grant: None,
+            idempotency_key: &key,
+            egress_profile_additions: &empty_profiles,
+            tenant_id: None,
+        },
+    )
+    .await?;
+    let recorded_op_id = match created {
+        crate::public_operations::CreatePublicOperationResult::Created(op_id) => op_id,
+        other => panic!("expected recorded fork operation, got {other:?}"),
+    };
+
+    let policy_json = serde_json::to_value(&policy)?;
+    let (status, replay_body) = post_fork(
+        &app,
+        source_id,
+        Some("native-fork-two-label-replay"),
+        Some(json!({"network_policy": policy_json})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay_body}");
+    let replay: SandboxOperationResponse = serde_json::from_value(replay_body)?;
+    assert_eq!(replay.operation_id, recorded_op_id);
+    assert_eq!(replay.sandbox_id, PublicSandboxId::from(expected_child_id));
+
+    let (status, conflict_body) = post_fork(
+        &app,
+        source_id,
+        Some("native-fork-two-label-replay"),
+        Some(json!({"idle_timeout": "10m", "network_policy": policy_json})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict_body}");
+
+    let (status, refused_body) = post_fork(
+        &app,
+        source_id,
+        Some("native-fork-two-label-new-key"),
+        Some(json!({"network_policy": policy_json})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused_body}");
+    assert_eq!(
+        refused_body["message"],
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
     Ok(())
 }

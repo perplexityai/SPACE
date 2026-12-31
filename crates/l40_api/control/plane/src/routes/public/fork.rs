@@ -106,10 +106,6 @@ pub(super) async fn fork_sandbox(
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
     if let Some(policy) = &wire_request.network_policy {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
-        crate::controllers::ensure_two_label_wildcard_domains_allowed(
-            policy,
-            PublicApiError::bad_request,
-        )?;
     }
     let request = ForkRequest::from_wire(idle_timeout_secs, None)
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?
@@ -163,11 +159,18 @@ pub(super) async fn fork_sandbox(
     }
 
     // Checked after the replay probe so an exact retry still returns its
-    // recorded operation after an operator removes a profile.
+    // recorded operation after an operator removes a profile or turns the
+    // two-label wildcard switch off.
     state
         .sandbox_controller
         .ensure_egress_profiles_configured(&egress_profile_additions)
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
+    if let Some(policy) = request.network_policy() {
+        crate::controllers::ensure_two_label_wildcard_domains_allowed(
+            policy,
+            PublicApiError::bad_request,
+        )?;
+    }
 
     let availability = ForkAvailabilityConfig::from_env().map_err(|error| {
         tracing::warn!(%error, "native sandbox fork route is unavailable");

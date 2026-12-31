@@ -3516,58 +3516,315 @@ async fn native_update_rejects_egress_forward_rules() {
 }
 
 #[tokio::test]
-async fn native_create_and_update_reject_two_label_wildcard_when_flag_is_off() {
-    if !pplx_space_test_env::enter_test_process(&[(
-        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
-        None,
-    )]) {
-        return;
-    }
-    let policy = crate::test_support::policy_with_two_label_wildcard_domain();
+async fn native_create_and_update_accept_two_label_wildcard_when_flag_is_on() -> TestDbResult<()> {
+    Box::pin(async {
+        if !pplx_space_test_env::enter_test_process(&[(
+            crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+            Some(std::ffi::OsStr::new("true")),
+        )]) {
+            return Ok(());
+        }
+        let db = pg_test_db().await?;
+        let state = AppState::from_pool(db.pool.clone()).await?;
+        let node_id = register_direct_node(&db.pool).await?;
+        let sandbox_id = PublicSandboxId::from(
+            SandboxSeed::new("space")
+                .insert_started(&db.pool, node_id, true)
+                .await?,
+        );
+        let org_id = OrgId::from_uuid(SEED_ORG_ID);
+        let actor_id = UserId::from_uuid(SEED_USER_ID);
+        let policy = crate::test_support::policy_with_two_label_wildcard_domain();
 
-    let mut create = create_request_with_auto_lifecycle(None);
-    create.network_policy = Some(policy.clone());
-    let (status, envelope) =
-        error_envelope(prepare_native_create_request(create).unwrap_err()).await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(
-        envelope.message,
-        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
-    );
+        let mut create = create_request_with_auto_lifecycle(None);
+        create.network_policy = Some(policy.clone());
+        let create_key = IdempotencyKey::parse("two-label-create-flag-on")?;
+        create_native_sandbox_operation(
+            &state.pool,
+            org_id,
+            actor_id,
+            &create_key,
+            create,
+            None,
+            pplx_space_tenant::Tenant::Unset,
+            None,
+            None,
+            None,
+            state.sandbox_resource_limits,
+        )
+        .await
+        .expect("create should accept *.*. when flag is on");
 
-    let update = UpdateSandboxRequest {
-        metadata: None,
-        resources: None,
-        network_policy: Some(pplx_space_public_api::SandboxNetworkPolicyPatch::Set { policy }),
-        auto_lifecycle: None,
-    };
-    let (status, envelope) = error_envelope(validate_update_request(&update).unwrap_err()).await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(
-        envelope.message,
-        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
-    );
+        let org = pplx_space_accounts_store::organizations::get_organization(&state.pool, org_id)
+            .await?
+            .expect("seed org");
+        let actor = pplx_space_accounts_store::users::get_user(&state.pool, actor_id)
+            .await?
+            .expect("seed user");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            IDEMPOTENCY_KEY_HEADER,
+            "two-label-update-flag-on".parse().unwrap(),
+        );
+        let (status, _) = update_sandbox(
+            State(state),
+            Extension(AuthOrg(org)),
+            Extension(AuthUser(actor)),
+            headers,
+            Path(sandbox_id.to_string()),
+            pplx_space_public_api_http::PublicJson(UpdateSandboxRequest {
+                metadata: None,
+                resources: None,
+                network_policy: Some(pplx_space_public_api::SandboxNetworkPolicyPatch::Set {
+                    policy,
+                }),
+                auto_lifecycle: None,
+            }),
+        )
+        .await
+        .expect("update should accept *.*. when flag is on");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        Ok(())
+    })
+    .await
 }
 
-#[test]
-fn native_create_and_update_accept_two_label_wildcard_when_flag_is_on() {
-    if !pplx_space_test_env::enter_test_process(&[(
-        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
-        Some(std::ffi::OsStr::new("true")),
-    )]) {
-        return;
-    }
-    let policy = crate::test_support::policy_with_two_label_wildcard_domain();
+#[tokio::test]
+async fn native_create_and_update_replay_recorded_two_label_wildcard_when_flag_is_off()
+-> TestDbResult<()> {
+    Box::pin(async {
+        if !pplx_space_test_env::enter_test_process(&[(
+            crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+            None,
+        )]) {
+            return Ok(());
+        }
+        use pplx_space_public_api::PublicErrorCode;
 
-    let mut create = create_request_with_auto_lifecycle(None);
-    create.network_policy = Some(policy.clone());
-    prepare_native_create_request(create).expect("create should accept *.*. when flag is on");
+        let db = pg_test_db().await?;
+        let state = AppState::from_pool(db.pool.clone()).await?;
+        let node_id = register_direct_node(&db.pool).await?;
+        let sandbox_id = PublicSandboxId::from(
+            SandboxSeed::new("space")
+                .insert_started(&db.pool, node_id, true)
+                .await?,
+        );
+        let org_id = OrgId::from_uuid(SEED_ORG_ID);
+        let actor_id = UserId::from_uuid(SEED_USER_ID);
+        let store = PublicOperationStore::new(state.pool.clone());
+        let policy = crate::test_support::policy_with_two_label_wildcard_domain();
 
-    let update = UpdateSandboxRequest {
-        metadata: None,
-        resources: None,
-        network_policy: Some(pplx_space_public_api::SandboxNetworkPolicyPatch::Set { policy }),
-        auto_lifecycle: None,
-    };
-    validate_update_request(&update).expect("update should accept *.*. when flag is on");
+        let mut create_req = create_request_with_auto_lifecycle(None);
+        create_req.network_policy = Some(policy.clone());
+        let create_fp = request_fingerprint(&create_req).expect("create fingerprint");
+        let create_target = PublicSandboxId::from(SandboxId::new());
+        let create_target_str = create_target.to_string();
+        let create_key = IdempotencyKey::parse("two-label-create-replay")?;
+        let recorded_create = match store
+            .create_operation(CreatePublicOperation {
+                org_id,
+                actor_user_id: Some(actor_id),
+                api_product: ApiProduct::Native,
+                kind: OperationKind::CreateSandbox,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some(&create_target_str),
+                payload_json: serde_json::json!({}),
+                idempotency: Some(CreatePublicOperationIdempotency {
+                    method: HttpOperationMethod::Post,
+                    path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
+                    key: &create_key,
+                    request_fingerprint: &create_fp,
+                }),
+                traceparent: None,
+            })
+            .await?
+        {
+            CreatePublicOperationResult::Created(op_id) => op_id,
+            other => panic!("expected recorded create op, got {other:?}"),
+        };
+
+        let update_req = UpdateSandboxRequest {
+            metadata: None,
+            resources: None,
+            network_policy: Some(pplx_space_public_api::SandboxNetworkPolicyPatch::Set {
+                policy: policy.clone(),
+            }),
+            auto_lifecycle: None,
+        };
+        let update_fp = update_request_fingerprint(sandbox_id, &update_req).expect("update fp");
+        let sandbox_id_str = sandbox_id.to_string();
+        let update_key = IdempotencyKey::parse("two-label-update-replay")?;
+        let recorded_update = match store
+            .create_operation(CreatePublicOperation {
+                org_id,
+                actor_user_id: Some(actor_id),
+                api_product: ApiProduct::Native,
+                kind: OperationKind::UpdateSandbox,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some(&sandbox_id_str),
+                payload_json: serde_json::json!({}),
+                idempotency: Some(CreatePublicOperationIdempotency {
+                    method: HttpOperationMethod::Patch,
+                    path_template: OperationPathTemplate::new(UPDATE_SANDBOX_PATH_TEMPLATE),
+                    key: &update_key,
+                    request_fingerprint: &update_fp,
+                }),
+                traceparent: None,
+            })
+            .await?
+        {
+            CreatePublicOperationResult::Created(op_id) => op_id,
+            other => panic!("expected recorded update op, got {other:?}"),
+        };
+
+        // Exact retry of recorded create replays the recorded operation even with flag off.
+        let create_replay = create_native_sandbox_operation(
+            &state.pool,
+            org_id,
+            actor_id,
+            &create_key,
+            create_req.clone(),
+            None,
+            pplx_space_tenant::Tenant::Unset,
+            None,
+            None,
+            None,
+            state.sandbox_resource_limits,
+        )
+        .await
+        .expect("recorded create should replay when flag is off");
+        assert_eq!(create_replay.operation_id, recorded_create);
+        assert_eq!(create_replay.sandbox_id, create_target);
+
+        // Same key with a different body still returns 409 conflict.
+        let mut conflicting_create = create_req.clone();
+        conflicting_create.resources = Some(memory_resources(1024));
+        let (status, envelope) = error_envelope(
+            create_native_sandbox_operation(
+                &state.pool,
+                org_id,
+                actor_id,
+                &create_key,
+                conflicting_create,
+                None,
+                pplx_space_tenant::Tenant::Unset,
+                None,
+                None,
+                None,
+                state.sandbox_resource_limits,
+            )
+            .await
+            .unwrap_err(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(envelope.code, PublicErrorCode::IdempotencyConflict);
+
+        // New create key is refused with 400 and records no operation.
+        let new_create_key = IdempotencyKey::parse("two-label-create-new")?;
+        let (status, envelope) = error_envelope(
+            create_native_sandbox_operation(
+                &state.pool,
+                org_id,
+                actor_id,
+                &new_create_key,
+                create_req,
+                None,
+                pplx_space_tenant::Tenant::Unset,
+                None,
+                None,
+                None,
+                state.sandbox_resource_limits,
+            )
+            .await
+            .unwrap_err(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            envelope.message,
+            crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+        );
+
+        let org = pplx_space_accounts_store::organizations::get_organization(&state.pool, org_id)
+            .await?
+            .expect("seed org");
+        let actor = pplx_space_accounts_store::users::get_user(&state.pool, actor_id)
+            .await?
+            .expect("seed user");
+        let call_update = |key: &str, req: UpdateSandboxRequest| {
+            let state = state.clone();
+            let org = org.clone();
+            let actor = actor.clone();
+            let mut headers = HeaderMap::new();
+            headers.insert(IDEMPOTENCY_KEY_HEADER, key.parse().unwrap());
+            async move {
+                update_sandbox(
+                    State(state),
+                    Extension(AuthOrg(org)),
+                    Extension(AuthUser(actor)),
+                    headers,
+                    Path(sandbox_id.to_string()),
+                    pplx_space_public_api_http::PublicJson(req),
+                )
+                .await
+            }
+        };
+
+        // Exact retry of recorded update replays the recorded operation even with flag off.
+        let (status, Json(update_replay)) =
+            call_update("two-label-update-replay", update_req.clone())
+                .await
+                .expect("recorded update should replay when flag is off");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(update_replay.operation_id, recorded_update);
+        assert_eq!(update_replay.sandbox_id, sandbox_id);
+
+        // Same key with a different body still returns 409 conflict.
+        let conflicting_update = UpdateSandboxRequest {
+            resources: Some(memory_resources(1024)),
+            ..update_req.clone()
+        };
+        let (status, envelope) = error_envelope(
+            call_update("two-label-update-replay", conflicting_update)
+                .await
+                .unwrap_err(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(envelope.code, PublicErrorCode::IdempotencyConflict);
+
+        // New update key is refused with 400 and records no operation.
+        let (status, envelope) = error_envelope(
+            call_update("two-label-update-new", update_req)
+                .await
+                .unwrap_err(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            envelope.message,
+            crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+        );
+
+        let recorded = operations::list_admin(
+            &db.pool,
+            operations::AdminOperationFilter {
+                org_id: Some(org_id),
+                state: None,
+                kind: None,
+                target_type: None,
+                target_ids: None,
+                limit: i64::MAX,
+            },
+        )
+        .await?;
+        assert_eq!(
+            recorded.len(),
+            2,
+            "refused new requests must not record operations"
+        );
+        Ok(())
+    })
+    .await
 }
