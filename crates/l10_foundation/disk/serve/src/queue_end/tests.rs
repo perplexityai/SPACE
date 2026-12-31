@@ -2,13 +2,14 @@ use std::future::poll_fn;
 use std::io::{Read as _, Write as _};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, watch};
 use tokio::task::coop;
 
-use super::{Deadline, EndedQueue, QueueEnds, STOP_LIMIT, ServingDevice, exit_on_panic};
+use super::{Deadline, ENDING, EndedQueue, QueueEnds, STOP_LIMIT, ServingDevice, exit_on_panic};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -401,6 +402,52 @@ fn a_caught_panic_before_a_device_serves_ends_nothing() {
     let (device, _ends) = two_queues();
     panic_on_another_thread();
     drop(run(serving(device)));
+}
+
+/// Returns once a panic on another thread has begun to end the process. Its
+/// line is then still being written, for the whole limit of the report.
+fn panic_and_hold_its_report() {
+    hold_stderr();
+    std::thread::spawn(|| panic!("{QUEUE_PANIC}"));
+    while !ENDING.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+}
+
+/// `start` and `resume` both return through `start_with`.
+#[test]
+fn a_start_that_ends_while_a_panic_is_reported_does_not_return() {
+    if !is_child() {
+        let (code, stderr) =
+            in_child("a_start_that_ends_while_a_panic_is_reported_does_not_return");
+        assert_eq!(code, Some(75), "{stderr}");
+        return;
+    }
+    let (device, _ends) = two_queues();
+    let start = async |_: &mut TwoQueues| panic_and_hold_its_report();
+    let _serving = run(ServingDevice::start_with(device, start));
+    // The caller reports success as soon as the start returns.
+    // SAFETY: `_exit` takes any status and does not return.
+    unsafe { libc::_exit(0) }
+}
+
+#[test]
+fn a_hand_over_for_the_stop_while_a_panic_is_reported_does_not_return() {
+    if !is_child() {
+        let (code, stderr) =
+            in_child("a_hand_over_for_the_stop_while_a_panic_is_reported_does_not_return");
+        assert_eq!(code, Some(75), "{stderr}");
+        return;
+    }
+    let (device, _ends) = two_queues();
+    let _device = run(async {
+        let device = serving(device).await;
+        panic_and_hold_its_report();
+        device.into_stopping().await
+    });
+    // The caller goes on as soon as it has the device.
+    // SAFETY: `_exit` takes any status and does not return.
+    unsafe { libc::_exit(0) }
 }
 
 #[test]

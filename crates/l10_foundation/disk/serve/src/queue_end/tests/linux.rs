@@ -10,9 +10,7 @@ use pplx_space_ublk_transport::{
 };
 use tokio::sync::watch;
 
-use super::super::{
-    AwaitStop, DeviceCall, ENDING, clean_stop, end_process_if_device_stands, wait_within,
-};
+use super::super::{AwaitStop, DeviceCall, clean_stop, end_process_if_device_stands, wait_within};
 use super::*;
 
 /// Two queues that do not end and a delete of the test's choosing.

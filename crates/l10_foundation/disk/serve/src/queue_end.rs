@@ -318,7 +318,8 @@ pub struct ServingDevice<Q: QueueEnds> {
 impl<Q: QueueEnds> ServingDevice<Q> {
     /// Runs `start`, which starts the queues of `device`. The panic hook is set
     /// and the failures are subscribed to before it, and a failure that was
-    /// told by its end ends the process.
+    /// told by its end ends the process. It does not return once the process is
+    /// ending.
     #[cfg_attr(
         not(any(target_os = "linux", test)),
         expect(dead_code, reason = "a ublk device exists only on Linux")
@@ -344,10 +345,15 @@ impl<Q: QueueEnds> ServingDevice<Q> {
         &self.device
     }
 
+    /// Ends the process for a failure that was told. Also does not return when
+    /// the process is already ending: a return would let the caller report a
+    /// success.
     fn end_process_if_failed(&self) {
-        let told = self.failures.borrow();
-        if let Some(failure) = told.as_ref() {
+        if let Some(failure) = self.failures.borrow().as_ref() {
             end_process(&format!("a queue failed: {failure:?}"));
+        }
+        if ENDING.load(Ordering::SeqCst) {
+            wait_for_the_end();
         }
     }
 
@@ -380,7 +386,8 @@ impl<Q: QueueEnds> ServingDevice<Q> {
 
     /// Gives the device for the stop. A queue that has failed or ended by now
     /// ends the process instead. One that ends between this look and the stop
-    /// of the device is not told apart from the ends that the stop causes.
+    /// of the device is not told apart from the ends that the stop causes. It
+    /// does not return once the process is ending.
     pub async fn into_stopping(mut self) -> Q {
         let ended = {
             // Unconstrained: a task that has used up its share of the runtime
