@@ -41,7 +41,7 @@ use crate::resource_budget::{
 };
 use crate::state::{GatewayNetworkState, PolicyNotReady, TrafficPolicy};
 use crate::stats::ProxyStats;
-use crate::upstream_proxy::UpstreamProxy;
+use crate::upstream_proxy::ResolvedUpstreamProxy;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct FlowKey {
@@ -363,7 +363,7 @@ pub struct UdpProxyConfig {
     pub known_egress_state: KnownEgressState,
     pub reserved_dns: ReservedDnsCore,
     /// When set, public non-DNS UDP is refused because it cannot use the proxy.
-    pub upstream_proxy: Option<UpstreamProxy>,
+    pub upstream_proxy: Option<ResolvedUpstreamProxy>,
     pub shutdown_token: CancellationToken,
 }
 
@@ -387,7 +387,7 @@ struct UdpProxy {
     network_state: GatewayNetworkState,
     known_egress_state: KnownEgressState,
     reserved_dns: ReservedDnsCore,
-    upstream_proxy: Option<UpstreamProxy>,
+    upstream_proxy: Option<ResolvedUpstreamProxy>,
     shutdown_token: CancellationToken,
     reserved_dns_tasks: TaskTracker,
     reserved_dns_task_slots: ResolverSlots,
@@ -676,9 +676,14 @@ impl UdpProxy {
                 policy.as_ref(),
             )
         };
-        let refused_by_upstream_proxy = decision.is_allowed()
-            && reserved.is_none()
-            && UpstreamProxy::refuses_udp(self.upstream_proxy, flow.orig_dst);
+        let refused_by_upstream_proxy = if decision.is_allowed() && reserved.is_none() {
+            match &self.upstream_proxy {
+                Some(proxy) => proxy.refuses_udp_async(flow.orig_dst).await,
+                None => false,
+            }
+        } else {
+            false
+        };
         crate::metrics::udp_datagram(route, decision.is_allowed() && !refused_by_upstream_proxy);
         if refused_by_upstream_proxy {
             debug!(

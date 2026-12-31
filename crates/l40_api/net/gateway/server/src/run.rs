@@ -37,7 +37,7 @@ use crate::resource_budget::MAX_CONTROL_CONNECTIONS;
 use crate::state::{GatewayNetworkState, NetworkStateReason, host_control_policy_loader};
 use crate::stats::ProxyStats;
 use crate::tls_interception::TlsInterception;
-use crate::upstream_proxy::UpstreamProxy;
+use crate::upstream_proxy::{UpstreamProxy, UpstreamProxyResolveError};
 use crate::{TCP_PROXY_PORT, UDP_PROXY_PORT, tcp_proxy, udp_proxy};
 
 /// The service name the gateway reports to telemetry and names its
@@ -119,6 +119,8 @@ fn in_startup(startup: Option<&tracing::Span>, f: impl FnOnce()) {
 /// non-zero exit for the sandbox watchdog to replace it.
 #[derive(Debug, thiserror::Error)]
 pub enum RunNetGatewayError {
+    #[error("failed to initialize upstream proxy: {0}")]
+    UpstreamProxy(#[source] UpstreamProxyResolveError),
     #[error("failed to initialize reserved-DNS resolution: {0}")]
     ReservedDns(#[source] BuildReservedDnsCoreError),
     #[error("failed to bind the net-gateway control socket {}: {source}", path.display())]
@@ -271,14 +273,22 @@ pub async fn run(
         no_identity = config.initial_policy_state == InitialPolicyState::NoIdentity,
         "starting net gateway"
     );
-    let upstream_proxy = config.upstream_proxy;
-    if let Some(proxy) = upstream_proxy {
-        tracing::info!(
-            sandbox_id = %config.sandbox_id,
-            upstream_proxy = %proxy.address(),
-            "public TCP egress uses the upstream proxy"
-        );
-    }
+    let upstream_proxy = match config.upstream_proxy {
+        Some(proxy) => {
+            let resolved = proxy
+                .resolve()
+                .await
+                .map_err(RunNetGatewayError::UpstreamProxy)?;
+            tracing::info!(
+                sandbox_id = %config.sandbox_id,
+                upstream_proxy = %resolved.configured_target(),
+                resolved_addresses = ?resolved.addresses(),
+                "public TCP egress uses the upstream proxy"
+            );
+            Some(resolved)
+        }
+        None => None,
+    };
 
     let stats = Arc::new(ProxyStats::new());
     let reserved_dns = ReservedDnsCore::new(crate::egress::allows_dns_query)
@@ -389,6 +399,7 @@ pub async fn run(
     let tcp_debug_state = debug_state.clone();
     let tcp_known_egress_state = known_egress_state.clone();
     let tcp_shutdown_token = proxy_shutdown_token.child_token();
+    let tcp_upstream_proxy = upstream_proxy.clone();
     let mut tcp_task = tokio::spawn(async move {
         let result = tcp_proxy::run(tcp_proxy::TcpProxyConfig {
             sandbox_id,
@@ -399,7 +410,7 @@ pub async fn run(
             reserved_dns: tcp_reserved_dns,
             known_egress_state: tcp_known_egress_state,
             debug_state: tcp_debug_state,
-            upstream_proxy,
+            upstream_proxy: tcp_upstream_proxy,
             shutdown_token: tcp_shutdown_token,
         })
         .await;

@@ -1037,7 +1037,7 @@ async fn an_admitted_flow_to_a_global_address_goes_through_the_upstream_proxy() 
         reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
-        upstream_proxy: Some(crate::upstream_proxy::UpstreamProxy::for_test(
+        upstream_proxy: Some(crate::upstream_proxy::ResolvedUpstreamProxy::for_test(
             proxy_address,
         )),
         shutdown_token: CancellationToken::new(),

@@ -62,7 +62,7 @@ impl TcpProxy {
                 let upstream_lease = lease.clone();
                 let wire_read = accounting.read.clone();
                 let wire_written = accounting.written.clone();
-                let dialer = self.dialer;
+                let dialer = self.dialer.clone();
                 let connect = move |guest_protocol| async move {
                     let origin = async {
                         Ok(MeteredIo {
