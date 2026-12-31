@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs the advisory lint over the workspace. Exits non-zero on a finding.
 #
-# Needs on PATH: protoc, curl, and
+# Needs the protobuf well-known type includes (Debian: libprotobuf-dev), and on
+# PATH: protoc, curl, and
 #   cargo install --locked cargo-dylint@6.8.0 dylint-link@6.8.0
 # and, from this directory, `rustup toolchain install` for the pinned nightly.
 set -euo pipefail

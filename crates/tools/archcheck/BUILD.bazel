@@ -1,3 +1,4 @@
+load("@rules_rust//rust:defs.bzl", "rust_clippy", "rustfmt_test")
 load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library", "space_rust_path_test", "space_rust_test")
 
 space_rust_library(
@@ -96,6 +97,8 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
     },
+    # The must-finish tests run `cargo metadata` on temporary workspaces.
+    path_tools = ["//bazel/system_tools:rust"],
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
     },
@@ -111,6 +114,20 @@ space_rust_test(
         "@crates//:thiserror-2.0.20",
         "@crates//:toml-1.1.6+spec-1.1.0",
     ],
+)
+
+# `path_tools` makes the test binary manual, which wildcard builds skip.
+# Keep Clippy and rustfmt on the unit test sources.
+rust_clippy(
+    name = "unit_test_clippy",
+    testonly = True,
+    deps = [":_unit_test_raw"],
+)
+
+rustfmt_test(
+    name = "unit_test_rustfmt",
+    tags = ["rust-format"],
+    targets = [":_unit_test_raw"],
 )
 
 space_rust_binary(
