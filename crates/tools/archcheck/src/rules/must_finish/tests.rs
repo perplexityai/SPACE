@@ -497,3 +497,29 @@ fn only_test_code_may_drop_a_future_and_only_with_an_entry() {
         ]
     );
 }
+
+#[test]
+fn the_drops_a_test_makes_on_purpose_cannot_grow_either() {
+    let source = format!(
+        "{STOP}#[cfg(test)]\nmod tests {{\n    #[test]\n    fn dropped() {{ drop(stop()); }}\n}}\n"
+    );
+    let list = "[[allow_caller]]\nfile = \"a/src/lib.rs\"\nfunction = \"tests::dropped\"\n\
+                callee = \"stop\"\nreason = \"the test drops it\"\n";
+    let dir = workspace(&source, &[("must-finish-allowlist.toml", list)]);
+    let mut ctx = load(&dir);
+    let base = |table: &str| {
+        let written = workspace("", &[("base.toml", table)]);
+        BaseArchitecture::load(&written.path().join("base.toml")).expect("base architecture")
+    };
+    ctx.base_architecture = base(TABLE);
+    // An entry the base branch lacks fails.
+    ctx.base_allowlist = Some(Allowlist::default());
+    assert_eq!(found(&ctx), ["no_new_entries tests::dropped"]);
+    // An entry the base branch has passes.
+    ctx.base_allowlist = Some(ctx.allowlist.clone());
+    assert_eq!(found(&ctx), Vec::<String>::new());
+    // The change that brings the rule seeds the list.
+    ctx.base_allowlist = Some(Allowlist::default());
+    ctx.base_architecture = base(&TABLE.replace("caller_drops", "unknown"));
+    assert_eq!(found(&ctx), Vec::<String>::new());
+}

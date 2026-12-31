@@ -20,6 +20,9 @@ pub struct Allowlist {
     pub unfinished_caller: Vec<UnfinishedCaller>,
 }
 
+/// The file, the function a call is in, and what it calls.
+pub(super) type CallerKey = (String, String, String);
+
 /// One call whose future could be dropped before the rule existed. Like
 /// `allow`, this part only shrinks.
 #[derive(Debug, Clone, Deserialize)]
@@ -37,7 +40,7 @@ pub struct UnfinishedCaller {
 }
 
 impl UnfinishedCaller {
-    pub(super) fn key(&self) -> (String, String, String) {
+    pub(super) fn key(&self) -> CallerKey {
         (
             self.file.clone(),
             self.function.clone(),
@@ -46,7 +49,8 @@ impl UnfinishedCaller {
     }
 }
 
-/// One place where test code drops such a future on purpose.
+/// One place where test code drops such a future on purpose. This part only
+/// shrinks too.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallerEntry {
@@ -57,6 +61,16 @@ pub struct CallerEntry {
     pub callee: String,
     /// Why the test drops it.
     pub reason: String,
+}
+
+impl CallerEntry {
+    pub(super) fn key(&self) -> CallerKey {
+        (
+            self.file.clone(),
+            self.function.clone(),
+            self.callee.clone(),
+        )
+    }
 }
 
 /// One call. `file` and `function` name it; the rest is a record.

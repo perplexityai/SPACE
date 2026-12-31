@@ -1194,7 +1194,8 @@ named by `file`, `function` and `callee`.
 - `[[unfinished_caller]]`: the calls from before the rule, with `line`,
   `owner` and `fix_by`. It only shrinks, as `[[allow]]` does.
 - `[[allow_caller]]`: a drop that a test makes on purpose, with a `reason`.
-  Production code cannot use it.
+  Production code cannot use it. It only shrinks too: the change that brings
+  the rule seeds it.
 
 The rule has no type information, so it misses calls. It counts a method call
 only when a declaration or a return type says what the receiver is: not one from

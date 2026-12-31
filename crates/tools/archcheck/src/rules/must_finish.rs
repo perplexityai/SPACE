@@ -20,6 +20,7 @@ mod scan;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use allowlist::CallerKey;
 pub use allowlist::{ALLOWLIST_FILE, Allowlist, CallerEntry, Entry, UnfinishedCaller};
 
 use crate::{
@@ -351,7 +352,7 @@ fn check_growth(ctx: &Context, config: &MustFinishConfig, findings: &mut Vec<Fin
     }
 }
 
-/// The listed callers only shrink, once the base branch has the rule.
+/// Both lists of callers only shrink, once the base branch has the rule.
 fn check_caller_growth(
     ctx: &Context,
     config: &MustFinishConfig,
@@ -363,30 +364,56 @@ fn check_caller_growth(
     {
         return;
     }
-    let mut left: BTreeMap<(String, String, String), usize> = BTreeMap::new();
-    for entry in &base.unfinished_caller {
-        *left.entry(entry.key()).or_default() += 1;
+    let unfinished = ctx.allowlist.unfinished_caller.iter();
+    report_new_callers(
+        ctx,
+        config,
+        base.unfinished_caller.iter().map(UnfinishedCaller::key),
+        unfinished.map(|entry| (entry.key(), entry.line)),
+        "await the call instead",
+        findings,
+    );
+    let allowed = ctx.allowlist.allow_caller.iter();
+    report_new_callers(
+        ctx,
+        config,
+        base.allow_caller.iter().map(CallerEntry::key),
+        allowed.map(|entry| (entry.key(), 1)),
+        "a new test awaits the call",
+        findings,
+    );
+}
+
+/// Each entry, given with its line, that the base branch's part lacks. A
+/// renamed file keeps the entries it had under its old path.
+fn report_new_callers(
+    ctx: &Context,
+    config: &MustFinishConfig,
+    base: impl Iterator<Item = CallerKey>,
+    entries: impl Iterator<Item = (CallerKey, usize)>,
+    instead: &str,
+    findings: &mut Vec<Finding>,
+) {
+    let mut left: BTreeMap<CallerKey, usize> = BTreeMap::new();
+    for key in base {
+        *left.entry(key).or_default() += 1;
     }
-    for entry in &ctx.allowlist.unfinished_caller {
-        let mut key = entry.key();
-        if let Some(old) = ctx
+    for ((file, function, callee), line) in entries {
+        let old = ctx
             .renames
             .as_ref()
-            .and_then(|renames| renames.source(&entry.file))
-        {
-            key.0 = old.to_owned();
-        }
+            .and_then(|renames| renames.source(&file));
+        let key = (old.unwrap_or(&file).to_owned(), function.clone(), callee);
         match left.get_mut(&key) {
             Some(count) if *count > 0 => *count -= 1,
             _ => findings.push(finding(
                 config.no_new_entries.mode,
                 NO_NEW_ENTRIES,
-                &entry.file,
-                entry.line,
+                &file,
+                line,
                 format!(
-                    ": {ALLOWLIST_FILE} gains a caller entry for `{}`, which the base branch's \
-                     list does not have. The list only shrinks: await the call instead.",
-                    entry.function
+                    ": {ALLOWLIST_FILE} gains a caller entry for `{function}`, which the base \
+                     branch's list does not have. The list only shrinks: {instead}."
                 ),
             )),
         }
