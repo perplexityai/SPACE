@@ -4,9 +4,9 @@
 
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+use std::task::{Context, RawWaker, RawWakerVTable, Wake, Waker};
 use std::thread;
 use std::time::Duration;
 
@@ -1095,4 +1095,201 @@ fn a_stop_of_the_adapter_does_not_return_while_a_panic_is_reported() {
         stop.await;
         end_with_success();
     });
+}
+
+// A drop at any wait.
+
+const SWEEP: &str = "a_call_dropped_at_any_wait_ends_the_process";
+/// Written by a child just before it drops a call that has not returned.
+const NOT_RETURNED: &str = "the call is dropped before it returned";
+/// Written by a child whose call returned, before the number of the poll.
+const RETURNED: &str = "the call returned at poll ";
+
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Polls `call` at most `polls` times and drops it. `event` gives the one thing
+/// that the call waits for, before each poll after the first.
+fn poll_then_drop<F: Future>(call: F, polls: usize, mut event: impl FnMut()) -> Option<F::Output> {
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut cx = Context::from_waker(&waker);
+    let mut call = std::pin::pin!(call);
+    for poll in 1..=polls {
+        if poll > 1 {
+            event();
+            assert!(woken.0.swap(false, Ordering::SeqCst), "not woken");
+        }
+        if let Poll::Ready(output) = call.as_mut().poll(&mut cx) {
+            writeln!(std::io::stderr(), "{RETURNED}{poll}").expect("say it");
+            return Some(output);
+        }
+    }
+    writeln!(std::io::stderr(), "{NOT_RETURNED}").expect("say it");
+    None
+}
+
+/// The child's part: `call` with `queues`, dropped after `polls` polls. With
+/// `stop`, the device of a call that returned is stopped to the end and not
+/// just dropped.
+fn drop_after(call: &str, queues: u16, polls: usize, stop: bool) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    // The calls are polled by hand, for their limits to have a timer.
+    let _context = runtime.enter();
+    let finish = |serving: Serving, workers: &HeldWorkers| {
+        if stop {
+            runtime.block_on(stop_and_end(serving, workers.take()));
+        }
+    };
+    match call {
+        "start" => {
+            let dead = info(queues, ublk_sys::UBLK_S_DEV_DEAD);
+            let replies = vec![dead.later(), ok().later(), ok().later()];
+            let new = runtime.block_on(added_with(queues, replies));
+            let sent = commands(&new.port);
+            let start = ServingDevice::start(new.device, LONG);
+            match poll_then_drop(start, polls, || drop(new.port.complete())) {
+                Some((serving, _)) => finish(serving, &new.workers),
+                // A start that was never polled has started nothing.
+                None if polls == 0 => assert_eq!(*sent.lock().expect("commands"), []),
+                None => {}
+            }
+        }
+        "resume" => {
+            let quiesced = info(queues, ublk_sys::UBLK_S_DEV_QUIESCED);
+            let replies = vec![quiesced.later(), ok().later()];
+            let old = runtime.block_on(recovered_with(queues, replies));
+            let sent = commands(&old.port);
+            let resume = ServingDevice::resume(old.device, LONG);
+            match poll_then_drop(resume, polls, || drop(old.port.complete())) {
+                Some(serving) => finish(serving, &old.workers),
+                None if polls == 0 => assert_eq!(*sent.lock().expect("commands"), []),
+                None => {}
+            }
+        }
+        // Only `stop` calls it, and never leaves it unpolled. It never waits.
+        "into_stopping" => {
+            let (serving, _port, _reports, _cdev) = runtime.block_on(started(queues));
+            drop(poll_then_drop(serving.into_stopping(), polls, || {}));
+        }
+        "stop" => {
+            let (serving, _port, mut reports, _cdev) = runtime.block_on(started(queues));
+            poll_then_drop(serving.stop(), polls, || {
+                reports = end_first_on_its_thread(std::mem::take(&mut reports), clean());
+            });
+        }
+        other => panic!("no call {other}"),
+    }
+}
+
+/// Runs the child of `call` with `queues`, dropped after `polls` polls.
+fn dropped_child(call: &str, queues: u16, polls: usize, then: &str) -> (Option<i32>, String) {
+    in_child_with(
+        &format!("adapter::{SWEEP}"),
+        &format!("{call} {queues} {polls} {then}"),
+    )
+}
+
+/// The parent's part for one call: the child of each number of polls, from
+/// none to one more than the call takes to return. Gives a line for each child
+/// that did not end as it has to.
+fn sweep(call: &str, queues: u16) -> Vec<String> {
+    let at = |polls: usize, then: &str| dropped_child(call, queues, polls, then);
+    let (_, measured) = at(usize::MAX, "drop");
+    let takes: usize = measured
+        .lines()
+        .find_map(|line| line.strip_prefix(RETURNED))
+        .and_then(|polls| polls.parse().ok())
+        .unwrap_or_else(|| panic!("{call}, {queues} queues, did not return: {measured}"));
+    // The first poll, and one for each thing that the call waits for.
+    let waits = match call {
+        "start" => 3,
+        "resume" => 2,
+        _ => usize::from(queues),
+    };
+    assert!(takes >= 2, "{call} never waited");
+    assert_eq!(takes, waits + 1, "{call}, {queues} queues");
+    eprintln!("{call}, {queues} queues: returns at poll {takes}");
+    let starts = call != "stop";
+    let check = |polls: usize, then: &str| {
+        let returned = polls >= takes;
+        let why = match call {
+            // Only a stop that ran to its end leaves the process free to go.
+            _ if returned && (then == "stop" || !starts) => None,
+            // A start that was never polled has started nothing.
+            _ if starts && polls == 0 => None,
+            _ if starts && !returned => Some("the start of the queues was dropped before its end"),
+            _ if !starts && polls > 0 => Some("the stop was dropped before its end"),
+            _ => Some("the serving device was dropped with no stop asked"),
+        };
+        let code = if why.is_some() { 75 } else { 0 };
+        let want: Vec<String> = why.iter().map(|why| format!("{ENDED}: {why}")).collect();
+        let (got, stderr) = at(polls, then);
+        let lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with(ENDED)).collect();
+        let marker = if returned { RETURNED } else { NOT_RETURNED };
+        // A child that ends inside a poll or a drop has written its marker.
+        let ran = stderr.contains(STARTED) && stderr.contains(marker);
+        (!ran || got != Some(code) || lines != want).then(|| {
+            format!(
+                "{call}, {queues} queues, N={polls}, then {then}: exit {got:?} {lines:?}, \
+                 want exit {code} {want:?}, marker seen: {ran}"
+            )
+        })
+    };
+    thread::scope(|scope| {
+        let check = &check;
+        let mut cases = Vec::new();
+        for polls in 0..=takes + 1 {
+            cases.push(scope.spawn(move || check(polls, "drop")));
+            // The control: after the return, a whole stop ends with success.
+            if starts && polls >= takes {
+                cases.push(scope.spawn(move || check(polls, "stop")));
+            }
+        }
+        cases
+            .into_iter()
+            .filter_map(|case| case.join().expect("a case"))
+            .collect()
+    })
+}
+
+#[test]
+fn a_call_dropped_at_any_wait_ends_the_process() {
+    if let Ok(case) = std::env::var(CHILD) {
+        say_started();
+        let mut words = case.split(' ');
+        let mut word = || words.next().expect("a word of the case");
+        let call = word();
+        let queues = word().parse().expect("queues");
+        let polls = word().parse().expect("polls");
+        return drop_after(call, queues, polls, word() == "stop");
+    }
+    let failed: Vec<String> = thread::scope(|scope| {
+        let mut sweeps = Vec::new();
+        for call in ["start", "resume", "stop"] {
+            for queues in [1, 2, 4] {
+                sweeps.push(scope.spawn(move || sweep(call, queues)));
+            }
+        }
+        sweeps
+            .into_iter()
+            .flat_map(|sweep| sweep.join().expect("a sweep"))
+            .collect()
+    });
+    assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    // The part of `stop` that takes the device back, dropped unpolled.
+    for queues in [1, 2, 4] {
+        let (code, stderr) = dropped_child("into_stopping", queues, 0, "drop");
+        assert_eq!(code, Some(75), "{queues} queues: {stderr}");
+        let why = format!("{ENDED}: the serving device was dropped with no stop asked");
+        assert!(stderr.contains(&why), "{queues} queues: {stderr}");
+    }
 }
