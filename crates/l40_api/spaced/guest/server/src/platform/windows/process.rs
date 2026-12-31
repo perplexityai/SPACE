@@ -13,6 +13,9 @@ use tokio::sync::{Notify, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tonic::{Request, Response, Status};
 const PROCESS_RECORD_LIMIT: usize = 512;
+// Starts whose record was evicted before its retention ended. Past this many,
+// the oldest are forgotten.
+const EVICTED_START_LIMIT: usize = 4_096;
 const OUTPUT_CHUNK_BYTES: usize = 8 * 1024;
 const PROCESS_RETENTION: Duration = Duration::from_secs(900);
 
@@ -32,6 +35,52 @@ pub(super) struct Processes {
 struct Records {
     processes: HashMap<ProcessId, Arc<Record>>,
     keys: HashMap<IdempotencyKey, ProcessId>,
+    evicted: VecDeque<EvictedStart>,
+}
+/// Keeps an evicted record's id and key claimed, so a retry cannot run the
+/// command again.
+struct EvictedStart {
+    id: ProcessId,
+    key: Option<blake3::Hash>,
+    ended: Instant,
+}
+impl Records {
+    fn remove_ended(&mut self, id: &ProcessId, ended: Instant) {
+        let record = self.processes.remove(id);
+        // A start that failed before its process existed ran nothing, so a
+        // retry may run it.
+        let ran = record.is_none_or(|record| {
+            record
+                .state
+                .lock()
+                .map_or(true, |state| state.info.is_some())
+        });
+        let key = self
+            .keys
+            .iter()
+            .find_map(|(key, process)| (process == id).then(|| key.clone()));
+        if let Some(key) = &key {
+            self.keys.remove(key);
+        }
+        if ran && ended.elapsed() < PROCESS_RETENTION {
+            self.evicted.push_back(EvictedStart {
+                id: id.clone(),
+                key: key.map(|k| blake3::hash(k.as_str().as_bytes())),
+                ended,
+            });
+            if self.evicted.len() > EVICTED_START_LIMIT {
+                self.evicted.pop_front();
+            }
+        }
+    }
+    fn was_evicted(&mut self, id: &ProcessId, key: &IdempotencyKey) -> bool {
+        let key = blake3::hash(key.as_str().as_bytes());
+        self.evicted
+            .retain(|start| start.ended.elapsed() < PROCESS_RETENTION);
+        self.evicted
+            .iter()
+            .any(|start| &start.id == id || start.key == Some(key))
+    }
 }
 struct Record {
     id: ProcessId,
@@ -101,6 +150,15 @@ fn output_lagged(first: u64) -> Status {
     status.metadata_mut().insert(
         PROCESS_OUTPUT_FIRST_SEQUENCE_METADATA_KEY,
         tonic::metadata::MetadataValue::from(first),
+    );
+    status
+}
+/// The command may have run, and its record is gone.
+fn replay_expired() -> Status {
+    let mut status = Status::failed_precondition("process replay state expired");
+    status.metadata_mut().insert(
+        ERROR_REASON_METADATA_KEY,
+        tonic::metadata::MetadataValue::from_static(PROCESS_REPLAY_EXPIRED),
     );
     status
 }
@@ -385,6 +443,10 @@ impl Processes {
         let retained: std::collections::HashSet<_> = records.processes.keys().cloned().collect();
         records.keys.retain(|_, id| retained.contains(id));
         !records.processes.is_empty()
+            || records
+                .evicted
+                .iter()
+                .any(|s| s.ended.elapsed() < PROCESS_RETENTION)
     }
     fn get(&self, id: &str) -> Result<Arc<Record>, Status> {
         let id = ProcessId::parse(id).map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -451,6 +513,9 @@ impl process_server::Process for Processes {
                 if records.processes.contains_key(&id) {
                     return Err(Status::already_exists("process identity already used"));
                 }
+                if records.was_evicted(&id, &key) {
+                    return Err(replay_expired());
+                }
                 let mut ended = records
                     .processes
                     .iter()
@@ -470,8 +535,7 @@ impl process_server::Process for Processes {
                     {
                         break;
                     }
-                    records.processes.remove(&id);
-                    records.keys.retain(|_, process| process != &id);
+                    records.remove_ended(&id, time);
                 }
                 if records.processes.len() >= PROCESS_RECORD_LIMIT {
                     return Err(Status::resource_exhausted("process history full"));

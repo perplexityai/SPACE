@@ -95,6 +95,11 @@ fn fixture() -> (tempfile::TempDir, SpacedGuestService, Attempt) {
 
 #[tokio::test]
 async fn commit_retry_finishes_link_repair_before_releasing_readiness() {
+    // A concurrent fork can retain the update-lock descriptor after the
+    // store drops. Keep journal lock ownership inside this fixture.
+    if !pplx_space_test_env::enter_test_process(&[]) {
+        return;
+    }
     let (root, service, attempt) = fixture();
     *service.inner.update.configured.lock().await = Some(attempt.clone());
     fs::create_dir(root.path().join(".committed.next")).unwrap();
@@ -130,6 +135,9 @@ async fn commit_retry_finishes_link_repair_before_releasing_readiness() {
 
 #[tokio::test]
 async fn replaying_an_armed_receipt_still_requests_systemd_restart() {
+    if !pplx_space_test_env::enter_test_process(&[]) {
+        return;
+    }
     let (root, service, attempt) = fixture();
     let store = SlotStore::open(root.path()).unwrap();
     let mut journal = store.journal().unwrap();
@@ -162,6 +170,9 @@ async fn replaying_an_armed_receipt_still_requests_systemd_restart() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn transfer_error_after_complete_payload_does_not_publish_staged_authority() {
+    if !pplx_space_test_env::enter_test_process(&[]) {
+        return;
+    }
     use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
         guest_update_client::GuestUpdateClient, guest_update_server::GuestUpdateServer,
     };
@@ -248,6 +259,9 @@ async fn transfer_error_after_complete_payload_does_not_publish_staged_authority
 
 #[tokio::test]
 async fn status_disk_work_does_not_make_commit_fail_busy() {
+    if !pplx_space_test_env::enter_test_process(&[]) {
+        return;
+    }
     let (_root, service, attempt) = fixture();
     *service.inner.update.configured.lock().await = Some(attempt.clone());
     service.update_status().await.unwrap();
@@ -288,6 +302,9 @@ async fn status_disk_work_does_not_make_commit_fail_busy() {
 
 #[tokio::test]
 async fn metadata_backpressure_preserves_status_and_cancellation() {
+    if !pplx_space_test_env::enter_test_process(&[]) {
+        return;
+    }
     for cancel in [false, true] {
         let shutdown = CancellationToken::new();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);

@@ -40,6 +40,10 @@ const PROCESS_OUTPUT_RETENTION_MIN_BYTES: usize = 16 * 1024 * 1024;
 // cap them as well as the output bytes. Completed records are evicted first
 // under pressure; if every slot belongs to a running process, admission fails.
 const PROCESS_RECORD_LIMIT: usize = 128;
+// Ids of completed records evicted under pressure, kept claimed until the
+// record's retention would have ended. Past this many, the one whose process
+// completed first is forgotten.
+const EVICTED_PROCESS_ID_LIMIT: usize = 4_096;
 // How long a completed record, and so its exit, stays connectable: a client
 // that reattaches after the command ends still reads `process_exited`. Its
 // output is released `COMPLETED_PROCESS_OUTPUT_RETENTION` after the exit, so
@@ -139,16 +143,10 @@ impl Default for StartAdmissionBound {
     }
 }
 
-#[cfg(target_os = "linux")]
-type ExitObserver = ProcessExitObserver;
-#[cfg(not(target_os = "linux"))]
-type ExitObserver = ();
-
 /// A published process, owned by the start's tracked task until its exit is
 /// recorded. The registry's reaper ends its record's retention.
 struct ProcessSupervision {
-    child: tokio::process::Child,
-    exit_observer: ExitObserver,
+    child: OwnedChild,
     output_tasks: VecDeque<ProcessOutputTask>,
     timeout: Option<pplx_space_guest_process::ReadyTimeout>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -164,7 +162,6 @@ impl ProcessSupervision {
     async fn run(self) {
         let ProcessSupervision {
             mut child,
-            exit_observer,
             mut output_tasks,
             timeout,
             shutdown,
@@ -176,16 +173,20 @@ impl ProcessSupervision {
             closed,
         } = self;
         let completion = async {
+            // Preserve the leader's identity until descendants have released
+            // its output, but stop its execution deadline now. Observation
+            // fails only once the runtime's I/O driver is gone.
             #[cfg(target_os = "linux")]
-            match exit_observer.exited().await {
-                // Preserve the leader's identity until descendants have
-                // released its output, but stop its execution deadline now.
-                Ok(()) => return Ok(None),
-                Err(error) => {
-                    tracing::warn!(%error, pid, "pidfd observation failed; falling back to child wait")
-                }
+            {
+                let exited = child.exit_observer.exited().await;
+                exited
+                    .map(|()| None)
+                    .inspect_err(|error| tracing::warn!(%error, pid, "pidfd observation failed"))
             }
-            child.wait().await.map(Some)
+            #[cfg(not(target_os = "linux"))]
+            {
+                child.wait().await.map(Some)
+            }
         };
         let deadline = async {
             match timeout {
@@ -249,15 +250,11 @@ impl ProcessSupervision {
         // Release supervisor ownership. Eviction can free this record's
         // permit once any in-flight stdin/control handlers also release it.
         drop(record);
-        // The reaped child and its exit-observer pidfd are no longer needed.
+        // The reaped child and its exit observer are no longer needed.
         // Holding them through the retention wait below kept a descriptor
         // per start for that whole window, exhausting the daemon's limit at
         // sustained start rates.
         drop(child);
-        #[cfg(target_os = "linux")]
-        drop(exit_observer);
-        #[cfg(not(target_os = "linux"))]
-        let () = exit_observer;
         // The record stays for `COMPLETED_PROCESS_RETENTION`; the registry's
         // single reaper removes it. Waiting here instead kept this whole task
         // (its future, about 2 KiB) alive for the retention of every start:
@@ -291,13 +288,74 @@ struct ProcessLaunch {
     inner: Arc<crate::execution::ExecutionServiceInner>,
 }
 
-type SpawnOutcome = (io::Result<tokio::process::Child>, Option<PreparedPty>);
+/// What the runtime holds of a spawned child besides the child itself: how
+/// to signal it and observe its exit, and its pipes.
+struct ChildHandles {
+    signal_handle: ProcessSignalHandle,
+    exit_observer: ProcessExitObserver,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+}
+
+impl ChildHandles {
+    /// Register `child` with the runtime. The caller keeps the child, and
+    /// stops and reaps it when this fails.
+    fn adopt(child: &mut std::process::Child) -> io::Result<Self> {
+        use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+        let (signal_handle, exit_observer) = ProcessSignalHandle::open(child.id())?;
+        Ok(Self {
+            signal_handle,
+            exit_observer,
+            stdin: child.stdin.take().map(ChildStdin::from_std).transpose()?,
+            stdout: child.stdout.take().map(ChildStdout::from_std).transpose()?,
+            stderr: child.stderr.take().map(ChildStderr::from_std).transpose()?,
+        })
+    }
+}
+
+/// Why a start has no child to supervise.
+enum SpawnFailure {
+    /// The spawn failed, at or before `exec`: the command did not run.
+    Spawn(io::Error),
+    /// The command ran, and the runtime could not take its child over. The
+    /// spawn thread has killed the child; `reaped` closes once it is reaped.
+    Adoption {
+        error: io::Error,
+        pid: u32,
+        reaped: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+    },
+}
+
+type SpawnOutcome<C = std::process::Child> =
+    (Result<(C, ChildHandles), SpawnFailure>, Option<PreparedPty>);
+
+// Sending a result does not mean the start received it. Return an unclaimed
+// child to its spawn thread so waiting never blocks a runtime thread.
+struct PendingChild(
+    Option<(
+        std::process::Child,
+        tokio::sync::oneshot::Sender<std::process::Child>,
+    )>,
+);
+
+impl Drop for PendingChild {
+    fn drop(&mut self) {
+        if let Some((child, return_child)) = self.0.take() {
+            let _ = return_child.send(child);
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
     /// Refuses the spawn threads of starts made on this thread, as a guest
     /// out of threads would.
     static REFUSE_SPAWN_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fails the adoption of children spawned by starts made on this thread,
+    /// as a guest out of descriptors would.
+    pub(crate) static REFUSE_ADOPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static SPAWN_PROBE: std::cell::Cell<Option<std::sync::mpsc::SyncSender<u32>>> = const { std::cell::Cell::new(None) };
 }
 
 /// A thread of its own for one start's `spawn`. `spawn` blocks until the
@@ -308,39 +366,88 @@ thread_local! {
 /// to run later for a start that has already failed. The thread is created
 /// before its start begins, so a guest that cannot create one refuses the
 /// start with its key still free for a retry. Dropped before
-/// [`SpawnThread::spawn`], the thread ends without spawning anything. Start
-/// admission bounds these threads to the concurrent starts.
+/// [`SpawnThread::spawn`], the thread ends without spawning anything.
+///
+/// The child is spawned through std, so the thread holds it from the fork
+/// on: no runtime step can fail and leave the command running with no
+/// handle. The thread then registers the child with the runtime, and kills
+/// and reaps a child that fails that or whose start is gone. Start admission
+/// bounds these threads to the concurrent starts, and the record reservation
+/// bounds the ones still reaping a child that outlived its kill.
 struct SpawnThread {
     handoff: tokio::sync::oneshot::Sender<(Command, Option<PreparedPty>)>,
-    outcome: tokio::sync::oneshot::Receiver<SpawnOutcome>,
+    outcome: tokio::sync::oneshot::Receiver<SpawnOutcome<PendingChild>>,
 }
 
 impl SpawnThread {
-    fn start() -> io::Result<Self> {
+    fn start(attached: Option<crate::attached::AttachedSpawn>) -> io::Result<Self> {
         #[cfg(test)]
         if REFUSE_SPAWN_THREADS.get() {
             return Err(io::Error::from_raw_os_error(libc::EAGAIN));
         }
+        #[cfg(test)]
+        let refuse_adoption = REFUSE_ADOPTION.get();
+        #[cfg(test)]
+        let probe = SPAWN_PROBE.take();
         let runtime = tokio::runtime::Handle::current();
-        let (handoff, handoff_rx) = tokio::sync::oneshot::channel();
-        let (outcome_tx, outcome) = tokio::sync::oneshot::channel::<SpawnOutcome>();
+        let (handoff, handoff_rx) = tokio::sync::oneshot::channel::<(Command, _)>();
+        let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("spaced-process-spawn".to_string())
             .spawn(move || {
+                let _admission = attached;
                 let Ok((mut command, prepared_pty)) = handoff_rx.blocking_recv() else {
                     // The start ended before handing over its command.
                     return;
                 };
-                // Tokio's child handling registers with the runtime.
-                let _runtime = runtime.enter();
-                let child = spawn_child(&mut command);
-                // The PTY slave stays open until `spawn` returns.
-                if let Err((Ok(mut child), _pty)) = outcome_tx.send((child, prepared_pty)) {
-                    // Its start is gone (the runtime is shutting down), so no
-                    // one will supervise the child: stop it.
-                    if let Err(error) = child.start_kill() {
-                        tracing::warn!(%error, "failed to stop an unsupervised spawned child");
+                // The thread owns the executable pin and child setup hooks
+                // through exec, even if the caller stops waiting.
+                let mut child = match spawn_child(|| command.as_std_mut().spawn()) {
+                    Ok(child) => child,
+                    Err(error) => {
+                        let _ = outcome_tx.send((Err(SpawnFailure::Spawn(error)), prepared_pty));
+                        return;
                     }
+                };
+                drop(command);
+                // Adoption registers the child with the runtime.
+                let _runtime = runtime.enter();
+                let adopted = ChildHandles::adopt(&mut child);
+                #[cfg(test)]
+                let adopted = adopted.and_then(|handles| {
+                    if refuse_adoption {
+                        return Err(io::Error::from_raw_os_error(libc::EMFILE));
+                    }
+                    Ok(handles)
+                });
+                let (mut child, _reaping) = match adopted {
+                    Ok(handles) => {
+                        #[cfg(test)]
+                        if let Some(probe) = &probe {
+                            let _ = probe.send(child.id());
+                        }
+                        let (return_child, returned) = tokio::sync::oneshot::channel();
+                        let pending = PendingChild(Some((child, return_child)));
+                        let _ = outcome_tx.send((Ok((pending, handles)), prepared_pty));
+                        #[cfg(test)]
+                        drop(probe);
+                        let Ok(mut child) = returned.blocking_recv() else {
+                            return;
+                        };
+                        kill_spawned_child(&mut child);
+                        (child, None)
+                    }
+                    Err(error) => {
+                        let (reaping, reaped) = tokio::sync::oneshot::channel();
+                        let pid = child.id();
+                        kill_spawned_child(&mut child);
+                        let failure = SpawnFailure::Adoption { error, pid, reaped };
+                        let _ = outcome_tx.send((Err(failure), prepared_pty));
+                        (child, Some(reaping))
+                    }
+                };
+                if let Err(error) = child.wait() {
+                    tracing::warn!(%error, "failed to reap a spawned child no start supervises");
                 }
             })?;
         Ok(Self { handoff, outcome })
@@ -356,11 +463,44 @@ impl SpawnThread {
         self.handoff
             .send((command, prepared_pty))
             .map_err(|_| Status::internal("process spawn thread ended before its command"))?;
-        self.outcome.await.map_err(|_| {
+        let (result, pty) = self.outcome.await.map_err(|_| {
             Status::internal(
                 "process spawn thread ended without a result; whether the command started is unknown",
             )
-        })
+        })?;
+        Ok((
+            result.map(|(mut pending, handles)| {
+                (pending.0.take().expect("unclaimed child").0, handles)
+            }),
+            pty,
+        ))
+    }
+}
+
+/// The pipes of a spawned child: stdin, stdout and stderr.
+pub(crate) type ChildPipes = (
+    Option<tokio::process::ChildStdin>,
+    Option<tokio::process::ChildStdout>,
+    Option<tokio::process::ChildStderr>,
+);
+
+/// Spawn a command whose stdio the caller owns, as a start spawns its own: on
+/// a spawn thread, which kills and reaps a child the runtime cannot take
+/// over.
+pub(crate) async fn spawn_owned(
+    command: Command,
+    admission: crate::attached::AttachedSpawn,
+) -> io::Result<(OwnedChild, ChildPipes)> {
+    let (spawned, _) = SpawnThread::start(Some(admission))?
+        .spawn(command, None)
+        .await
+        .map_err(|status| io::Error::other(status.message().to_owned()))?;
+    match spawned {
+        Ok((child, handles)) => Ok((
+            OwnedChild::new(child, handles.exit_observer),
+            (handles.stdin, handles.stdout, handles.stderr),
+        )),
+        Err(SpawnFailure::Spawn(error) | SpawnFailure::Adoption { error, .. }) => Err(error),
     }
 }
 
@@ -423,23 +563,34 @@ impl ProcessLaunch {
             );
         }
         let (spawn_result, mut prepared_pty) = spawned?;
-        let mut child = match spawn_result {
-            Ok(child) => child,
-            Err(error) => return Err(spawn_error_status(error, spawn_progress.stage())),
-        };
-        let Some(pid) = child.id() else {
-            terminate_and_reap_failed_start(child, process_reservation, &inner.process_tasks);
-            return Err(Status::internal("spawned child has no pid"));
-        };
-        let (signal_handle, exit_observer) = match ProcessSignalHandle::open(pid) {
-            Ok(handle) => handle,
-            Err(error) => {
-                terminate_and_reap_failed_start(child, process_reservation, &inner.process_tasks);
+        let (child, handles) = match spawn_result {
+            Ok(started) => started,
+            Err(SpawnFailure::Spawn(error)) => {
+                return Err(spawn_error_status(error, spawn_progress.stage()));
+            }
+            Err(SpawnFailure::Adoption { error, pid, reaped }) => {
+                tracing::warn!(%process_id, pid, %error, "killed a spawned process the runtime could not take over");
+                // Cleanup outlives the request and retains admission until
+                // the spawn thread has reaped the child. A slow or refused
+                // kill must not allow unbounded unreaped failed starts.
+                inner.process_tasks.spawn(async move {
+                    let _process_reservation = process_reservation;
+                    let _ = reaped.await;
+                });
                 return Err(Status::internal(format!(
-                    "failed to create safe handle for spawned process: {error}"
+                    "failed to take over the spawned process: {error}"
                 )));
             }
         };
+        let ChildHandles {
+            signal_handle,
+            exit_observer,
+            stdin,
+            stdout,
+            stderr,
+        } = handles;
+        let child = OwnedChild::new(child, exit_observer);
+        let pid = child.id();
         let (input, pty_reader, stdout, stderr) = if let Some(pty) = prepared_pty.take() {
             (
                 ProcessInput::Pty(PtyInput {
@@ -451,17 +602,12 @@ impl ProcessLaunch {
                 None,
             )
         } else {
-            let stdin = if stdin_enabled {
-                child.stdin.take()
-            } else {
-                None
-            };
             let input = if stdin_enabled {
                 ProcessInput::Pipe(InputDescriptor::new(stdin))
             } else {
                 ProcessInput::Disabled
             };
-            (input, None, child.stdout.take(), child.stderr.take())
+            (input, None, stdout, stderr)
         };
         // Retain independent, close-on-exec descriptors to distinguish open
         // writers from output tasks waiting only for journal delivery. Prepare
@@ -541,7 +687,6 @@ impl ProcessLaunch {
         }
         let supervision = ProcessSupervision {
             child,
-            exit_observer,
             output_tasks,
             timeout,
             shutdown: inner.shutdown.clone(),
@@ -561,7 +706,48 @@ impl ProcessLaunch {
     }
 }
 
+impl GuestAccount {
+    pub(super) fn login_environment(&self, command: &mut Command, shell: &std::path::Path) {
+        command
+            .env_clear()
+            .env("PATH", DEFAULT_LOGIN_PATH)
+            .env("HOME", self.home())
+            .env("USER", self.name().as_str())
+            .env("LOGNAME", self.name().as_str())
+            .env("SHELL", shell);
+    }
+}
+
+fn apply_env(command: &mut Command, env: &EnvMap) {
+    command.envs(
+        env.as_map()
+            .iter()
+            .map(|(key, value)| (key.as_str(), Pii::new(value).expose_pii().expose())),
+    );
+}
+
 impl ExecutionService {
+    pub(super) async fn inherit_process_env(&self, command: &mut Command) {
+        let env = self.inner.process_env.read().await.clone();
+        apply_env(command, &env);
+    }
+
+    pub(super) fn prepare_workload(
+        &self,
+        command: &mut Command,
+        account: &GuestAccount,
+        cwd: &std::path::Path,
+        progress: &SpawnProgress,
+    ) -> Result<(), Status> {
+        // Pre-exec hooks run in order. Placement and resetting the daemon's
+        // protected OOM score both need privilege before the credential drop.
+        if let Some(cgroups) = &self.inner.guest_cgroups {
+            cgroups.place_spawned_workload(command);
+        }
+        reset_workload_oom_score(command);
+        account.configure_child_credentials(command, self.inner.identity_policy, cwd, progress)
+    }
+
     /// Wraps a process adapter with predecode payload admission.
     ///
     /// The adapter must preserve request extensions when forwarding to this
@@ -653,6 +839,7 @@ fn bound_start_admission_hold(
 #[derive(Clone)]
 pub(super) struct ProcessRegistry {
     records: Arc<DashMap<ProcessId, ProcessEntry>>,
+    evicted_ids: Arc<std::sync::Mutex<EvictedProcessIds>>,
     record_slots: Arc<Semaphore>,
     shared_output_slots: Arc<Semaphore>,
     /// Whether the retention reaper is running. It runs only while a
@@ -680,8 +867,41 @@ impl ProcessEntry {
     }
 }
 
+/// Evicted process ids, each with the completion time of its process, which
+/// sets when the id is free again.
+#[derive(Default)]
+struct EvictedProcessIds(std::collections::HashMap<ProcessId, tokio::time::Instant>);
+
+impl EvictedProcessIds {
+    fn insert(&mut self, process_id: ProcessId, completed_at: tokio::time::Instant) {
+        self.0.insert(process_id, completed_at);
+        if self.0.len() <= EVICTED_PROCESS_ID_LIMIT {
+            return;
+        }
+        self.0
+            .retain(|_, completed_at| completed_at.elapsed() <= COMPLETED_PROCESS_RETENTION);
+        if self.0.len() > EVICTED_PROCESS_ID_LIMIT
+            && let Some(oldest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, completed_at)| **completed_at)
+                .map(|(process_id, _)| process_id.clone())
+        {
+            self.0.remove(&oldest);
+        }
+    }
+
+    fn contains(&self, process_id: &ProcessId) -> bool {
+        self.0
+            .get(process_id)
+            .is_some_and(|completed_at| completed_at.elapsed() <= COMPLETED_PROCESS_RETENTION)
+    }
+}
+
 /// Why a process id could not be claimed.
 enum ProcessIdTaken {
+    /// Its process completed and its record was evicted.
+    Evicted,
     /// Another admitted start holds it and has not published its process.
     Starting,
     Published,
@@ -803,11 +1023,17 @@ impl Default for ProcessRegistry {
 impl ProcessRegistry {
     pub(super) fn has_records(&self) -> bool {
         !self.records.is_empty()
+            || self
+                .evicted_ids()
+                .0
+                .values()
+                .any(|at| at.elapsed() <= COMPLETED_PROCESS_RETENTION)
     }
 
     pub(super) fn new(output_budget: ProcessOutputBudget) -> Self {
         Self {
             records: Arc::new(DashMap::new()),
+            evicted_ids: Arc::default(),
             record_slots: Arc::new(Semaphore::new(PROCESS_RECORD_LIMIT)),
             shared_output_slots: Arc::new(Semaphore::new(output_budget.shared)),
             reaper_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1040,12 +1266,12 @@ fn with_start_reason(mut status: Status, reason: &'static str) -> Status {
     status
 }
 
-pub(crate) fn spawn_child(command: &mut Command) -> io::Result<tokio::process::Child> {
+fn spawn_child<C>(spawn: impl FnOnce() -> io::Result<C>) -> io::Result<C> {
     #[cfg(not(target_os = "linux"))]
     let _inheritance_guard = PTY_INHERITANCE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    command.spawn()
+    spawn()
 }
 
 fn prepare_pty(size: Option<PtySize>) -> Result<PreparedPty, Status> {
@@ -1118,9 +1344,12 @@ struct ProcessSignalHandle {
     pidfd: OwnedFd,
 }
 
-#[cfg(target_os = "linux")]
+/// How the runtime learns that a child it spawned through std has exited.
 struct ProcessExitObserver {
+    #[cfg(target_os = "linux")]
     pidfd: tokio::io::unix::AsyncFd<OwnedFd>,
+    #[cfg(not(target_os = "linux"))]
+    sigchld: tokio::signal::unix::Signal,
 }
 
 impl ProcessSignalHandle {
@@ -1142,9 +1371,10 @@ impl ProcessSignalHandle {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn open(pid: u32) -> io::Result<(Self, ())> {
+    fn open(pid: u32) -> io::Result<(Self, ProcessExitObserver)> {
         i32::try_from(pid).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        Ok((Self { pid }, ()))
+        let sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+        Ok((Self { pid }, ProcessExitObserver { sigchld }))
     }
 
     fn signal(&self, signal: ProcessSignal) -> Result<(), Status> {
@@ -1186,13 +1416,65 @@ impl ProcessSignalHandle {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl ProcessExitObserver {
+    #[cfg(target_os = "linux")]
     async fn exited(&self) -> io::Result<()> {
         // pidfds become readable when the child exits and stay readable. We do
         // not reap here, so its pid continues to pin the process-group id until
         // descendants have been terminated.
         self.pidfd.readable().await.map(|_| ())
+    }
+}
+
+/// A child the guest spawned through std and holds from its fork, with how
+/// the runtime learns of its exit. Nothing else waits for it.
+pub(crate) struct OwnedChild {
+    child: std::process::Child,
+    exit_observer: ProcessExitObserver,
+    /// Set once reaped, from when the pid may name another process.
+    reaped: bool,
+}
+
+impl OwnedChild {
+    fn new(child: std::process::Child, exit_observer: ProcessExitObserver) -> Self {
+        Self {
+            child,
+            exit_observer,
+            reaped: false,
+        }
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Wait for the child to exit, and reap it.
+    pub(crate) async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        #[cfg(target_os = "linux")]
+        let status = {
+            self.exit_observer.exited().await?;
+            self.child
+                .try_wait()?
+                .ok_or_else(|| io::Error::other("an exited child was not waitable"))?
+        };
+        // The observer predates this check, so an exit after it is signalled.
+        #[cfg(not(target_os = "linux"))]
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            self.exit_observer.sigchld.recv().await;
+        };
+        self.reaped = true;
+        Ok(status)
+    }
+
+    /// Kill the child and its process group. Does nothing once the child is
+    /// reaped.
+    pub(crate) fn kill(&mut self) {
+        if !self.reaped {
+            kill_spawned_child(&mut self.child);
+        }
     }
 }
 
@@ -1659,6 +1941,9 @@ impl ProcessRegistry {
                 ProcessEntry::Published(_) => ProcessIdTaken::Published,
             }),
             dashmap::Entry::Vacant(vacant) => {
+                if self.evicted_ids().contains(process_id) {
+                    return Err(ProcessIdTaken::Evicted);
+                }
                 vacant.insert(ProcessEntry::Starting);
                 Ok(ProcessIdClaim {
                     records: Arc::clone(&self.records),
@@ -1667,6 +1952,12 @@ impl ProcessRegistry {
                 })
             }
         }
+    }
+
+    fn evicted_ids(&self) -> std::sync::MutexGuard<'_, EvictedProcessIds> {
+        self.evicted_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn is_published(&self, process_id: &ProcessId) -> bool {
@@ -1708,12 +1999,12 @@ impl ProcessRegistry {
                     Some((entry.key().clone(), Arc::clone(&record.instance), at))
                 })
                 .min_by_key(|(_, _, at)| *at);
-            let Some((process_id, instance, _)) = completed else {
+            let Some((process_id, instance, completed_at)) = completed else {
                 return Err(crate::refused(Status::resource_exhausted(
                     PROCESS_CAPACITY_MESSAGE,
                 )));
             };
-            self.remove_instance(&process_id, &instance);
+            self.evict(&process_id, &instance, completed_at);
         }
     }
 
@@ -1723,6 +2014,26 @@ impl ProcessRegistry {
             entry
                 .record()
                 .is_some_and(|record| Arc::ptr_eq(instance, &record.instance))
+        });
+    }
+
+    /// Hold the same entry lock as claim() across the handoff. An expired
+    /// record may already have been replaced since we selected it.
+    fn evict(
+        &self,
+        process_id: &ProcessId,
+        instance: &Arc<()>,
+        completed_at: tokio::time::Instant,
+    ) {
+        self.records.remove_if(process_id, |id, entry| {
+            if !entry
+                .record()
+                .is_some_and(|r| Arc::ptr_eq(instance, &r.instance))
+            {
+                return false;
+            }
+            self.evicted_ids().insert(id.clone(), completed_at);
+            true
         });
     }
 
@@ -2195,6 +2506,14 @@ fn process_id_in_use() -> Status {
     Status::already_exists("process id is already in use by a running or retained process")
 }
 
+/// The command may have run: say so, rather than read as a start that failed.
+fn process_replay_expired() -> Status {
+    with_start_reason(
+        Status::failed_precondition("process replay state expired"),
+        pplx_space_guest_process::status::PROCESS_REPLAY_EXPIRED,
+    )
+}
+
 fn validate_process_tag(tag: Option<String>) -> Result<Option<String>, Status> {
     if tag
         .as_ref()
@@ -2224,39 +2543,41 @@ fn process_status_outcome(status: Option<std::process::ExitStatus>) -> ProcessEx
     ProcessExitOutcome::Unknown
 }
 
+/// Kill a child that has not been waited, and its process group.
+fn kill_spawned_child(child: &mut std::process::Child) {
+    let pid = child.id();
+    // The child has not been waited, so its process-group identity cannot
+    // have been reused.
+    if let Ok(process_group) = i32::try_from(pid) {
+        if let Err(error) = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(process_group),
+            nix::sys::signal::Signal::SIGKILL,
+        ) && error != nix::errno::Errno::ESRCH
+        {
+            tracing::warn!(%error, pid, "failed to kill the process group of a spawned child");
+        }
+    } else {
+        tracing::error!(pid, "child pid is outside the Unix process-group range");
+    }
+    // Also address the child directly, in case it leads no group or group
+    // signalling failed.
+    if let Err(error) = child.kill() {
+        tracing::warn!(%error, pid, "failed to kill a spawned child");
+    }
+}
+
 fn terminate_and_reap_failed_start(
-    mut child: tokio::process::Child,
+    mut child: OwnedChild,
     process_reservation: ProcessRecordReservation,
     tasks: &tokio_util::task::TaskTracker,
 ) {
-    let pid = child.id();
-    if let Some(pid) = pid {
-        // The child has not been waited, so its process-group identity cannot
-        // have been reused, including when opening the pidfd failed.
-        if let Ok(process_group) = i32::try_from(pid) {
-            if let Err(error) = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(process_group),
-                nix::sys::signal::Signal::SIGKILL,
-            ) && error != nix::errno::Errno::ESRCH
-            {
-                tracing::warn!(%error, pid, "failed to terminate process group after start failure");
-            }
-        } else {
-            tracing::error!(pid, "child pid is outside the Unix process-group range");
-        }
-    }
-    // Also address the Child directly if group signalling failed or no numeric
-    // group identity was available. A completed Child makes this a no-op.
-    if let Err(error) = child.start_kill() {
-        tracing::warn!(%error, ?pid, "failed to kill child after start failure");
-    }
-
+    child.kill();
     // Cleanup outlives the request and retains admission until reaping finishes.
     // A slow or failed kill must not allow unbounded unreaped failed starts.
     tasks.spawn(async move {
         let _process_reservation = process_reservation;
         if let Err(error) = child.wait().await {
-            tracing::warn!(%error, ?pid, "failed to reap child after start failure");
+            tracing::warn!(%error, pid = child.id(), "failed to reap child after start failure");
         }
     });
 }
@@ -2380,6 +2701,9 @@ impl Process for ExecutionService {
         if self.inner.processes.is_published(&process_id) {
             return Err(process_id_in_use());
         }
+        if self.inner.processes.evicted_ids().contains(&process_id) {
+            return Err(process_replay_expired());
+        }
         let account_name = user.unwrap_or_else(|| self.inner.default_operation_user.clone());
         #[cfg(target_os = "linux")]
         if let Some(rules) = self.active_rules()? {
@@ -2441,65 +2765,23 @@ impl Process for ExecutionService {
         };
         let mut command = Command::new(program);
         command.args(args);
-        command.env_clear();
-        command.env("PATH", DEFAULT_LOGIN_PATH);
-        command.env("HOME", account.home());
-        command.env("USER", account.name().as_str());
-        command.env("LOGNAME", account.name().as_str());
-        command.env("SHELL", account.shell());
-        // A terminal needs a terminal type and a character set, as an
-        // interactive login has. The sandbox's environment and the request's,
-        // applied below, override them.
-        if pty_config.is_some() {
-            for (key, value) in PTY_DEFAULT_ENV {
-                command.env(key, value);
-            }
-        }
-        if !clean_env {
-            let process_env = self.inner.process_env.read().await.clone();
-            if !process_env.as_map().is_empty() {
-                command.envs(
-                    process_env
-                        .as_map()
-                        .iter()
-                        .map(|(key, value)| (key.as_str(), Pii::new(value).expose_pii().expose())),
-                );
-            }
-        }
-        if !env.as_map().is_empty() {
-            command.envs(
-                env.as_map()
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), Pii::new(value).expose_pii().expose())),
-            );
-        }
-        // Place the workload in its `workloads/` cgroup before exec, and
-        // before dropping credentials: the move writes a root-owned
-        // `cgroup.procs`, and these pre_exec hooks run in registration order.
-        if let Some(cgroups) = self.inner.guest_cgroups.as_ref() {
-            cgroups.place_spawned_workload(&mut command);
-        }
-        // spaced runs with a protective OOM score (the unit's
-        // `OOMScoreAdjust`), and children inherit it: reset the workload to
-        // the default so the OOM killer prefers it over spaced, not the
-        // reverse. Also before dropping credentials.
-        reset_workload_oom_score(&mut command);
+        account.login_environment(&mut command, account.shell());
         let uses_pty = pty_config.is_some();
-        if !uses_pty {
+        if uses_pty {
+            command.envs(PTY_DEFAULT_ENV);
+        } else {
             command.process_group(0);
         }
+        if !clean_env {
+            self.inherit_process_env(&mut command).await;
+        }
+        apply_env(&mut command, &env);
         let working_dir = cwd
             .as_ref()
             .map(|cwd| std::path::Path::new(cwd.expose()))
-            .unwrap_or(account.home())
-            .to_path_buf();
+            .unwrap_or(account.home());
         let spawn_progress = SpawnProgress::new().map_err(map_io_error)?;
-        account.configure_child_credentials(
-            &mut command,
-            self.inner.identity_policy,
-            &working_dir,
-            &spawn_progress,
-        )?;
+        self.prepare_workload(&mut command, &account, working_dir, &spawn_progress)?;
         let mut prepared_pty = pty_config
             .map(|pty_config| prepare_pty(pty_config.size))
             .transpose()?;
@@ -2544,14 +2826,7 @@ impl Process for ExecutionService {
                     .inner
                     .processes
                     .replay(&process_id, Some(&instance), Some(0), false)
-                    .ok_or_else(|| {
-                        // The command may have run: say so, rather than read as
-                        // a start that failed.
-                        with_start_reason(
-                            Status::failed_precondition("process replay state expired"),
-                            pplx_space_guest_process::status::PROCESS_REPLAY_EXPIRED,
-                        )
-                    })?;
+                    .ok_or_else(process_replay_expired)?;
                 return Ok(Response::new(
                     replay_process_event_stream(replay) as Self::StartStream
                 ));
@@ -2570,11 +2845,9 @@ impl Process for ExecutionService {
         }
         // The last hook, so it runs only once every other one has.
         spawn_progress.record_exec(&mut command);
-
-        let process_reservation = self.inner.processes.reserve(scope)?;
         // Before the start begins: a refused thread ends this start with its
         // key released, so a retry with the same key can succeed.
-        let spawn_thread = SpawnThread::start().map_err(|error| {
+        let spawn_thread = SpawnThread::start(None).map_err(|error| {
             crate::refused(Status::unavailable(format!(
                 "cannot start a process spawn thread: {error}"
             )))
@@ -2601,6 +2874,8 @@ impl Process for ExecutionService {
         let process_id_claim = match self.inner.processes.claim(&process_id) {
             Ok(claim) => claim,
             Err(ProcessIdTaken::Published) => return Err(process_id_in_use()),
+            // A reconnect cannot succeed either: the record is gone.
+            Err(ProcessIdTaken::Evicted) => return Err(process_replay_expired()),
             // `AlreadyExists` would send the caller to reconnect, which cannot
             // succeed until the other start publishes its process.
             Err(ProcessIdTaken::Starting) => {
@@ -2609,6 +2884,8 @@ impl Process for ExecutionService {
                 ));
             }
         };
+        // Only a new identity may displace another process's history.
+        let process_reservation = self.inner.processes.reserve(scope)?;
         let operation = reservation.begin()?;
         let request_lifetime = _start_admission.request_lifetime();
         let launch = ProcessLaunch {
