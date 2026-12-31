@@ -179,6 +179,9 @@ pub(super) struct UnboundWarmingSlot {
     /// Whether the rendered pod requires the egress forward-rules node label,
     /// narrowing its candidate workers to nodes that publish it.
     pub(super) requires_egress_forward_rules: bool,
+    /// Allowed Kubernetes node names when every required node-affinity term
+    /// pins `metadata.name` via `matchFields`.
+    pub(super) required_node_names: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -578,13 +581,14 @@ impl NodeHealthSnapshot {
             let mut cand: Vec<&mut WorkerSlotHeadroom> = workers
                 .iter_mut()
                 .filter(|w| {
-                    node_can_schedule_pool_config(
-                        &w.node,
-                        &eff,
-                        placement,
-                        req_env,
-                        pod.requires_egress_forward_rules,
-                    )
+                    pod_allows_worker(pod, &w.name)
+                        && node_can_schedule_pool_config(
+                            &w.node,
+                            &eff,
+                            placement,
+                            req_env,
+                            pod.requires_egress_forward_rules,
+                        )
                 })
                 .collect();
             subtract_pod_slots(&mut cand, req_slots);
@@ -816,17 +820,24 @@ impl NodeHealthSnapshot {
         1 + state.workers.as_ref().map_or(0, |ws| {
             ws.iter()
                 .filter(|w| {
-                    node_can_schedule_pool_config(
-                        &w.node,
-                        &eff,
-                        pl,
-                        req,
-                        pod.requires_egress_forward_rules,
-                    )
+                    pod_allows_worker(pod, &w.name)
+                        && node_can_schedule_pool_config(
+                            &w.node,
+                            &eff,
+                            pl,
+                            req,
+                            pod.requires_egress_forward_rules,
+                        )
                 })
                 .count()
         })
     }
+}
+
+fn pod_allows_worker(pod: &UnboundWarmingSlot, worker_name: &str) -> bool {
+    pod.required_node_names
+        .as_deref()
+        .is_none_or(|allowed| allowed.iter().any(|name| name == worker_name))
 }
 
 fn node_has_forward_rules_label(node: &Node) -> bool {

@@ -18,13 +18,13 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
 
 use super::{client_live_pods::ClientLivePods, unscheduled_pods::UnscheduledPods};
-use k8s_openapi::api::core::v1::{Container, ContainerStatus, Pod, PodCondition};
+use k8s_openapi::api::core::v1::{Container, ContainerStatus, NodeSelectorTerm, Pod, PodCondition};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::runtime::{reflector, watcher};
 use pplx_space_sandbox_pod::{
@@ -189,6 +189,7 @@ pub struct SandboxPodView {
     has_kueue_scheduling_gate: bool,
     requests_gpu: bool,
     required_source_pin: bool,
+    required_node_names: Option<Box<[Box<str>]>>,
     requires_environment_label: bool,
     requires_egress_forward_rules_label: bool,
     requires_node_services_ready: bool,
@@ -310,6 +311,14 @@ impl SandboxPodView {
     /// count.
     pub fn has_required_source_pin(&self) -> bool {
         self.required_source_pin
+    }
+
+    /// Allowed Kubernetes node names when every required node-affinity term
+    /// constrains `metadata.name` via `matchFields` (`In`). `None` when there
+    /// are no required terms or at least one term has no `metadata.name` `In`
+    /// constraint.
+    pub fn required_node_names(&self) -> Option<&[Box<str>]> {
+        self.required_node_names.as_deref()
     }
 
     /// Whether a required node-affinity term asks for an environment label
@@ -499,6 +508,7 @@ impl From<Pod> for SandboxPodView {
                     .any(|field| field.key == NODE_NAME_MATCH_FIELD && field.operator == "In")
             })
         });
+        let required_node_names = extract_required_node_names(required_terms);
         let requires_environment_label = required_terms.iter().any(|term| {
             term.match_expressions.as_ref().is_some_and(|expressions| {
                 expressions
@@ -583,6 +593,7 @@ impl From<Pod> for SandboxPodView {
             has_kueue_scheduling_gate,
             requests_gpu,
             required_source_pin,
+            required_node_names,
             requires_environment_label,
             requires_egress_forward_rules_label,
             requires_node_services_ready,
@@ -605,6 +616,37 @@ impl From<Pod> for SandboxPodView {
             },
         }
     }
+}
+
+fn extract_required_node_names(required_terms: &[NodeSelectorTerm]) -> Option<Box<[Box<str>]>> {
+    if required_terms.is_empty() {
+        return None;
+    }
+    let mut allowed = BTreeSet::new();
+    for term in required_terms {
+        let mut term_allowed: Option<BTreeSet<&str>> = None;
+        for field in term
+            .match_fields
+            .iter()
+            .flatten()
+            .filter(|field| field.key == NODE_NAME_MATCH_FIELD && field.operator == "In")
+        {
+            let values: BTreeSet<&str> = field
+                .values
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .filter(|value| !value.is_empty())
+                .collect();
+            term_allowed = Some(match term_allowed {
+                None => values,
+                Some(existing) => existing.intersection(&values).copied().collect(),
+            });
+        }
+        let term_allowed = term_allowed?;
+        allowed.extend(term_allowed.into_iter().map(Box::<str>::from));
+    }
+    Some(allowed.into_iter().collect())
 }
 
 fn container_requests_gpu(container: &Container) -> bool {

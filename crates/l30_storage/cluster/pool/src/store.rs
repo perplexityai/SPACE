@@ -2130,7 +2130,8 @@ impl WarmPoolStore {
                  pod_uid = COALESCE(NULLIF(BTRIM(pod_uid), ''), $4),
                  updated_at = NOW()
              WHERE id = $2
-               AND state = ANY($3)"
+               AND state = ANY($3)
+               AND ($4::text IS NULL OR NULLIF(BTRIM(pod_uid), '') IS NULL OR BTRIM(pod_uid) = $4)"
         ))
         .bind(claimed_state.as_str())
         .bind(slot_id)

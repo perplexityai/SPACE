@@ -1161,7 +1161,8 @@ impl Reconciler {
     /// budget and `pod_config`; the slot is skipped when the template's policy
     /// read with the slot row disagrees with it. When `settled_workers` is set
     /// (for move creates), the Pod's required node affinity restricts
-    /// scheduling to those settled worker hostnames.
+    /// scheduling to those settled worker `metadata.name` values via
+    /// `matchFields`.
     #[allow(
         clippy::too_many_arguments,
         reason = "the slot's config, Pod inputs, admitted forward-rules flag, settled workers and retention flag"
@@ -1440,6 +1441,7 @@ fn synthetic_unbound_warming_slots(config_id: Uuid, warming_count: i64) -> Vec<U
             requires_node_services_ready: false,
             unscoped: true,
             requires_egress_forward_rules: false,
+            required_node_names: None,
         })
         .collect()
 }
@@ -1472,6 +1474,9 @@ fn collect_unbound_warming_slots(
                     requires_node_services_ready: p.requires_node_services_ready(),
                     unscoped,
                     requires_egress_forward_rules: p.requires_egress_forward_rules_label(),
+                    required_node_names: p
+                        .required_node_names()
+                        .map(|names| names.iter().map(|name| name.to_string()).collect()),
                 })
             }
             // Before the pod reflector observes the pod, its creation-time environment and
@@ -1483,6 +1488,7 @@ fn collect_unbound_warming_slots(
                 requires_node_services_ready: false,
                 unscoped: true,
                 requires_egress_forward_rules: false,
+                required_node_names: None,
             }),
         })
         .collect()
@@ -1593,14 +1599,17 @@ fn create_warming_slot_result<T>(
 }
 
 /// Restricts a move-created Pod's required node affinity to the settled
-/// forward-rules worker hostnames that funded its move budget, so the
-/// scheduler cannot place it on a newly-labeled unsettled worker.
+/// forward-rules worker `metadata.name` values that funded its move budget, so
+/// the scheduler cannot place it on a newly-labeled unsettled worker.
+///
+/// Kubernetes `matchFields` for `metadata.name` allows only one value per
+/// requirement, so each existing `NodeSelectorTerm` is expanded into one ORed
+/// term per settled worker while preserving all existing `match_expressions`
+/// and `match_fields`.
 fn require_settled_workers(pod: &mut Pod, workers: &[String]) {
-    let requirement = NodeSelectorRequirement {
-        key: "kubernetes.io/hostname".to_string(),
-        operator: "In".to_string(),
-        values: Some(workers.to_vec()),
-    };
+    if workers.is_empty() {
+        return;
+    }
     let required = pod
         .spec
         .get_or_insert_default()
@@ -1610,16 +1619,23 @@ fn require_settled_workers(pod: &mut Pod, workers: &[String]) {
         .get_or_insert_default()
         .required_during_scheduling_ignored_during_execution
         .get_or_insert_default();
-    if required.node_selector_terms.is_empty() {
-        required.node_selector_terms.push(NodeSelectorTerm {
-            match_expressions: Some(vec![requirement]),
-            ..Default::default()
-        });
+    let existing = std::mem::take(&mut required.node_selector_terms);
+    let base_terms = if existing.is_empty() {
+        vec![NodeSelectorTerm::default()]
     } else {
-        for term in &mut required.node_selector_terms {
-            term.match_expressions
+        existing
+    };
+    for base in &base_terms {
+        for worker in workers {
+            let mut term = base.clone();
+            term.match_fields
                 .get_or_insert_default()
-                .push(requirement.clone());
+                .push(NodeSelectorRequirement {
+                    key: "metadata.name".to_string(),
+                    operator: "In".to_string(),
+                    values: Some(vec![worker.clone()]),
+                });
+            required.node_selector_terms.push(term);
         }
     }
 }

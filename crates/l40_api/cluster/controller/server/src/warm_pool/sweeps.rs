@@ -435,6 +435,7 @@ impl Reconciler {
             .await?;
         let delete_count = open_slots.len().saturating_sub(target);
         let labeled = placement.is_some_and(|pl| node_health.has_labeled_worker(pl));
+        let mut fallback_slots = None;
         if target > 0 && (delete_count > 0 || labeled) {
             let slots = self.move_slots(config, open_slots.clone(), node_health);
             if slots.iter().any(|slot| slot.old) {
@@ -446,14 +447,29 @@ impl Reconciler {
                         .await;
                 }
             }
+            fallback_slots = Some(slots);
         }
         let mut summary = ReconcileSummary::default();
+        if delete_count == 0 {
+            return Ok(summary);
+        }
+        let slots =
+            fallback_slots.unwrap_or_else(|| self.move_slots(config, open_slots, node_health));
+        let min_ready_floor = (target > 0).then_some(target);
 
-        for slot in open_slots.into_iter().rev().take(delete_count) {
+        for slot in slots
+            .into_iter()
+            .rev()
+            .filter(|slot| !slot.pod_slot_id_mismatch)
+            .take(delete_count)
+        {
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
             }
-            if self.delete_slot_pod(&slot).await? {
+            if self
+                .delete_slot_pod_with_uid(&slot.slot, slot.uid.as_deref(), min_ready_floor)
+                .await?
+            {
                 summary.deleted_excess_slots += 1;
             }
         }
@@ -474,16 +490,26 @@ impl Reconciler {
             .into_iter()
             .map(|slot| {
                 let slot_id = slot.id.to_string();
-                let pod = warm_pods.get(&slot.pod_name).filter(|pod| {
+                let cached_pod = warm_pods.get(&slot.pod_name);
+                let pod = cached_pod.filter(|pod| {
                     pod.annotation(SandboxPodKey::PoolSlotId) == Some(slot_id.as_str())
                 });
+                let slot_uid = slot
+                    .pod_uid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|uid| !uid.is_empty());
+                let pod_slot_id_mismatch = slot_uid.is_none()
+                    && cached_pod.is_some_and(|cached| {
+                        cached
+                            .annotation(SandboxPodKey::PoolSlotId)
+                            .is_some_and(|id| id != slot_id.as_str())
+                    });
                 let node = slot
                     .k8s_node_name
                     .as_deref()
                     .or_else(|| pod.and_then(|pod| pod.node_name()));
-                let uid = slot
-                    .pod_uid
-                    .as_deref()
+                let uid = slot_uid
                     .or_else(|| pod.and_then(|pod| pod.uid()))
                     .map(str::trim)
                     .filter(|uid| !uid.is_empty())
@@ -492,6 +518,7 @@ impl Reconciler {
                     old: node.is_some_and(|node| node_health.is_unlabeled_worker(node)),
                     long_old: node.is_some_and(|node| node_health.is_long_unlabeled_worker(node)),
                     uid,
+                    pod_slot_id_mismatch,
                     slot,
                 }
             })
@@ -883,6 +910,9 @@ pub(super) struct MoveSlot {
     pub(super) long_old: bool,
     /// The slot's Pod UID, from the row or the Pod cache.
     pub(super) uid: Option<String>,
+    /// True when the row has no stored Pod UID and the cached Pod with the
+    /// same name carries a different `PoolSlotId` annotation.
+    pub(super) pod_slot_id_mismatch: bool,
 }
 
 impl MoveSlot {

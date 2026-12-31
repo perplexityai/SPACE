@@ -907,6 +907,7 @@ fn the_forward_rules_slot_budget_counts_only_labeled_workers() {
                 requires_node_services_ready: true,
                 unscoped: false,
                 requires_egress_forward_rules,
+                required_node_names: None,
             }],
             None,
         );
@@ -1214,6 +1215,7 @@ fn node_health_snapshot_subtracts_per_node_network_slot_headroom() {
         requires_node_services_ready: true,
         unscoped,
         requires_egress_forward_rules: false,
+        required_node_names: None,
     };
     let u0 = [
         ubs("pend-unbound", false),
@@ -2646,6 +2648,7 @@ async fn move_slots(sim: &MoveSim) -> TestResult<Vec<MoveSlot>> {
             old: slot.k8s_node_name.as_deref() == Some("w-old"),
             long_old: false,
             uid: slot.pod_uid.clone(),
+            pod_slot_id_mismatch: false,
             slot,
         })
         .collect())
@@ -2749,6 +2752,7 @@ fn the_move_deletes_old_and_warming_slots_first() {
                     old: kind.starts_with('o'),
                     long_old: false,
                     uid: (!kind.ends_with('-')).then(|| "uid".to_owned()),
+                    pod_slot_id_mismatch: false,
                 }
             })
             .collect()
@@ -2983,9 +2987,10 @@ async fn warming_move_delete_checks_pool_slot_id_and_persists_uid_atomically() -
     Ok(())
 }
 
-/// Move-created Pods must carry a required `kubernetes.io/hostname` affinity
-/// restricted to settled forward-rules workers (excluding newly-labeled
-/// unsettled workers), while ordinary refill Pods keep normal placement.
+/// Move-created Pods must carry required `matchFields` on `metadata.name`
+/// (one ORed `NodeSelectorTerm` per settled worker, each preserving existing
+/// `match_expressions` and excluding newly-labeled unsettled workers), while
+/// ordinary refill Pods keep normal placement.
 #[tokio::test]
 async fn move_created_slots_require_settled_workers() -> TestResult {
     let db = pg_test_db().await?;
@@ -3001,10 +3006,12 @@ async fn move_created_slots_require_settled_workers() -> TestResult {
     let cfg = &reconciler.pod_config;
     let start = Instant::now();
 
-    // First pass at `start`: `w-settled` is labeled, `w-fresh` is not yet labeled.
+    // First pass at `start`: `w-settled-a` and `w-settled-b` are labeled,
+    // `w-fresh` is not yet labeled.
     let initial_nodes = node_store_from([
         wnode_slots("w-old", false, true, OK, Some("8")),
-        forward_rules_labeled(wnode_slots("w-settled", false, true, OK, Some("4"))),
+        forward_rules_labeled(wnode_slots("w-settled-a", false, true, OK, Some("4"))),
+        forward_rules_labeled(wnode_slots("w-settled-b", false, true, OK, Some("4"))),
         wnode_slots("w-fresh", false, true, OK, Some("4")),
     ]);
     NodeHealthSnapshot::capture(&initial_nodes, &reconciler.pod_cache.store, cfg)
@@ -3014,12 +3021,13 @@ async fn move_created_slots_require_settled_workers() -> TestResult {
             start,
         );
 
-    // After `FORWARD_RULES_LABEL_WAIT`: `w-settled` is settled and `w-fresh`
-    // has just been labeled (unsettled).
+    // After `FORWARD_RULES_LABEL_WAIT`: `w-settled-a` and `w-settled-b` are
+    // settled and `w-fresh` has just been labeled (unsettled).
     let now = start + FORWARD_RULES_LABEL_WAIT;
     let later_nodes = node_store_from([
         wnode_slots("w-old", false, true, OK, Some("8")),
-        forward_rules_labeled(wnode_slots("w-settled", false, true, OK, Some("4"))),
+        forward_rules_labeled(wnode_slots("w-settled-a", false, true, OK, Some("4"))),
+        forward_rules_labeled(wnode_slots("w-settled-b", false, true, OK, Some("4"))),
         forward_rules_labeled(wnode_slots("w-fresh", false, true, OK, Some("4"))),
     ]);
     let open = p.store.open_slots(p.config_id).await?;
@@ -3046,7 +3054,7 @@ async fn move_created_slots_require_settled_workers() -> TestResult {
     let summaries = reconcile_pass(&reconciler, &[&config], &snapshot, now).await?;
     assert_eq!(summaries[0].created_slots, 2);
 
-    let hostname_values = |pod: &Pod| -> Vec<String> {
+    fn required_terms(pod: &Pod) -> &[k8s_openapi::api::core::v1::NodeSelectorTerm] {
         pod.spec
             .as_ref()
             .and_then(|s| s.affinity.as_ref())
@@ -3055,27 +3063,55 @@ async fn move_created_slots_require_settled_workers() -> TestResult {
                 na.required_during_scheduling_ignored_during_execution
                     .as_ref()
             })
-            .into_iter()
-            .flat_map(|req| req.node_selector_terms.iter())
-            .flat_map(|term| term.match_expressions.iter().flatten())
-            .filter(|expr| expr.key == "kubernetes.io/hostname" && expr.operator == "In")
-            .flat_map(|expr| expr.values.iter().flatten().cloned())
+            .map(|req| req.node_selector_terms.as_slice())
+            .unwrap_or(&[])
+    }
+    let metadata_name_terms = |pod: &Pod| -> Vec<Vec<String>> {
+        required_terms(pod)
+            .iter()
+            .map(|term| {
+                term.match_fields
+                    .iter()
+                    .flatten()
+                    .filter(|expr| expr.key == "metadata.name" && expr.operator == "In")
+                    .flat_map(|expr| expr.values.iter().flatten().cloned())
+                    .collect()
+            })
             .collect()
     };
 
     let move_pods = created.lock().unwrap().clone();
     assert_eq!(move_pods.len(), 2);
     for pod in &move_pods {
+        let terms = required_terms(pod);
         assert_eq!(
-            hostname_values(pod),
-            vec!["w-settled".to_string()],
-            "move-created Pod must target only settled workers"
+            metadata_name_terms(pod),
+            vec![
+                vec!["w-settled-a".to_string()],
+                vec!["w-settled-b".to_string()],
+            ],
+            "move-created Pod must emit one ORed metadata.name matchFields term per settled worker"
+        );
+        for term in terms {
+            let exprs = term.match_expressions.as_deref().unwrap_or(&[]);
+            assert!(
+                !exprs.is_empty(),
+                "each ORed term must preserve existing match_expressions"
+            );
+            assert!(
+                exprs.iter().all(|e| e.key != "kubernetes.io/hostname"),
+                "move-created Pod should match metadata.name via matchFields, not kubernetes.io/hostname"
+            );
+        }
+        assert_eq!(
+            terms[0].match_expressions, terms[1].match_expressions,
+            "all ORed settled-worker terms must preserve identical match_expressions"
         );
     }
 
     // Mixed pass (target raised to 5 while 4 open and 2 old): creates 1
-    // ordinary refill Pod (no hostname restriction) and 2 move Pods (restricted
-    // to `w-settled`).
+    // ordinary refill Pod (no metadata.name matchFields restriction) and 2 move
+    // Pods (restricted to `w-settled-a` and `w-settled-b`).
     created.lock().unwrap().clear();
     p.set_target_ready(5).await?;
     let config = seeded_pool_config(&p.store, p.config_id).await;
@@ -3095,18 +3131,29 @@ async fn move_created_slots_require_settled_workers() -> TestResult {
     assert_eq!(summaries[0].created_slots, 3);
     let mixed_pods = created.lock().unwrap().clone();
     assert_eq!(mixed_pods.len(), 3);
-    let unrestricted = mixed_pods
+    let unrestricted: Vec<&Pod> = mixed_pods
         .iter()
-        .filter(|pod| hostname_values(pod).is_empty())
-        .count();
-    let settled_only = mixed_pods
+        .filter(|pod| metadata_name_terms(pod) == vec![Vec::<String>::new()])
+        .collect();
+    let settled_only: Vec<&Pod> = mixed_pods
         .iter()
-        .filter(|pod| hostname_values(pod) == vec!["w-settled".to_string()])
-        .count();
+        .filter(|pod| {
+            metadata_name_terms(pod)
+                == vec![
+                    vec!["w-settled-a".to_string()],
+                    vec!["w-settled-b".to_string()],
+                ]
+        })
+        .collect();
     assert_eq!(
-        (unrestricted, settled_only),
+        (unrestricted.len(), settled_only.len()),
         (1, 2),
         "ordinary refill keeps normal placement while move creates stay restricted to settled workers"
+    );
+    assert_eq!(
+        required_terms(unrestricted[0])[0].match_expressions,
+        required_terms(settled_only[0])[0].match_expressions,
+        "move-created terms must preserve the exact match_expressions of ordinary refill Pods"
     );
     Ok(())
 }
@@ -3136,4 +3183,242 @@ async fn no_compatible_node_group_trims_excess_slots_without_building() -> TestR
     assert_eq!(pass.created, 0);
     assert_eq!(sim.ready_count().await?, 2);
     Ok(())
+}
+
+/// Fallback excess-slot trimming (when no slot is on an unlabeled worker) skips
+/// a warming row whose cached Pod carries a different `PoolSlotId` annotation,
+/// and fences + deletes a matched excess slot with its exact UID precondition.
+#[tokio::test]
+async fn fallback_excess_trim_skips_mismatched_slot_id_and_sends_uid_precondition() -> TestResult {
+    let db = pg_test_db().await?;
+    let p = SeededPool::new(&db.pool, 0x9c).await?;
+    p.set_target_ready(1).await?;
+    set_pool_max_warming(&db.pool, p.config_id, 4).await?;
+    let ready = p.ready("pod-ready", "w-new").await?;
+    let matched = p.warming("pod-match").await?;
+    let mismatched = p.warming("pod-mismatch").await?;
+
+    let mut pod_match = wpod_state(&matched.pod_name, p.config_id, Some("w-new"), "Pending");
+    pod_match.metadata.uid = Some("uid-match".into());
+    pod_match
+        .metadata
+        .annotations
+        .get_or_insert_default()
+        .insert(SANDBOX_POOL_SLOT_ID_KEY.into(), matched.id.to_string());
+
+    let mut pod_mismatch = wpod_state(&mismatched.pod_name, p.config_id, Some("w-new"), "Pending");
+    pod_mismatch.metadata.uid = Some("uid-other".into());
+    pod_mismatch
+        .metadata
+        .annotations
+        .get_or_insert_default()
+        .insert(SANDBOX_POOL_SLOT_ID_KEY.into(), Uuid::now_v7().to_string());
+
+    let faults = Arc::new(MockKubeFaults::default());
+    let (kube, deleted, _) = mock_kube_faults(Some(Arc::clone(&faults)));
+    let mut reconciler = reconcile_test_reconciler(kube, p.store.clone(), db.pool.clone());
+    reconciler.pod_cache = pod_cache_from([pod_match, pod_mismatch]);
+    let cfg = &reconciler.pod_config;
+    let nodes = node_store_from([forward_rules_labeled(wnode_slots(
+        "w-new",
+        false,
+        true,
+        OK,
+        Some("4"),
+    ))]);
+    let snapshot = NodeHealthSnapshot::capture(&nodes, &reconciler.pod_cache.store, cfg);
+    let config = seeded_pool_config(&p.store, p.config_id).await;
+    let mut moving = false;
+
+    // Force a 409 on DELETE while `uid-match` is live so `pod-match` stays fenced
+    // with its persisted UID (proving the UID precondition was passed to both the
+    // fence and the DELETE).
+    *faults.live_pod_uid.lock().unwrap() = Some("uid-match".into());
+    faults.conflict_delete_once.store(true, Ordering::SeqCst);
+    let err = reconciler
+        .delete_excess_open_slots(&config, Some(None), &snapshot, &mut moving)
+        .await;
+    assert!(!moving);
+    assert!(err.is_err(), "expected 409 delete to surface after fencing");
+    assert_eq!(
+        *deleted.lock().unwrap(),
+        vec!["pod-match".to_owned()],
+        "fallback trim must skip mismatched PoolSlotId and target only the matched slot"
+    );
+
+    let (match_state, match_uid): (String, Option<String>) = sqlx::query_as(sql!(
+        "SELECT state, pod_uid FROM kubernetes_pool_slots WHERE id = $1"
+    ))
+    .bind(matched.id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        (match_state.as_str(), match_uid.as_deref()),
+        ("claimed", Some("uid-match")),
+        "fallback trim must persist the matched Pod UID when fencing"
+    );
+
+    let open_ids: Vec<Uuid> = p
+        .store
+        .open_slots(p.config_id)
+        .await?
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(open_ids.contains(&ready.id));
+    assert!(open_ids.contains(&mismatched.id));
+    assert!(!open_ids.contains(&matched.id));
+    Ok(())
+}
+
+/// `fence_open_slot_with_pod_uid` refuses to fence a slot whose stored `pod_uid`
+/// conflicts with the caller's expected UID, while still fencing on an exact match.
+#[tokio::test]
+async fn fence_open_slot_with_pod_uid_rejects_conflicting_stored_uid() -> TestResult {
+    let db = pg_test_db().await?;
+    let p = SeededPool::new(&db.pool, 0x9d).await?;
+    p.set_target_ready(1).await?;
+    let slot = p.ready("pod-uid-check", "w-new").await?;
+    let stored_uid = "uid-b";
+    sqlx::query(sql!(
+        "UPDATE kubernetes_pool_slots SET pod_uid = $1 WHERE id = $2"
+    ))
+    .bind(stored_uid)
+    .bind(slot.id)
+    .execute(&db.pool)
+    .await?;
+
+    let mut tx = db.pool.begin().await?;
+    let stale_fenced =
+        WarmPoolStore::fence_open_slot_with_pod_uid(&mut *tx, slot.id, Some("uid-stale-conflict"))
+            .await?;
+    tx.commit().await?;
+    assert!(
+        !stale_fenced,
+        "stale UID must not fence slot storing a different pod_uid"
+    );
+
+    let still_open = p.store.open_slots(p.config_id).await?;
+    assert_eq!(still_open.len(), 1);
+    assert_eq!(still_open[0].pod_uid.as_deref(), Some(stored_uid));
+
+    let mut tx = db.pool.begin().await?;
+    let exact_fenced =
+        WarmPoolStore::fence_open_slot_with_pod_uid(&mut *tx, slot.id, Some(stored_uid)).await?;
+    tx.commit().await?;
+    assert!(exact_fenced, "matching UID must fence the slot");
+    assert!(p.store.open_slots(p.config_id).await?.is_empty());
+    Ok(())
+}
+
+/// Next-tick unbound Pod replay extracts `metadata.name` `matchFields` from
+/// required node affinity and charges the Pod only against its allowed worker,
+/// leaving a freer fresher worker uncharged.
+#[test]
+fn unbound_replay_respects_metadata_name_match_fields() {
+    use k8s_openapi::api::core::v1::{
+        Affinity, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, PodSpec,
+    };
+
+    let cfg = pool_pod_config();
+    let mut pinned_pod = wpod_state("move-warming", Uuid::now_v7(), None, "Pending");
+    pinned_pod.spec = Some(PodSpec {
+        affinity: Some(Affinity {
+            node_affinity: Some(NodeAffinity {
+                required_during_scheduling_ignored_during_execution: Some(NodeSelector {
+                    node_selector_terms: vec![NodeSelectorTerm {
+                        match_fields: Some(vec![NodeSelectorRequirement {
+                            key: "metadata.name".into(),
+                            operator: "In".into(),
+                            values: Some(vec!["w-settled-b".into()]),
+                        }]),
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let view = SandboxPodView::from(pinned_pod);
+    assert_eq!(
+        view.required_node_names()
+            .map(|names| names.iter().map(AsRef::as_ref).collect::<Vec<_>>()),
+        Some(vec!["w-settled-b"])
+    );
+
+    // An OR term without metadata.name leaves the Pod unconstrained across nodes.
+    let mut unconstrained_pod = wpod_state("unconstrained", Uuid::now_v7(), None, "Pending");
+    unconstrained_pod.spec = Some(PodSpec {
+        affinity: Some(Affinity {
+            node_affinity: Some(NodeAffinity {
+                required_during_scheduling_ignored_during_execution: Some(NodeSelector {
+                    node_selector_terms: vec![
+                        NodeSelectorTerm {
+                            match_fields: Some(vec![NodeSelectorRequirement {
+                                key: "metadata.name".into(),
+                                operator: "In".into(),
+                                values: Some(vec!["w-settled-b".into()]),
+                            }]),
+                            ..Default::default()
+                        },
+                        NodeSelectorTerm::default(),
+                    ],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert!(
+        SandboxPodView::from(unconstrained_pod)
+            .required_node_names()
+            .is_none()
+    );
+
+    // w-settled-b has 1 free slot (settled), while w-fresh-c has 5 free slots (fresher).
+    let mut ages = ForwardRulesLabelAges::default();
+    let start = Instant::now();
+    let settled_only = node_store_from([forward_rules_labeled(wnode_slots(
+        "w-settled-b",
+        false,
+        true,
+        OK,
+        Some("1"),
+    ))]);
+    let empty_pods = pod_cache_from([]);
+    NodeHealthSnapshot::capture(&settled_only, &empty_pods.store, &cfg)
+        .record_forward_rules_labels(&mut ages, &cfg, start);
+
+    let both_nodes = node_store_from([
+        forward_rules_labeled(wnode_slots("w-settled-b", false, true, OK, Some("1"))),
+        forward_rules_labeled(wnode_slots("w-fresh-c", false, true, OK, Some("5"))),
+    ]);
+    let mut snap = NodeHealthSnapshot::capture(&both_nodes, &empty_pods.store, &cfg);
+    snap.record_forward_rules_labels(&mut ages, &cfg, start + FORWARD_RULES_LABEL_WAIT);
+
+    snap.charge_unbound_warming_pods(
+        &[UnboundWarmingSlot {
+            pod_name: "move-warming".into(),
+            requested_slots: 1,
+            required_environment: None,
+            requires_node_services_ready: false,
+            unscoped: false,
+            requires_egress_forward_rules: true,
+            required_node_names: view
+                .required_node_names()
+                .map(|names| names.iter().map(|n| n.to_string()).collect()),
+        }],
+        None,
+    );
+
+    // w-settled-b's single slot was charged, so no move budget remains on settled workers.
+    assert_eq!(snap.reserve_move_budget(5, &cfg, None, None).granted, 0);
+    // w-fresh-c was NOT charged and keeps all 5 of its slots.
+    assert_eq!(
+        snap.reserve_slot_budget(5, &cfg, None, None, true),
+        (5, Some(5))
+    );
 }
