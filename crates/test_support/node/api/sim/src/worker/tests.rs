@@ -519,6 +519,7 @@ async fn generation_suspend_returns_exact_artifact_and_fences_older_requests() {
             sandbox_id: "sbx-generation".to_string(),
             execution_generation: 2,
             action: sbx::TeardownSuspendAction::BeginOrJoin as i32,
+            pod_uid: None,
         }))
         .await
         .unwrap()
@@ -535,6 +536,7 @@ async fn generation_suspend_returns_exact_artifact_and_fences_older_requests() {
             sandbox_id: "sbx-generation".to_string(),
             execution_generation: 2,
             action: sbx::TeardownSuspendAction::ObserveOnly as i32,
+            pod_uid: None,
         }))
         .await
         .unwrap()
@@ -550,6 +552,7 @@ async fn generation_suspend_returns_exact_artifact_and_fences_older_requests() {
             sandbox_id: "sbx-generation".to_string(),
             execution_generation: 1,
             action: sbx::TeardownSuspendAction::ObserveOnly as i32,
+            pod_uid: None,
         }))
         .await
         .unwrap()

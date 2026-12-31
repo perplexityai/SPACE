@@ -344,6 +344,7 @@ where
                     sandbox_id: sandbox_id.to_string(),
                     execution_generation: execution_generation.get(),
                     action: pplx_space_sbx_mgr_client::proto::TeardownSuspendAction::BeginOrJoin as i32,
+                    pod_uid: None,
                 },
             );
             request.metadata_mut().insert(
@@ -556,6 +557,7 @@ pub async fn observe_generation_teardown_with_node_api(
                 sandbox_id: sandbox_id.to_string(),
                 execution_generation: execution_generation.get(),
                 action: pplx_space_sbx_mgr_client::proto::TeardownSuspendAction::ObserveOnly as i32,
+                pod_uid: None,
             },
             NODE_RPC_TIMEOUT,
         )

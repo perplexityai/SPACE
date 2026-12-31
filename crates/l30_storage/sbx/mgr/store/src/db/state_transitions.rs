@@ -1102,13 +1102,22 @@ pub fn begin_suspend(conn: &Connection, id: &str, artifact_id: LocalArtifactId) 
     Ok(changed == 1)
 }
 
+/// Begin the teardown suspend of `execution_generation`: claim its job and
+/// move the `paused` row to `suspending`. When the generation's job records
+/// a pod and the sandbox's route names another, the transaction is refused
+/// with [`TeardownSuspendClaimError::OtherPod`] before anything else is
+/// written (see [`end_teardown_suspend_for_other_pod_in`]).
 pub fn begin_teardown_suspend(
     conn: &Connection,
     id: &str,
     execution_generation: ExecutionGeneration,
     artifact_id: LocalArtifactId,
-) -> Result<SupersededTeardownGeneration> {
+) -> std::result::Result<SupersededTeardownGeneration, TeardownSuspendClaimError> {
     let tx = immediate_transaction(conn)?;
+    if let Some(answer) = end_teardown_suspend_for_other_pod_in(&tx, id, execution_generation)? {
+        tx.commit()?;
+        return Err(TeardownSuspendClaimError::OtherPod(answer));
+    }
     let claim = ensure_teardown_suspend_operation(&tx, id, execution_generation)?;
     mark_teardown_suspend_operation_running(&tx, id, execution_generation)?;
     let changed = tx.execute(
@@ -1136,7 +1145,7 @@ pub fn begin_teardown_suspend(
         params![now()?, id, artifact_id.to_string()],
     )?;
     if changed != 1 {
-        return Err(Error::no_rows());
+        return Err(Error::no_rows().into());
     }
     tx.commit()?;
     emit_teardown_suspend_lease_claim(id, execution_generation, claim);

@@ -10224,6 +10224,7 @@ pub(crate) mod service_tests {
             sandbox_id: sandbox_id.into(),
             execution_generation,
             action: action as i32,
+            pod_uid: None,
         }
     }
 
@@ -13247,6 +13248,12 @@ pub(crate) mod service_tests {
     #[case::cleanup_episode("cleanup_episode", 7, None, TeardownSuspendOutcome::Pending)]
     #[case::pending_suspend_job("pending_suspend_job", 7, None, TeardownSuspendOutcome::Pending)]
     #[case::failed_suspend_job("failed_suspend_job", 7, None, TeardownSuspendOutcome::Pending)]
+    #[case::other_pod_suspend_job(
+        "other_pod_suspend_job",
+        7,
+        None,
+        TeardownSuspendOutcome::Superseded
+    )]
     #[case::completed_suspend_job(
         "completed_suspend_job",
         7,
@@ -13330,10 +13337,27 @@ pub(crate) mod service_tests {
             }
             if matches!(
                 case,
-                "pending_suspend_job" | "failed_suspend_job" | "completed_suspend_job"
+                "pending_suspend_job"
+                    | "failed_suspend_job"
+                    | "other_pod_suspend_job"
+                    | "completed_suspend_job"
             ) {
                 crate::db::claim_teardown_suspend_operation(&conn, &id, generation).unwrap();
-                if case == "failed_suspend_job" {
+                if case == "other_pod_suspend_job" {
+                    // A job ended because another pod held the sandbox.
+                    let operation = crate::db::teardown_suspend_status(&conn, &id)
+                        .unwrap()
+                        .unwrap()
+                        .operation
+                        .unwrap();
+                    pplx_space_common_jobs::db::fail_job_permanent(
+                        conn.raw(),
+                        &operation.job_id,
+                        crate::db::TeardownSuspendFailure::OtherPod.as_str(),
+                        None,
+                    )
+                    .unwrap();
+                } else if case == "failed_suspend_job" {
                     let operation = crate::db::teardown_suspend_status(&conn, &id)
                         .unwrap()
                         .unwrap()

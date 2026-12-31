@@ -344,15 +344,18 @@ pub(crate) async fn advertise_guarded_policy_delivery(
 }
 
 /// Advertise that GuardedCreate, GuardedStart, StopExecution and
-/// DeleteExecution are served. This build serves all four, so it is serving
-/// from startup.
+/// DeleteExecution are served, and, under the v2 service, GuardedWake and the
+/// pod UID compares in GuardedCreate and PrepareTeardownSuspend. This build
+/// serves all of them, so both services are serving from startup.
 pub(crate) async fn advertise_guarded_lifecycle(reporter: &tonic_health::server::HealthReporter) {
-    reporter
-        .set_service_status(
-            pplx_space_sbx_mgr_client::GUARDED_LIFECYCLE_HEALTH_SERVICE,
-            tonic_health::ServingStatus::Serving,
-        )
-        .await;
+    for service in [
+        pplx_space_sbx_mgr_client::GUARDED_LIFECYCLE_HEALTH_SERVICE,
+        pplx_space_sbx_mgr_client::GUARDED_LIFECYCLE_V2_HEALTH_SERVICE,
+    ] {
+        reporter
+            .set_service_status(service, tonic_health::ServingStatus::Serving)
+            .await;
+    }
 }
 
 /// Probe the installed gateway at startup and whenever it changes, checking

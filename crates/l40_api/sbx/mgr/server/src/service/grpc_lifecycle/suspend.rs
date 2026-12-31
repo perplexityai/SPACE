@@ -489,10 +489,34 @@ impl SandboxManagerService {
             // the state it expects instead of overwriting whatever it finds.
             {
                 let db = self.db_conn()?;
-                require_state_write_from(
-                    crate::db::update_state_from(&db, &sandbox.id, &crate::db::edges::PAUSE_BEGIN),
-                    "begin checkpoint pause",
-                )?;
+                let outcome = match context.durability.execution_generation() {
+                    Some(execution_generation) => {
+                        match crate::db::update_state_from_for_teardown_suspend(
+                            &db,
+                            &sandbox.id,
+                            execution_generation,
+                            &crate::db::edges::PAUSE_BEGIN,
+                        ) {
+                            Ok(outcome) => Ok(outcome),
+                            Err(crate::db::TeardownSuspendClaimError::OtherPod(answer)) => {
+                                return Err(
+                                    super::teardown_suspend::teardown_suspend_other_pod_status(
+                                        answer,
+                                    ),
+                                );
+                            }
+                            Err(crate::db::TeardownSuspendClaimError::Database(error)) => {
+                                Err(error)
+                            }
+                        }
+                    }
+                    None => crate::db::update_state_from(
+                        &db,
+                        &sandbox.id,
+                        &crate::db::edges::PAUSE_BEGIN,
+                    ),
+                };
+                require_state_write_from(outcome, "begin checkpoint pause")?;
             }
             self.watchdog.record_lifecycle_edge(&sandbox.id).await;
             let guest_preparation_budget = context.guest_preparation_budget();
@@ -649,13 +673,20 @@ impl SandboxManagerService {
                 }
                 SuspendDurability::RemoteBeforeTeardown {
                     execution_generation,
-                } => crate::db::begin_teardown_suspend(
+                } => match crate::db::begin_teardown_suspend(
                     &db,
                     &sandbox.id,
                     execution_generation,
                     local_artifact_id,
-                )
-                .map(|_| ()),
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(crate::db::TeardownSuspendClaimError::OtherPod(answer)) => {
+                        return Err(super::teardown_suspend::teardown_suspend_other_pod_status(
+                            answer,
+                        ));
+                    }
+                    Err(crate::db::TeardownSuspendClaimError::Database(error)) => Err(error),
+                },
             }
             .map_err(|e| Status::internal(format!("db error: {e}")))?;
         }
