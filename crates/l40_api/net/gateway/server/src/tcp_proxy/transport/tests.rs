@@ -82,6 +82,29 @@ async fn connect_fails_when_the_proxy_does_not_open_a_tunnel() {
         (b"HTTP/2 200\r\n\r\n", ProxyError::Malformed),
         (b"HTTP/1.1 +20 OK\r\n\r\n", ProxyError::Malformed),
         (b"SSH-2.0-x\r\n\r\n", ProxyError::Malformed),
+        (
+            b"HTTP/1.1 200 OK\r\nnot-a-header\r\n\r\n",
+            ProxyError::Malformed,
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nVia: proxy\r\n folded\r\n\r\n",
+            ProxyError::Malformed,
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nVia : proxy\r\n\r\n",
+            ProxyError::Malformed,
+        ),
+        (b"HTTP/1.1 200 OK\r\n: proxy\r\n\r\n", ProxyError::Malformed),
+        (
+            b"HTTP/1.1 200 OK\nVia: proxy\r\n\r\n",
+            ProxyError::Malformed,
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nVia: a\rb\r\n\r\n",
+            ProxyError::Malformed,
+        ),
+        (b"HTTP/1.1 200 O\x00K\r\n\r\n", ProxyError::Malformed),
+        (b"\r\n\r\n", ProxyError::Malformed),
         (b"HTTP/1.1 200 OK\r\n", ProxyError::Closed),
         (b"", ProxyError::Closed),
     ] {
@@ -90,6 +113,19 @@ async fn connect_fails_when_the_proxy_does_not_open_a_tunnel() {
             Err(Error::Proxy(error)) => assert_eq!(error, expected, "{reply:?}"),
             other => panic!("{reply:?}: unexpected outcome {other:?}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn connect_accepts_well_formed_reply_heads() {
+    for reply in [
+        &b"HTTP/1.1 200\r\n\r\n"[..],
+        b"HTTP/1.1 200 \r\n\r\n",
+        b"HTTP/1.0 204 No Content\r\nVia: 1.1 proxy\r\nX-Empty:\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nProxy-Agent: a\tb \xc3\xa9\r\n\r\n",
+    ] {
+        let (_, outcome) = handshake(reply).await;
+        assert!(outcome.is_ok(), "{reply:?}: {outcome:?}");
     }
 }
 
@@ -114,4 +150,29 @@ async fn dialer_refuses_the_proxy_address_without_dialing() {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::ProxyAddress), "{error:?}");
+}
+
+/// A proxy that accepts the connection and never replies must not hold the
+/// guest past the connect deadline. Needs `SO_MARK`, as every gateway dial.
+#[tokio::test]
+async fn a_proxy_that_accepts_and_stalls_fails_at_the_deadline() {
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(address) = proxy.local_addr().unwrap() else {
+        panic!("the test proxy listens on IPv4");
+    };
+    let stalled = tokio::spawn(async move {
+        let (connection, _) = proxy.accept().await.unwrap();
+        std::future::pending::<()>().await;
+        drop(connection);
+    });
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_through(address, TARGET.parse().unwrap(), Duration::from_millis(200)),
+    )
+    .await
+    .expect("the deadline must end the stalled handshake");
+
+    assert!(matches!(outcome, Err(Error::Timeout)), "{outcome:?}");
+    stalled.abort();
 }

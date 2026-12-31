@@ -2,7 +2,11 @@
 //! configured upstream proxy.
 use crate::orig_dst;
 use crate::upstream_proxy::{Route, UpstreamProxy};
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::{SocketAddr, SocketAddrV4},
+    time::Duration,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -56,6 +60,17 @@ impl Error {
             Self::Io(error) => Some(error.kind()),
         }
     }
+
+    /// The fixed label of a failure that only the upstream proxy causes, so
+    /// that a proxy refusal is not reported the same as a timeout. `None` for
+    /// the failures that a direct dial also has, which keep their labels.
+    pub(super) const fn proxy_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::ProxyAddress => Some("upstream_proxy_address"),
+            Self::Proxy(error) => Some(error.reason()),
+            Self::Timeout | Self::Io(_) => None,
+        }
+    }
 }
 
 /// Dials the origin of a flow that policy has already admitted. The address
@@ -71,20 +86,28 @@ impl Dialer {
         Self { upstream_proxy }
     }
 
-    /// The deadline covers the proxy handshake too, so a proxy that accepts
-    /// and then stalls holds the guest no longer than an unreachable origin.
     pub(super) async fn connect(self, dst: SocketAddr) -> Result<TcpStream, Error> {
         match UpstreamProxy::route(self.upstream_proxy, dst) {
             Route::Direct => connect_marked(dst).await,
             Route::ProxyAddress => Err(Error::ProxyAddress),
-            Route::Proxy(proxy) => tokio::time::timeout(CONNECT_TIMEOUT, async {
-                let stream = connect_marked(SocketAddr::V4(proxy)).await?;
-                connect_tunnel(stream, dst).await
-            })
-            .await
-            .map_err(|_| Error::Timeout)?,
+            Route::Proxy(proxy) => connect_through(proxy, dst, CONNECT_TIMEOUT).await,
         }
     }
+}
+
+/// The deadline covers the proxy handshake too, so a proxy that accepts and
+/// then stalls holds the guest no longer than an unreachable origin.
+async fn connect_through(
+    proxy: SocketAddrV4,
+    dst: SocketAddr,
+    deadline: Duration,
+) -> Result<TcpStream, Error> {
+    tokio::time::timeout(deadline, async {
+        let stream = connect_marked(SocketAddr::V4(proxy)).await?;
+        connect_tunnel(stream, dst).await
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
 }
 
 /// `SO_MARK` keeps the reply from being re-captured by this gateway's own TPROXY
@@ -133,7 +156,7 @@ where
     stream.write_all(request.as_bytes()).await?;
     stream.flush().await?;
     let head = read_response_head(&mut stream).await?;
-    match status_code(&head) {
+    match response_status(&head) {
         Some(status) if (200..300).contains(&status) => Ok(stream),
         Some(status) => Err(ProxyError::Refused(status).into()),
         None => Err(ProxyError::Malformed.into()),
@@ -160,19 +183,74 @@ where
     Ok(head)
 }
 
-fn status_code(head: &[u8]) -> Option<u16> {
-    let line = head.split(|byte| *byte == b'\n').next()?;
-    let line = line.strip_suffix(b"\r")?;
+/// Checks the whole reply head, not only its status line: a reply that is not
+/// a well-formed HTTP/1.x head is not a proxy that opened a tunnel, whatever
+/// its status. `head` ends with the empty line.
+fn response_status(head: &[u8]) -> Option<u16> {
+    let mut lines = head
+        .strip_suffix(b"\r\n")?
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r\n"));
+    let status = status_code(lines.next()??)?;
+    lines
+        .all(|line| line.is_some_and(is_header_field))
+        .then_some(status)
+}
+
+fn status_code(line: &[u8]) -> Option<u16> {
     let mut parts = line.splitn(3, |byte| *byte == b' ');
     let version = parts.next()?;
     let status = parts.next()?;
+    let reason = parts.next().unwrap_or_default();
     if !matches!(version, b"HTTP/1.0" | b"HTTP/1.1")
         || status.len() != 3
         || !status.iter().all(u8::is_ascii_digit)
+        || !reason.iter().copied().all(is_field_byte)
     {
         return None;
     }
     std::str::from_utf8(status).ok()?.parse().ok()
+}
+
+/// `name: value` with a token name. A continuation line (obsolete line
+/// folding) and white space before the colon are not valid in a reply.
+fn is_header_field(line: &[u8]) -> bool {
+    let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+        return false;
+    };
+    let (name, colon_and_value) = line.split_at(colon);
+    let value = colon_and_value
+        .split_first()
+        .map_or(&[][..], |(_, value)| value);
+    !name.is_empty()
+        && name.iter().copied().all(is_token_byte)
+        && value.iter().copied().all(is_field_byte)
+}
+
+const fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Visible characters, space, tab and `obs-text`: no other control bytes.
+const fn is_field_byte(byte: u8) -> bool {
+    byte == b'\t' || (byte >= b' ' && byte != 0x7f)
 }
 
 #[cfg(test)]

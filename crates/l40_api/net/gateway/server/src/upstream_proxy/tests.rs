@@ -103,55 +103,88 @@ fn environment_with_an_invalid_value_is_an_error() {
 }
 
 #[test]
-fn routes_public_destinations_through_the_proxy_and_private_ones_direct() {
+fn routes_only_globally_routable_ipv4_through_the_proxy() {
     let configured = Some(proxy("http://10.0.0.5:3128"));
-    let public: SocketAddr = "203.0.113.9:443".parse().unwrap();
-    let public_v6: SocketAddr = "[2001:db8::9]:443".parse().unwrap();
     let proxy_address = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 5), 3128);
+    let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
 
     assert_eq!(UpstreamProxy::route(None, public), Route::Direct);
-    assert_eq!(
-        UpstreamProxy::route(configured, public),
-        Route::Proxy(proxy_address)
-    );
-    assert_eq!(
-        UpstreamProxy::route(configured, public_v6),
-        Route::Proxy(proxy_address)
-    );
-    for private in ["10.1.2.3:443", "172.16.0.1:80", "192.168.1.1:22"] {
+    for global in [
+        "93.184.216.34:443",
+        "1.1.1.1:53",
+        "100.63.255.255:443",
+        "100.128.0.0:443",
+        "192.0.0.9:443",
+        "198.17.255.255:443",
+        "198.20.0.0:443",
+        "223.255.255.255:443",
+        "[::ffff:93.184.216.34]:443",
+    ] {
         assert_eq!(
-            UpstreamProxy::route(configured, private.parse().unwrap()),
+            UpstreamProxy::route(configured, global.parse().unwrap()),
+            Route::Proxy(proxy_address),
+            "{global}"
+        );
+    }
+    for direct in [
+        "0.1.2.3:443",
+        "10.1.2.3:443",
+        "172.16.0.1:80",
+        "192.168.1.1:22",
+        "100.64.0.1:443",
+        "100.127.255.255:443",
+        "127.0.0.1:443",
+        "169.254.0.21:443",
+        "169.254.169.254:80",
+        "192.0.0.8:443",
+        "192.0.2.9:443",
+        "198.18.0.1:443",
+        "198.19.255.255:443",
+        "198.51.100.9:443",
+        "203.0.113.9:443",
+        "224.0.0.1:443",
+        "240.0.0.1:443",
+        "255.255.255.255:443",
+        "[2606:4700::1111]:443",
+        "[fd00::1]:443",
+    ] {
+        assert_eq!(
+            UpstreamProxy::route(configured, direct.parse().unwrap()),
             Route::Direct,
-            "{private}"
+            "{direct}"
         );
     }
 }
 
 #[test]
 fn guest_flows_to_the_proxy_address_are_refused_on_every_port() {
-    for configured in ["http://10.0.0.5:3128", "http://203.0.113.5:3128"] {
+    for configured in ["http://10.0.0.5:3128", "http://93.184.216.5:3128"] {
         let configured = proxy(configured);
         let ip = *configured.address().ip();
-        for port in [3128, 80, 443, 22] {
+        for dst in [
+            SocketAddr::from((ip, 3128)),
+            SocketAddr::from((ip, 443)),
+            SocketAddr::from((ip.to_ipv6_mapped(), 3128)),
+        ] {
             assert_eq!(
-                UpstreamProxy::route(Some(configured), SocketAddr::from((ip, port))),
+                UpstreamProxy::route(Some(configured), dst),
                 Route::ProxyAddress,
-                "{ip}:{port}"
+                "{dst}"
             );
         }
     }
 }
 
 #[test]
-fn public_udp_is_refused_except_dns_and_private_udp_stays_direct() {
+fn globally_routable_udp_is_refused_except_dns() {
     let configured = Some(proxy("http://10.0.0.5:3128"));
     for (dst, refused) in [
-        ("203.0.113.9:443", true),
-        ("203.0.113.9:123", true),
-        ("[2001:db8::9]:443", true),
-        ("203.0.113.9:53", false),
+        ("93.184.216.34:443", true),
+        ("93.184.216.34:123", true),
+        ("93.184.216.34:53", false),
         ("10.1.2.3:443", false),
         ("192.168.1.1:5353", false),
+        ("100.64.0.1:443", false),
         ("10.0.0.5:53", true),
         ("10.0.0.5:3128", true),
     ] {
@@ -163,6 +196,6 @@ fn public_udp_is_refused_except_dns_and_private_udp_stays_direct() {
     }
     assert!(!UpstreamProxy::refuses_udp(
         None,
-        "203.0.113.9:443".parse().unwrap()
+        "93.184.216.34:443".parse().unwrap()
     ));
 }

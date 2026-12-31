@@ -91,7 +91,8 @@ pub struct TcpProxyConfig {
     /// emits a structured per-flow log of each TLS ClientHello SNI scan. Gated so
     /// the hot path stays quiet outside an operator's debug window.
     pub debug_state: GatewayDebugState,
-    /// When set, admitted public TCP flows are dialed through this proxy.
+    /// When set, admitted TCP flows to globally routable IPv4 addresses are
+    /// dialed through this proxy.
     pub upstream_proxy: Option<UpstreamProxy>,
     pub shutdown_token: CancellationToken,
 }
@@ -103,38 +104,43 @@ pub struct TcpProxyConfig {
 /// gateway is a per-sandbox process: the id is set once at startup and lives
 /// until process exit.
 pub async fn run(config: TcpProxyConfig) -> io::Result<()> {
-    let TcpProxyConfig {
-        sandbox_id,
-        listener,
-        stats,
-        network_state,
-        tls_interception,
-        reserved_dns,
-        known_egress_state,
-        debug_state,
-        upstream_proxy,
-        shutdown_token,
-    } = config;
-
-    let proxy_shutdown_token = shutdown_token.child_token();
-    let result = TcpProxy {
-        sandbox_id,
-        stats,
-        network_state,
-        tls_interception,
-        reserved_dns,
-        known_egress_state,
-        debug_state,
-        dialer: transport::Dialer::new(upstream_proxy),
-        shutdown_token: proxy_shutdown_token.clone(),
-        refusal_warnings: Arc::default(),
-        peek_budget: sniff::PeekBudget::DEFAULT,
-    }
-    .accept_loop(listener)
-    .await;
+    let (proxy, listener) = TcpProxy::new(config);
+    let proxy_shutdown_token = proxy.shutdown_token.clone();
+    let result = proxy.accept_loop(listener).await;
 
     proxy_shutdown_token.cancel();
     result
+}
+
+impl TcpProxy {
+    fn new(config: TcpProxyConfig) -> (Self, TcpListener) {
+        let TcpProxyConfig {
+            sandbox_id,
+            listener,
+            stats,
+            network_state,
+            tls_interception,
+            reserved_dns,
+            known_egress_state,
+            debug_state,
+            upstream_proxy,
+            shutdown_token,
+        } = config;
+        let proxy = Self {
+            sandbox_id,
+            stats,
+            network_state,
+            tls_interception,
+            reserved_dns,
+            known_egress_state,
+            debug_state,
+            dialer: transport::Dialer::new(upstream_proxy),
+            shutdown_token: shutdown_token.child_token(),
+            refusal_warnings: Arc::default(),
+            peek_budget: sniff::PeekBudget::DEFAULT,
+        };
+        (proxy, listener)
+    }
 }
 
 /// Per-sandbox proxy state, cloned into each connection task.
@@ -243,7 +249,9 @@ impl FlowOutcome {
             Self::HandledDns { .. } => ("handled", "reserved_dns"),
             Self::InspectedTls => ("relayed", "inspected_tls"),
             Self::RelayFailed(RelayFailure::Inspected(_)) => ("relay_failed", "inspected_http"),
-            Self::RelayFailed(RelayFailure::Connect(_)) => ("relay_failed", "connect"),
+            Self::RelayFailed(RelayFailure::Connect(error)) => {
+                ("relay_failed", error.proxy_reason().unwrap_or("connect"))
+            }
             Self::RelayFailed(RelayFailure::Plaintext(error)) => ("relay_failed", error.reason()),
             Self::RelayFailed(RelayFailure::Transfer { .. } | RelayFailure::ReservedDns(_)) => {
                 ("relay_failed", "transfer")

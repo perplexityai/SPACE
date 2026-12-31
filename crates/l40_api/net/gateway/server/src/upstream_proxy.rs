@@ -55,6 +55,13 @@ pub(crate) enum Route {
 }
 
 impl UpstreamProxy {
+    /// A proxy at an address that [`FromStr`] refuses, such as loopback, so
+    /// that tests can run a local proxy.
+    #[cfg(test)]
+    pub(crate) const fn for_test(address: SocketAddrV4) -> Self {
+        Self { address }
+    }
+
     #[must_use]
     pub const fn address(self) -> SocketAddrV4 {
         self.address
@@ -79,24 +86,31 @@ impl UpstreamProxy {
         Self::from_environment(&pplx_space_env_vars::ProcessEnvironment)
     }
 
-    /// Private (RFC 1918) destinations stay direct: the proxy is for public
-    /// egress, and a remote proxy cannot reach the node's private network.
-    /// The guest firewall already limits which private destinations reach the
-    /// gateway, and this routing does not change that.
+    /// Only a globally routable IPv4 destination goes through the proxy. Every
+    /// other destination stays direct, as without a proxy: private and shared
+    /// address space, benchmarking, documentation and reserved ranges, and
+    /// link-local (the guest's own address and the platform guardrails) are
+    /// not on the internet, and a remote proxy cannot reach the node's own
+    /// networks. The guest firewall and the policy already limit which of
+    /// these destinations reach the gateway, and this routing does not change
+    /// that. IPv6 also stays direct: the gateway listens and dials on IPv4
+    /// only, so an IPv6 destination fails as it does without a proxy.
     pub(crate) fn route(proxy: Option<Self>, dst: SocketAddr) -> Route {
         let Some(proxy) = proxy else {
             return Route::Direct;
         };
-        match dst.ip() {
+        match dst.ip().to_canonical() {
             IpAddr::V4(ip) if ip == *proxy.address.ip() => Route::ProxyAddress,
-            IpAddr::V4(ip) if ip.is_private() => Route::Direct,
-            IpAddr::V4(_) | IpAddr::V6(_) => Route::Proxy(proxy.address),
+            IpAddr::V4(ip) if globally_routable(ip) => Route::Proxy(proxy.address),
+            IpAddr::V4(_) | IpAddr::V6(_) => Route::Direct,
         }
     }
 
     /// UDP cannot go through an HTTP `CONNECT` proxy, so with a proxy set the
-    /// gateway refuses public UDP and does not send it direct. DNS on port 53
-    /// keeps its own path, and private UDP stays direct, as private TCP does.
+    /// gateway refuses UDP to a globally routable address and does not send it
+    /// direct. UDP DNS on port 53 stays direct, and so does UDP to any other
+    /// address, as TCP does. TCP to port 53 is not DNS for this rule: it goes
+    /// through the proxy as other TCP does.
     pub(crate) fn refuses_udp(proxy: Option<Self>, dst: SocketAddr) -> bool {
         match Self::route(proxy, dst) {
             Route::Direct => false,
@@ -137,6 +151,27 @@ impl FromStr for UpstreamProxy {
         }
         Ok(Self { address })
     }
+}
+
+/// The addresses that are on the internet: the IANA special-purpose ranges
+/// out, as in the unstable `Ipv4Addr::is_global`, and multicast out too,
+/// because TCP cannot use it.
+fn globally_routable(ip: Ipv4Addr) -> bool {
+    let [a, b, c, d] = ip.octets();
+    let shared = a == 100 && (b & 0b1100_0000) == 64;
+    let protocol_assignments = a == 192 && b == 0 && c == 0 && d != 9 && d != 10;
+    let benchmarking = a == 198 && (b & 0xfe) == 18;
+    let reserved = a >= 240;
+    !(a == 0
+        || ip.is_private()
+        || shared
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || protocol_assignments
+        || ip.is_documentation()
+        || benchmarking
+        || ip.is_multicast()
+        || reserved)
 }
 
 /// Addresses that the gateway cannot use as a proxy. The platform hard-deny
