@@ -5,6 +5,7 @@ use clap::Parser;
 use pplx_space_net_common::DomainName;
 use pplx_space_net_gateway::InitialPolicyState;
 use pplx_space_net_gateway::tcp_proxy::TcpDomainAuthorizationMode;
+use pplx_space_net_gateway::upstream_proxy::{UPSTREAM_PROXY_ENV, UpstreamProxy};
 use pplx_space_net_gateway::{NetGatewayRunConfig, SERVICE_NAME};
 use pplx_space_node_model::NodeManagedBy;
 use pplx_space_sandbox_model::{SandboxId, SpaceApiRouteIdentity};
@@ -101,6 +102,10 @@ struct Cli {
 impl Cli {
     fn into_config(self) -> anyhow::Result<NetGatewayRunConfig> {
         let route_identity = self.route_identity()?;
+        // An invalid value stops the gateway before it accepts a flow. Falling
+        // back to direct egress would hide the error and skip the proxy.
+        let upstream_proxy = UpstreamProxy::from_process_environment()
+            .with_context(|| format!("invalid {UPSTREAM_PROXY_ENV}"))?;
         Ok(NetGatewayRunConfig {
             socket_path: self.socket,
             sandbox_id: self.sandbox_id,
@@ -118,6 +123,7 @@ impl Cli {
             launch_traceparent: std::env::var("TRACEPARENT")
                 .ok()
                 .filter(|value| !value.is_empty()),
+            upstream_proxy,
         })
     }
 

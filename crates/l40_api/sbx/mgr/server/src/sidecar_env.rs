@@ -130,6 +130,14 @@ fn net_gateway_env_from_environment(
 ) -> HashMap<String, String> {
     let mut env = telemetry_env_for_service("space-net-gateway");
     insert_non_empty_env_values(&mut env, ROUTE_TOKEN_ENV_KEYS, |key| source.var(key).ok());
+    // Only net-gateway dials the proxy; the guest and the other sidecars keep
+    // their environment. The gateway validates the value and refuses to start
+    // when it is invalid, so a bad value cannot silently fall back to direct.
+    insert_non_empty_env_values(
+        &mut env,
+        &[pplx_space_net_gateway_client::UPSTREAM_PROXY_ENV],
+        |key| source.var(key).ok(),
+    );
     env
 }
 

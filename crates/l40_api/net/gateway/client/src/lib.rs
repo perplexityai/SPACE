@@ -23,6 +23,11 @@ pub const IDENTITY_PROFILE_VERSION: u32 = 1;
 /// `GetStatsResponse.supports_egress_forward_rules`.
 pub const PRINT_CAPABILITIES_FLAG: &str = "--print-capabilities";
 
+/// Optional `http://<IPv4>:<port>` HTTP proxy for net-gateway's public TCP
+/// egress. Sandbox Manager passes it to net-gateway only, never to the guest,
+/// so the guest environment and allow list do not change.
+pub const UPSTREAM_PROXY_ENV: &str = "SPACE_NET_GATEWAY_UPSTREAM_PROXY";
+
 /// The capability of a gateway that enforces egress forward rules.
 pub const EGRESS_FORWARD_RULES_CAPABILITY: &str = "egress_forward_rules";
 

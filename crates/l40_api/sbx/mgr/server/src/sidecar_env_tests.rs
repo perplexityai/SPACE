@@ -15,3 +15,21 @@ fn net_gateway_route_env_forwards_verification_bundle_path() {
         Some("/run/route/verification-bundle.json")
     );
 }
+
+#[test]
+fn net_gateway_env_forwards_upstream_proxy_unchanged() {
+    let mut source = pplx_space_test_env::TestEnv::default();
+    // The raw value goes through unchanged: net-gateway owns validation and
+    // must see an invalid value to refuse to start.
+    source.set(
+        pplx_space_net_gateway_client::UPSTREAM_PROXY_ENV,
+        "http://192.0.2.10:3128/x",
+    );
+    let env = super::net_gateway_env_from_environment(&source);
+
+    assert_eq!(
+        env.get(pplx_space_net_gateway_client::UPSTREAM_PROXY_ENV)
+            .map(String::as_str),
+        Some("http://192.0.2.10:3128/x")
+    );
+}

@@ -293,6 +293,7 @@ fn proxy(
         reserved_dns: resolver.core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
+        dialer: super::super::transport::Dialer::default(),
         shutdown_token,
         refusal_warnings: Arc::default(),
         peek_budget: crate::sniff::PeekBudget::DEFAULT,

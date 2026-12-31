@@ -79,3 +79,32 @@ fn print_capabilities_with_other_arguments_is_not_the_probe() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[test]
+fn invalid_upstream_proxy_stops_startup_without_printing_the_value() {
+    let output = Command::new(gateway_binary())
+        .args([
+            "--socket",
+            "/nonexistent/net-gateway.sock",
+            "--sandbox-id",
+            "00000000-0000-4000-8000-000000000000",
+        ])
+        .env(
+            "SPACE_NET_GATEWAY_UPSTREAM_PROXY",
+            "http://user:hunter2@192.0.2.10:3128",
+        )
+        .output()
+        .expect("run space-netgtw-svc");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(!output.status.success(), "invalid proxy was accepted");
+    assert!(
+        stderr.contains("invalid SPACE_NET_GATEWAY_UPSTREAM_PROXY")
+            && stderr.contains("must not contain credentials"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("hunter2"),
+        "stderr leaked the value: {stderr}"
+    );
+}

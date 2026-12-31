@@ -265,6 +265,7 @@ async fn reserved_udp_datagrams_are_independent_and_replies_preserve_the_destina
             network_state,
             known_egress_state: crate::known_egress::KnownEgressState::default(),
             reserved_dns: resolver.core(crate::egress::allows_dns_query),
+            upstream_proxy: None,
             shutdown_token: shutdown,
         },
         dns_tasks.clone(),
@@ -395,6 +396,7 @@ async fn pending_replay_rechecks_ca_readiness_before_each_datagram() {
                 reserved_dns: crate::reserved_dns::test_support::test_core(
                     crate::egress::allows_dns_query,
                 ),
+                upstream_proxy: None,
                 shutdown_token: CancellationToken::new(),
             },
             TaskTracker::new(),
@@ -471,6 +473,7 @@ async fn reserved_udp_capacity_rejection_reaches_the_guest_as_servfail() {
             network_state,
             known_egress_state: crate::known_egress::KnownEgressState::default(),
             reserved_dns: resolver.core(crate::egress::allows_dns_query),
+            upstream_proxy: None,
             shutdown_token: CancellationToken::new(),
         },
         TaskTracker::new(),
