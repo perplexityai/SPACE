@@ -67,11 +67,12 @@ impl KubernetesSubstrate {
     /// isn't removed, and reads again for the Pod it builds, whose policy,
     /// generation and reference all come from that one read. When the read or
     /// the check fails, a `creating` claim this call created is given back.
-    pub(super) async fn pod_network_policy_for_build(
+    pub(crate) async fn pod_network_policy_for_build(
         &self,
         sandbox_id: SandboxId,
         build: PodBuildIdentity,
         claim: &SandboxExecutionClaim,
+        restore_lease_token: Option<Uuid>,
     ) -> Result<PodNetworkPolicy, SubstrateError> {
         let checked = self
             .pod_network_policy(sandbox_id)
@@ -82,7 +83,11 @@ impl KubernetesSubstrate {
             });
         if checked.is_err() && claim.created && execution_pod_create_in_flight(claim.row.state) {
             self.store
-                .abandon_created_unmaterialized_create_claim(sandbox_id, claim)
+                .abandon_claim_at((
+                    (sandbox_id, claim.row.generation),
+                    (restore_lease_token, claim.row.activation_attempt_id),
+                    Some(claim.row.updated_at),
+                ))
                 .await?;
         }
         checked

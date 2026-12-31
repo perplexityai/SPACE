@@ -3,7 +3,6 @@
 //! request the apiserver receives.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use pplx_space_net_common::{
@@ -19,7 +18,7 @@ use pplx_space_sandbox_model::{
 use pplx_space_sandbox_pod::{
     SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
     SANDBOX_NETWORK_POLICY_ANNOTATION, SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION,
-    SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
+    SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION, SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION,
 };
 use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 use pplx_space_sbx_mgr_client::proto as sbx;
@@ -474,13 +473,12 @@ struct PoolPod {
 }
 
 /// Adopt `inputs`' claim with the worker confirming `confirmed`, against an
-/// apiserver holding the claimed Pod's name under `uid`, until the Pod has
-/// been sent a patch.
+/// apiserver holding the claimed Pod's name under `uid` and an empty Pod cache.
 async fn adopt(
     inputs: &PooledInputs,
     confirmed: sbx::SetNetworkPolicyResponse,
     uid: &'static str,
-) -> TestResult<Arc<PoolPod>> {
+) -> TestResult<(Result<(), ControllerError>, Arc<PoolPod>)> {
     let pod = Arc::new(PoolPod {
         uid,
         annotations: Mutex::default(),
@@ -512,17 +510,10 @@ async fn adopt(
     .await?;
     let mut substrate = emitting(substrate_without_store(worker.port));
     substrate.k8s.client = client;
+    substrate.pod_store = crate::sandbox_pod_view::sandbox_pod_cache().0;
 
-    prepare(&substrate, inputs, false).await?;
-    // The patch is sent from its own task.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while pod.patches.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| "the adoption sent no patch within 5 seconds")?;
-    Ok(pod)
+    let outcome = prepare(&substrate, inputs, false).await;
+    Ok((outcome, pod))
 }
 
 /// The answer that confirms `inputs`' template default at the request's
@@ -557,22 +548,30 @@ async fn an_inheriting_adoption_patches_the_claimed_pod(#[case] reported: bool) 
         confirmed.applied_policy_ref.clear();
     }
 
-    let pod = adopt(&inputs, confirmed, POOLED_POD_UID).await?;
+    let (outcome, pod) = adopt(&inputs, confirmed, POOLED_POD_UID).await?;
+    outcome?;
 
     let patches = pod.patches.lock().unwrap();
     let [patch] = patches.as_slice() else {
         panic!("expected one patch, got {patches:?}");
     };
-    assert_eq!(patch["metadata"]["uid"], POOLED_POD_UID);
+    let policy_json = serde_json::to_string(&inputs.create.template_policy)?;
     assert_eq!(
-        PodPolicy::sent(patch),
-        PodPolicy::inherited(&inputs.create.template_policy, 7)
+        *patch,
+        serde_json::json!({ "metadata": { "uid": POOLED_POD_UID, "annotations": {
+            (SANDBOX_NETWORK_POLICY_ANNOTATION): null,
+            (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): null,
+            (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): null,
+            (SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION): policy_json,
+            (SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): template_ref(&inputs.create.template_policy, 7).to_string(),
+        } } })
     );
     Ok(())
 }
 
 /// An adoption's patch changes only the Pod it claimed: a Pod recreated
-/// under the same name keeps its annotations.
+/// under the same name keeps its annotations, and the adoption rolls back when
+/// the UID-fenced patch cannot be confirmed.
 #[tokio::test(flavor = "current_thread")]
 async fn an_adoption_leaves_a_recreated_pod_unchanged() -> TestResult {
     if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
@@ -580,8 +579,9 @@ async fn an_adoption_leaves_a_recreated_pod_unchanged() -> TestResult {
     }
     let inputs = PooledInputs::new();
 
-    let pod = adopt(&inputs, confirms_template(&inputs), "a-later-pod-uid").await?;
+    let (outcome, pod) = adopt(&inputs, confirms_template(&inputs), "a-later-pod-uid").await?;
 
+    assert!(outcome.is_err(), "mismatched UID must roll back adoption");
     assert_eq!(pod.patches.lock().unwrap().len(), 1);
     assert_eq!(*pod.annotations.lock().unwrap(), None);
     Ok(())
@@ -611,7 +611,8 @@ async fn an_adoption_records_only_the_requested_templates_cluster_policy(
 
     // The Pod isn't in the adapter's cache, so the adoption clears the
     // annotations it may have been built with.
-    let pod = adopt(&inputs, confirmed, POOLED_POD_UID).await?;
+    let (outcome, pod) = adopt(&inputs, confirmed, POOLED_POD_UID).await?;
+    outcome?;
 
     assert_eq!(
         *pod.patches.lock().unwrap(),
@@ -620,9 +621,112 @@ async fn an_adoption_records_only_the_requested_templates_cluster_policy(
             (SANDBOX_NETWORK_POLICY_ANNOTATION): null,
             (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): null,
             (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): null,
+            (SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION): null,
             (SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): null,
         } } })
         ]
+    );
+    Ok(())
+}
+
+/// A delayed policy-read failure from an earlier restore attempt cannot retire
+/// a `creating` execution claim after another attempt takes over the restore
+/// lease.
+#[tokio::test(flavor = "current_thread")]
+async fn delayed_policy_read_failure_does_not_retire_taken_over_restore_claim() -> TestResult {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let lease_a = uuid::Uuid::now_v7();
+    let lease_b = uuid::Uuid::now_v7();
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "restoring").await?;
+    seed_template(&db.pool).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes \
+         SET restore_lease_token = $2, \
+             restore_lease_expires_at = NOW() + INTERVAL '5 minutes', \
+             network_policy_override_json = NULL, \
+             network_policy_generation = 0 \
+         WHERE id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(lease_a)
+    .execute(&db.pool)
+    .await?;
+
+    let (client, _requests) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let substrate = emitting(substrate_with_store_and_client(db.pool.clone(), client));
+
+    let claim_a = substrate
+        .store
+        .ensure_active_execution_claim_for_lifecycle(
+            sandbox_id,
+            SandboxLifecycle::Restoring,
+            Some(lease_a),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    assert!(claim_a.created);
+
+    // Attempt B takes over the restore lease before attempt A's policy read fails.
+    sqlx::query(sql!(
+        "UPDATE sandboxes \
+         SET restore_lease_token = $2, \
+             network_policy_override_json = '{\"invalid\": true}'::jsonb, \
+             network_policy_generation = 1 \
+         WHERE id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(lease_b)
+    .execute(&db.pool)
+    .await?;
+
+    let build = crate::pod_policy_ref::PodBuildIdentity {
+        execution_generation: claim_a.row.generation,
+        has_activation_attempt: false,
+        gvisor: false,
+        runtime_upgrade: false,
+    };
+    let err = substrate
+        .pod_network_policy_for_build(sandbox_id, build, &claim_a, Some(lease_a))
+        .await
+        .expect_err("malformed network policy json must fail policy load");
+    assert!(
+        !err.to_string().is_empty(),
+        "policy load failure should return an error"
+    );
+
+    let active = pplx_space_sandbox_store::k8s_executions::active_execution(
+        &db.pool,
+        sandbox_id,
+        crate::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+    )
+    .await?;
+    assert_eq!(
+        active.as_ref().map(|row| row.generation),
+        Some(claim_a.row.generation),
+        "delayed failure from stale lease_a must not retire taken-over generation"
+    );
+
+    // By contrast, a policy-read failure under the current lease_b does retire
+    // the unmaterialized creating claim.
+    let err_b = substrate
+        .pod_network_policy_for_build(sandbox_id, build, &claim_a, Some(lease_b))
+        .await
+        .expect_err("malformed network policy json must fail policy load");
+    assert!(!err_b.to_string().is_empty());
+
+    let active_after_b = pplx_space_sandbox_store::k8s_executions::active_execution(
+        &db.pool,
+        sandbox_id,
+        crate::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+    )
+    .await?;
+    assert!(
+        active_after_b.is_none(),
+        "failure under the active lease_b should retire the unmaterialized claim"
     );
     Ok(())
 }

@@ -16,6 +16,7 @@ use pplx_space_policy_authority::GuardedClusterPolicyWrites;
 use pplx_space_sandbox_pod::{
     SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION, SANDBOX_NETWORK_POLICY_ANNOTATION,
     SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION, SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
+    SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION,
 };
 use pplx_space_sql_locator::sql;
 use pplx_space_template_model::TemplateName;
@@ -176,10 +177,11 @@ async fn refill(
 }
 
 fn policy_annotations(pod: &Pod) -> BTreeMap<&str, &str> {
-    const KEYS: [&str; 4] = [
+    const KEYS: [&str; 5] = [
         SANDBOX_NETWORK_POLICY_ANNOTATION,
         SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
         SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION,
+        SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION,
         SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
     ];
     pod.metadata
@@ -191,9 +193,10 @@ fn policy_annotations(pod: &Pod) -> BTreeMap<&str, &str> {
         .collect()
 }
 
-/// A refill builds a slot's Pod with its template's policy: the
-/// policy at generation 0 with cluster authority, and the template's
-/// reference, which the slot's Create sends as the default it inherits. With
+/// A refill builds a slot's Pod with its template's policy in the dedicated
+/// template-policy annotation and the template's reference, omitting the
+/// sandbox-policy annotations so an older shim fails closed rather than
+/// sending the template body as a generation-0 sandbox override. With
 /// emission on, a policy without forward rules is annotated too; with it off,
 /// only one with forward rules is.
 #[rstest]
@@ -222,9 +225,10 @@ async fn a_refill_builds_slot_pods_with_their_template_policy(
     assert_eq!(
         policy_annotations(pod),
         BTreeMap::from([
-            (SANDBOX_NETWORK_POLICY_ANNOTATION, policy_json.as_str()),
-            (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION, "0"),
-            (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION, "cluster"),
+            (
+                SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION,
+                policy_json.as_str()
+            ),
             (
                 SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
                 reference.as_str()

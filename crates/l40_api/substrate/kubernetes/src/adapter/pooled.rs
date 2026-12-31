@@ -356,8 +356,6 @@ impl KubernetesSubstrate {
         // today; adding a `NodeFilesystemSetup` variant makes this a compile
         // error until handled.)
         let NodeFilesystemSetup::EnsureArtifactDirPermissions = node_fs;
-        let policy_proto =
-            pplx_space_substrate::override_request_policy(network_policy.override_policy.as_ref());
 
         // Step: sandbox metadata. Flip the sandbox from the pool's root owner
         // to the adopter and replace process env before wake.
@@ -433,118 +431,233 @@ impl KubernetesSubstrate {
         // new policy before wake_sandbox is called. If the gateway is not live,
         // sbx-mgr returns Unavailable and the create path rolls back this claimed
         // pool pod instead of waking it with an unconfirmed policy.
-        let inherit_template = override_policy.is_none();
-        let set_policy_response = client
-            .set_sandbox_network_policy(
-                adopted_set_network_policy_request(
-                    pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest {
-                        sandbox_id: claim.sandbox_id.to_string(),
-                        policy: policy_proto,
-                        inherit_template,
-                        policy_generation: network_policy_generation,
-                        authority: authority.as_proto_i32(),
-                        sync_to_gateway: true,
-                        ..Default::default()
-                    },
-                    expected_network_policy_ref.as_ref(),
-                    template_default,
-                ),
-                WARM_POOL_SETUP_RPC_TIMEOUT,
-            )
-            .instrument(tracing::info_span!(
-                "substrate.k8s.pool.set_network_policy.client",
-                sandbox_id = %sandbox_id,
-            ))
-            .await
-            .map_err(|err| {
-                if err.code() == Code::FailedPrecondition {
-                    ControllerError::conflict(format!(
-                        "pooled sandbox network policy update conflicted: {err}"
+        const MAX_ADOPTION_POLICY_RESYNC_ATTEMPTS: usize = 2;
+
+        let mut current_override_policy = override_policy;
+        let mut current_effective_policy = effective_policy;
+        let mut current_generation = network_policy_generation;
+        let mut current_expected_ref = expected_network_policy_ref;
+        let mut current_template_policy = template_default.0.clone();
+        let mut current_template_generation = template_default.1;
+
+        let (
+            set_policy_response,
+            keeps_newer_override,
+            inherit_template,
+            installed_policy,
+            installed_reference,
+        ) = {
+            let mut resync_attempts = 0usize;
+            loop {
+                let inherit_template = current_override_policy.is_none();
+                let policy_proto =
+                    pplx_space_substrate::override_request_policy(current_override_policy.as_ref());
+                let set_policy_response = client
+                    .set_sandbox_network_policy(
+                        adopted_set_network_policy_request(
+                            pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest {
+                                sandbox_id: claim.sandbox_id.to_string(),
+                                policy: policy_proto,
+                                inherit_template,
+                                policy_generation: current_generation,
+                                authority: authority.as_proto_i32(),
+                                sync_to_gateway: true,
+                                ..Default::default()
+                            },
+                            current_expected_ref.as_ref(),
+                            (&current_template_policy, current_template_generation),
+                        ),
+                        WARM_POOL_SETUP_RPC_TIMEOUT,
+                    )
+                    .instrument(tracing::info_span!(
+                        "substrate.k8s.pool.set_network_policy.client",
+                        sandbox_id = %sandbox_id,
                     ))
-                } else if err.code() == Code::Unavailable {
-                    ControllerError::service_unavailable(format!(
-                        "pooled sandbox data-plane network policy update failed: {err}"
-                    ))
+                    .await
+                    .map_err(|err| {
+                        if err.code() == Code::FailedPrecondition {
+                            ControllerError::conflict(format!(
+                                "pooled sandbox network policy update conflicted: {err}"
+                            ))
+                        } else if err.code() == Code::Unavailable {
+                            ControllerError::service_unavailable(format!(
+                                "pooled sandbox data-plane network policy update failed: {err}"
+                            ))
+                        } else if err.code() == Code::Aborted
+                            && pplx_space_sbx_mgr_client::is_template_policy_dependency(&err)
+                        {
+                            tracing::warn!(
+                                sandbox_id = %sandbox_id,
+                                pod_name = %claim.pod_name,
+                                %err,
+                                "pool adoption: template network policy changed during update"
+                            );
+                            ControllerError::service_unavailable(
+                                "pooled sandbox template network policy changed during adoption; \
+                                 rolling back",
+                            )
+                        } else {
+                            ControllerError::internal(format!(
+                                "pooled sandbox network policy update failed: {err}"
+                            ))
+                        }
+                    })?
+                    .into_inner();
+
+                // A successful sync response only proves *a* policy was confirmed on the
+                // gateway — verify it's the one the API resolved for this request, not a
+                // stale policy sbx-mgr resolved from its own (possibly lagging) template
+                // cache or a skipped update. Compare the confirmed effective policy value
+                // against the API-resolved effective policy; on mismatch, roll back the
+                // claim rather than wake under the wrong policy.
+                let confirmed_effective_policy = set_policy_response
+                    .effective_policy
+                    .as_ref()
+                    .map(pplx_space_net_common::NetworkPolicyV1::try_from)
+                    .transpose()
+                    .map_err(|err| {
+                        ControllerError::internal(format!(
+                            "pooled sandbox returned an undecodable effective network policy: {err}"
+                        ))
+                    })?;
+                // A skipped update leaves the row's policy in force. When that is a
+                // cluster override at a higher generation than the one sent, it was
+                // written after this request read the sandbox's policy; verify it
+                // against Postgres before accepting it or resyncing to a newer one.
+                let keeps_newer_override = set_policy_response.apply_decision
+                    == pplx_space_net_common::proto::NetworkPolicyApplyDecision::Skip as i32
+                    && !set_policy_response.inherited
+                    && set_policy_response.authority
+                        == pplx_space_policy_authority::PolicyAuthority::Cluster.as_proto_i32()
+                    && set_policy_response.effective_generation > current_generation;
+                // Either way the reply has to carry the policy in force.
+                let Some(installed_policy) =
+                    confirmed_effective_policy.as_ref().filter(|confirmed| {
+                        keeps_newer_override || *confirmed == &current_effective_policy
+                    })
+                else {
+                    return Err(ControllerError::service_unavailable(
+                        "pooled sandbox gateway confirmed a network policy that differs from the \
+                         request-resolved policy (sbx-mgr template cache may be stale); rolling back",
+                    ));
+                };
+                // With a reference, the gateway must also have installed the policy it
+                // names, or its owner's later generation with the same content. A
+                // newer override that stands is checked against its own reference
+                // instead of the request's.
+                let installed_reference = if keeps_newer_override {
+                    expected_cluster_policy_ref(
+                        self.k8s.guarded_cluster_policy_writes,
+                        EffectiveNetworkPolicyRefScope::Sandbox,
+                        &claim.sandbox_id.to_string(),
+                        set_policy_response.effective_generation,
+                        installed_policy,
+                    )
                 } else {
-                    ControllerError::internal(format!(
-                        "pooled sandbox network policy update failed: {err}"
-                    ))
+                    current_expected_ref.clone()
+                };
+                if let Some(expected) = installed_reference.as_ref()
+                    && !adopted_policy_ref_confirmed(
+                        expected,
+                        &set_policy_response.applied_policy_ref,
+                        installed_policy,
+                    )
+                {
+                    tracing::warn!(
+                        sandbox_id = %sandbox_id,
+                        pod_name = %claim.pod_name,
+                        %expected,
+                        installed = %set_policy_response.applied_policy_ref,
+                        "pool adoption: the gateway installed another network policy reference"
+                    );
+                    // The references hold a template's name, and retries are decided
+                    // by the error's text, so they are only logged.
+                    return Err(ControllerError::service_unavailable(
+                        "pooled sandbox gateway installed a network policy other than the one its \
+                         reference names; rolling back",
+                    ));
                 }
-            })?;
 
-        let set_policy_response = set_policy_response.into_inner();
+                if !keeps_newer_override && resync_attempts == 0 {
+                    break (
+                        set_policy_response,
+                        false,
+                        inherit_template,
+                        installed_policy.clone(),
+                        installed_reference,
+                    );
+                }
 
-        // A successful sync response only proves *a* policy was confirmed on the
-        // gateway — verify it's the one the API resolved for this request, not a
-        // stale policy sbx-mgr resolved from its own (possibly lagging) template
-        // cache or a skipped update. Compare the confirmed effective policy value
-        // against the API-resolved effective policy; on mismatch, roll back the
-        // claim rather than wake under the wrong policy.
-        let confirmed_effective_policy = set_policy_response
-            .effective_policy
-            .as_ref()
-            .map(pplx_space_net_common::NetworkPolicyV1::try_from)
-            .transpose()
-            .map_err(|err| {
-                ControllerError::internal(format!(
-                    "pooled sandbox returned an undecodable effective network policy: {err}"
-                ))
-            })?;
-        // A skipped update leaves the row's policy in force. When that is a
-        // cluster override at a higher generation than the one sent, it was
-        // written after this request read the sandbox's policy, so it stands.
-        let keeps_newer_override = set_policy_response.apply_decision
-            == pplx_space_net_common::proto::NetworkPolicyApplyDecision::Skip as i32
-            && !set_policy_response.inherited
-            && set_policy_response.authority
-                == pplx_space_policy_authority::PolicyAuthority::Cluster.as_proto_i32()
-            && set_policy_response.effective_generation > network_policy_generation;
-        // Either way the reply has to carry the policy in force.
-        let Some(installed_policy) = confirmed_effective_policy
-            .as_ref()
-            .filter(|confirmed| keeps_newer_override || *confirmed == &effective_policy)
-        else {
-            return Err(ControllerError::service_unavailable(
-                "pooled sandbox gateway confirmed a network policy that differs from the \
-                 request-resolved policy (sbx-mgr template cache may be stale); rolling back",
-            ));
+                // Re-read the claim's active execution UID and the sandbox's
+                // authoritative network policy from Postgres in one snapshot
+                // before accepting a skipped newer override or a post-resync
+                // Apply: Postgres may have moved to a still-newer generation
+                // whose node delivery is delayed, or the claim may no longer
+                // match the active execution.
+                let authoritative = self
+                    .load_authoritative_adoption_policy(
+                        claim,
+                        (&current_template_policy, current_template_generation),
+                    )
+                    .await?;
+                if !keeps_newer_override {
+                    let applied_still_current = authoritative.inherit_template == inherit_template
+                        && authoritative.generation == current_generation
+                        && authoritative.effective_policy == current_effective_policy
+                        && (!inherit_template
+                            || authoritative.template_generation == current_template_generation);
+                    if applied_still_current {
+                        break (
+                            set_policy_response,
+                            false,
+                            inherit_template,
+                            installed_policy.clone(),
+                            installed_reference,
+                        );
+                    }
+                } else {
+                    if !authoritative.inherit_template
+                        && authoritative.generation == set_policy_response.effective_generation
+                        && authoritative.effective_policy == *installed_policy
+                    {
+                        break (
+                            set_policy_response,
+                            true,
+                            inherit_template,
+                            installed_policy.clone(),
+                            installed_reference,
+                        );
+                    }
+                    if authoritative.generation <= set_policy_response.effective_generation {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            pod_name = %claim.pod_name,
+                            node_generation = set_policy_response.effective_generation,
+                            store_generation = authoritative.generation,
+                            store_inherits = authoritative.inherit_template,
+                            "pool adoption: gateway skipped update with policy disagreeing with authoritative store"
+                        );
+                        return Err(ControllerError::service_unavailable(
+                            "pooled sandbox gateway network policy disagrees with authoritative store; \
+                             rolling back",
+                        ));
+                    }
+                }
+                if resync_attempts >= MAX_ADOPTION_POLICY_RESYNC_ATTEMPTS {
+                    return Err(ControllerError::service_unavailable(
+                        "pooled sandbox network policy changed repeatedly during adoption; \
+                         rolling back",
+                    ));
+                }
+                resync_attempts += 1;
+                current_override_policy = authoritative.override_policy;
+                current_effective_policy = authoritative.effective_policy;
+                current_generation = authoritative.generation;
+                current_expected_ref = authoritative.expected_ref;
+                current_template_policy = authoritative.template_policy;
+                current_template_generation = authoritative.template_generation;
+            }
         };
-        // With a reference, the gateway must also have installed the policy it
-        // names, or its owner's later generation with the same content. A
-        // newer override that stands is checked against its own reference
-        // instead of the request's.
-        let installed_reference = if keeps_newer_override {
-            expected_cluster_policy_ref(
-                self.k8s.guarded_cluster_policy_writes,
-                EffectiveNetworkPolicyRefScope::Sandbox,
-                &claim.sandbox_id.to_string(),
-                set_policy_response.effective_generation,
-                installed_policy,
-            )
-        } else {
-            expected_network_policy_ref.clone()
-        };
-        if let Some(expected) = installed_reference.as_ref()
-            && !adopted_policy_ref_confirmed(
-                expected,
-                &set_policy_response.applied_policy_ref,
-                installed_policy,
-            )
-        {
-            tracing::warn!(
-                sandbox_id = %sandbox_id,
-                pod_name = %claim.pod_name,
-                %expected,
-                installed = %set_policy_response.applied_policy_ref,
-                "pool adoption: the gateway installed another network policy reference"
-            );
-            // The references hold a template's name, and retries are decided
-            // by the error's text, so they are only logged.
-            return Err(ControllerError::service_unavailable(
-                "pooled sandbox gateway installed a network policy other than the one its \
-                 reference names; rolling back",
-            ));
-        }
 
         // Patch the pod's network-policy annotations so that if sbx-mgr ever
         // restarts and re-reads the pod spec, the shim passes the correct
@@ -552,29 +665,34 @@ impl KubernetesSubstrate {
         //
         // A slot built with its template's policy already carries these
         // annotations; one built without carries none. An explicit override
-        // is written once applied, not when the row kept a newer one.
-        // Template inheritance is written only when the policy has a
-        // reference, and then as a cold inheriting pod carries it: the
-        // template's policy at generation 0 with the template's reference
-        // ([`adopted_network_policy_annotations`]), so a Create from them
-        // still follows the template. When nothing is written, the
-        // annotations a slot was built with are cleared, so a future shim
-        // Create sees nil NetworkPolicy and sbx-mgr inherits the template
-        // default. This is best-effort and fire-and-forget: sbx-mgr's DB
-        // already holds the correct policy from the preceding
-        // set_sandbox_network_policy call. The patch names the claimed Pod's
-        // UID, so it changes no other Pod; a claim without one sends none.
-        let written = if keeps_newer_override {
-            None
-        } else {
-            adopted_network_policy_annotations(
-                override_policy.is_some(),
-                expected_network_policy_ref.as_ref(),
-                &set_policy_response,
-            )
-        };
-        let annotations = written.and_then(|reference| {
-            match serde_json::to_string(&effective_policy) {
+        // (whether applied by this request or a newer cluster override kept by
+        // sbx-mgr) is written in the sandbox-policy annotations and clears the
+        // template-policy annotation. Template inheritance is written only when
+        // the policy has a reference, in the template-policy annotation with
+        // the template's reference ([`adopted_network_policy_annotations`]),
+        // clearing the sandbox-policy annotations so a Create from them still
+        // follows the template. When nothing is written, the annotations a slot
+        // was built with are cleared, so a future shim Create sees nil
+        // NetworkPolicy and sbx-mgr inherits the template default.
+        //
+        // For a Pod that carries (or, on a cache miss or UID mismatch, may
+        // carry) policy annotations, or when keeping a newer cluster override,
+        // await the UID-fenced patch (retrying only 429 throttling) and roll
+        // back the adoption if it cannot be confirmed. For an exact-UID cached
+        // Pod known to carry no policy annotations on a normal apply, await a
+        // single best-effort patch inline before auto-lifecycle and wake (never
+        // detached in the background) so no attempt-1 write can outlive this
+        // attempt, logging a warning without rolling back on failure. The patch
+        // names the claimed Pod's UID, so it changes no other Pod; a claim
+        // without one sends none.
+        let is_override = keeps_newer_override || current_override_policy.is_some();
+        let written = adopted_network_policy_annotations(
+            is_override,
+            installed_reference.as_ref(),
+            &set_policy_response,
+        );
+        let annotations = written
+            .map(|reference| match serde_json::to_string(&installed_policy) {
                 Err(err) => {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
@@ -582,58 +700,88 @@ impl KubernetesSubstrate {
                         %err,
                         "pool adoption: failed to serialize network policy for pod annotation"
                     );
-                    None
+                    Err(ControllerError::service_unavailable(
+                        "pooled sandbox network policy could not be encoded for pod annotation; rolling back",
+                    ))
                 }
                 Ok(policy_json) if ensure_network_policy_annotation_size(&policy_json).is_err() => {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
                         pod_name = %claim.pod_name,
-                        "pool adoption: network policy too large for pod annotation, skipping"
+                        bytes = policy_json.len(),
+                        "pool adoption: network policy exceeds pod annotation size limit"
                     );
-                    None
+                    Err(ControllerError::service_unavailable(
+                        "pooled sandbox network policy exceeds pod annotation size limit; rolling back",
+                    ))
                 }
-                Ok(policy_json) => Some(AdoptedPolicyAnnotations {
+                Ok(policy_json) => Ok(AdoptedPolicyAnnotations {
                     policy_json,
-                    // As on a cold pod, an inherited policy is at 0.
-                    generation: if inherit_template {
+                    inherited: !is_override,
+                    generation: if keeps_newer_override {
+                        set_policy_response.effective_generation
+                    } else if inherit_template {
                         0
                     } else {
-                        network_policy_generation
+                        current_generation
                     },
-                    authority,
+                    authority: if keeps_newer_override {
+                        PolicyAuthority::Cluster
+                    } else {
+                        authority
+                    },
                     reference,
                 }),
-            }
-        });
-        // A pod the cache doesn't hold may have been built with annotations.
-        let may_be_annotated = || {
-            self.lookup_sandbox_pod(&claim.pod_name).is_none_or(|pod| {
-                pod.annotation(SandboxPodKey::ExpectedNetworkPolicyRef)
-                    .is_some()
             })
-        };
-        if let Some(pod_uid) = claim.pod_uid.as_ref()
-            && (annotations.is_some() || may_be_annotated())
-        {
-            use kube::api::{Patch, PatchParams};
-            let patch = adopted_network_policy_patch(pod_uid, annotations);
-            let pods: Api<Pod> =
-                Api::namespaced(self.k8s.client.clone(), &self.k8s.sandbox_namespace);
-            let pod_name = claim.pod_name.clone();
-            let sandbox_id_bg = sandbox_id;
-            tokio::spawn(async move {
-                if let Err(err) = pods
-                    .patch(&pod_name, &PatchParams::default(), &Patch::Merge(&patch))
-                    .await
-                {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id_bg,
-                        pod_name = %pod_name,
-                        %err,
-                        "pool adoption: failed to update pod network policy annotation"
-                    );
-                }
+            .transpose()?;
+        if let Some(pod_uid) = claim.pod_uid.as_ref() {
+            // A pod the cache doesn't hold, or whose cached UID differs from
+            // the claimed Pod's UID, may carry policy annotations.
+            let may_be_annotated = self.lookup_sandbox_pod(&claim.pod_name).is_none_or(|pod| {
+                pod.uid() != Some(pod_uid.as_str()) || pod.has_network_policy_annotations()
             });
+            let must_await_patch = may_be_annotated || keeps_newer_override;
+            if annotations.is_some() || must_await_patch {
+                use kube::api::{Patch, PatchParams};
+                let patch = adopted_network_policy_patch(pod_uid, annotations);
+                let pods: Api<Pod> =
+                    Api::namespaced(self.k8s.client.clone(), &self.k8s.sandbox_namespace);
+                if must_await_patch {
+                    self.patch_adopted_pod_network_policy_annotations(
+                        &pods, claim, sandbox_id, &patch,
+                    )
+                    .await?;
+                } else {
+                    match tokio::time::timeout(
+                        self.budgets.adoption_label,
+                        pods.patch(
+                            &claim.pod_name,
+                            &PatchParams::default(),
+                            &Patch::Merge(&patch),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                sandbox_id = %sandbox_id,
+                                pod_name = %claim.pod_name,
+                                %err,
+                                "pool adoption: failed to update pod network policy annotation"
+                            );
+                        }
+                        Err(_elapsed) => {
+                            tracing::warn!(
+                                sandbox_id = %sandbox_id,
+                                pod_name = %claim.pod_name,
+                                budget = ?self.budgets.adoption_label,
+                                "pool adoption: timed out updating pod network policy annotation"
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         // Step: auto-lifecycle. Set before any wake so the idle policy is live
@@ -651,6 +799,225 @@ impl KubernetesSubstrate {
 
         Ok(())
     }
+
+    async fn patch_adopted_pod_network_policy_annotations(
+        &self,
+        pods: &Api<Pod>,
+        claim: &PooledExecutionClaim,
+        sandbox_id: SandboxId,
+        patch: &serde_json::Value,
+    ) -> Result<(), ControllerError> {
+        use kube::api::{Patch, PatchParams};
+        const MAX_ATTEMPTS: usize = 3;
+
+        let params = PatchParams::default();
+        let merge_patch = Patch::Merge(patch);
+        let write = async {
+            let mut attempt = 0usize;
+            loop {
+                match pods.patch(&claim.pod_name, &params, &merge_patch).await {
+                    Ok(_) => return Ok(()),
+                    // Only retry 429 throttling: 408/5xx/transport errors are
+                    // ambiguous as to whether the patch was applied, so
+                    // retrying blindly could overwrite a subsequent policy
+                    // update on the same Pod UID.
+                    Err(err)
+                        if super::super::pod_ops::is_kube_api_throttling_error(&err)
+                            && attempt + 1 < MAX_ATTEMPTS =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(50 << (attempt - 1))).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        match tokio::time::timeout(self.budgets.adoption_label, write).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %claim.pod_name,
+                    %err,
+                    "pool adoption: failed to confirm pod network policy annotation patch"
+                );
+                Err(ControllerError::service_unavailable(
+                    "pooled sandbox pod network policy annotation update failed; rolling back",
+                ))
+            }
+            Err(_elapsed) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %claim.pod_name,
+                    budget = ?self.budgets.adoption_label,
+                    "pool adoption: timed out confirming pod network policy annotation patch"
+                );
+                Err(ControllerError::service_unavailable(
+                    "pooled sandbox pod network policy annotation update failed; rolling back",
+                ))
+            }
+        }
+    }
+
+    async fn load_authoritative_adoption_policy(
+        &self,
+        claim: &PooledExecutionClaim,
+        fallback_template: (&pplx_space_net_common::NetworkPolicyV1, u64),
+    ) -> Result<AuthoritativeAdoptionPolicy, ControllerError> {
+        let sandbox_id = claim.sandbox_id;
+        let mut tx = self.store.pool().begin_snapshot().await.map_err(|err| {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                pod_name = %claim.pod_name,
+                %err,
+                "pool adoption: failed to open snapshot transaction to verify authoritative network policy"
+            );
+            ControllerError::service_unavailable(
+                "pooled sandbox authoritative network policy could not be verified; rolling back",
+            )
+        })?;
+
+        let active = pplx_space_sandbox_store::k8s_executions::active_execution(
+            &mut tx,
+            sandbox_id,
+            crate::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+        )
+        .await
+        .map_err(|err| {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                pod_name = %claim.pod_name,
+                %err,
+                "pool adoption: failed to verify active execution after skipped network policy update"
+            );
+            ControllerError::service_unavailable(
+                "pooled sandbox active execution could not be verified after skipped network \
+                 policy update; rolling back",
+            )
+        })?;
+        let claim_matches = active.as_ref().is_some_and(|row| {
+            u64::try_from(row.generation).ok() == Some(claim.execution_generation)
+                && claim.pod_uid.is_some()
+                && row.pod_uid.as_deref() == claim.pod_uid.as_ref().map(PodUid::as_str)
+        });
+        if !claim_matches {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                pod_name = %claim.pod_name,
+                claim_generation = claim.execution_generation,
+                claim_pod_uid = ?claim.pod_uid.as_ref().map(PodUid::as_str),
+                active_generation = ?active.as_ref().map(|row| row.generation),
+                active_pod_uid = ?active.as_ref().and_then(|row| row.pod_uid.as_deref()),
+                "pool adoption: active execution changed before skipped network policy could be verified"
+            );
+            return Err(ControllerError::service_unavailable(
+                "pooled sandbox claim changed before network policy could be verified; rolling back",
+            ));
+        }
+
+        let inputs = pplx_space_sandbox_store::network_policy_inputs(&mut tx, sandbox_id)
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %claim.pod_name,
+                    %err,
+                    "pool adoption: failed to reload authoritative network policy from store"
+                );
+                ControllerError::service_unavailable(
+                    "pooled sandbox network policy could not be reloaded from authoritative \
+                     store; rolling back",
+                )
+            })?
+            .ok_or_else(|| {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %claim.pod_name,
+                    "pool adoption: sandbox not found while reloading authoritative network policy"
+                );
+                ControllerError::service_unavailable(
+                    "pooled sandbox network policy could not be reloaded from authoritative \
+                     store; rolling back",
+                )
+            })?;
+        let decode = |json: Option<serde_json::Value>, what: &str| {
+            json.map(serde_json::from_value::<pplx_space_net_common::NetworkPolicyV1>)
+                .transpose()
+                .map_err(|err| {
+                    tracing::warn!(
+                        sandbox_id = %sandbox_id,
+                        pod_name = %claim.pod_name,
+                        what,
+                        %err,
+                        "pool adoption: failed to decode authoritative network policy JSON"
+                    );
+                    ControllerError::service_unavailable(
+                        "pooled sandbox authoritative network policy could not be decoded; \
+                         rolling back",
+                    )
+                })
+        };
+        let override_policy = decode(inputs.network_policy_json, "network policy override")?;
+        let template_policy = if override_policy.is_none() {
+            decode(
+                inputs.template_network_policy_json,
+                "template network policy",
+            )?
+            .unwrap_or_else(|| fallback_template.0.clone())
+        } else {
+            fallback_template.0.clone()
+        };
+        let generation = u64::try_from(inputs.network_policy_generation).unwrap_or(0);
+        let template_generation = inputs
+            .template_network_policy_generation
+            .map_or(fallback_template.1, |g| u64::try_from(g).unwrap_or(0));
+        let resolved = crate::pod_policy_ref::PodNetworkPolicy::resolve(
+            self.k8s.guarded_cluster_policy_writes,
+            crate::pod_policy_ref::PodNetworkPolicyInputs {
+                sandbox_id,
+                override_policy: override_policy.as_ref().map(|policy| (policy, generation)),
+                template: inputs.template_id.as_deref(),
+                template_policy: Some((&template_policy, template_generation)),
+            },
+        );
+        let expected_ref = resolved
+            .adopted_ref(sandbox_id)
+            .map_err(|err| {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %claim.pod_name,
+                    %err,
+                    "pool adoption: authoritative network policy has no reference to name"
+                );
+                ControllerError::service_unavailable(
+                    "pooled sandbox authoritative network policy reference missing; rolling back",
+                )
+            })?
+            .cloned();
+        let inherit_template = override_policy.is_none();
+        let effective_policy = override_policy
+            .clone()
+            .unwrap_or_else(|| template_policy.clone());
+        Ok(AuthoritativeAdoptionPolicy {
+            override_policy,
+            effective_policy,
+            inherit_template,
+            generation,
+            expected_ref,
+            template_policy,
+            template_generation,
+        })
+    }
+}
+
+struct AuthoritativeAdoptionPolicy {
+    override_policy: Option<pplx_space_net_common::NetworkPolicyV1>,
+    effective_policy: pplx_space_net_common::NetworkPolicyV1,
+    inherit_template: bool,
+    generation: u64,
+    expected_ref: Option<EffectiveNetworkPolicyRef>,
+    template_policy: pplx_space_net_common::NetworkPolicyV1,
+    template_generation: u64,
 }
 
 /// What one warm-pool adoption label write did.
@@ -847,32 +1214,45 @@ fn names_template(reference: &EffectiveNetworkPolicyRef, template: &str) -> bool
 /// The network-policy annotations an adoption writes.
 pub(crate) struct AdoptedPolicyAnnotations<'r> {
     pub(crate) policy_json: String,
+    pub(crate) inherited: bool,
     pub(crate) generation: u64,
     pub(crate) authority: PolicyAuthority,
     pub(crate) reference: Option<&'r EffectiveNetworkPolicyRef>,
 }
 
-/// The merge patch the adopted pod `pod_uid` gets. It always names all four
+/// The merge patch the adopted pod `pod_uid` gets. It always names all five
 /// network-policy annotations, with null for each one the adoption doesn't
-/// write, so none the pod was built with stays beside another policy's. The
-/// apiserver refuses it (422) for a pod with another UID.
+/// write, so none the pod was built with stays beside another policy's. An
+/// inherited policy writes the dedicated template-policy annotation and clears
+/// the sandbox-policy ones; an override writes the sandbox-policy annotations
+/// and clears the template-policy one. The apiserver refuses it (422) for a
+/// pod with another UID.
 pub(crate) fn adopted_network_policy_patch(
     pod_uid: &pplx_space_k8s_ids::PodUid,
     written: Option<AdoptedPolicyAnnotations<'_>>,
 ) -> serde_json::Value {
-    let (policy, generation, authority, reference) = match written {
+    let (policy, generation, authority, template_policy, reference) = match written {
+        Some(written) if written.inherited => (
+            None,
+            None,
+            None,
+            Some(written.policy_json),
+            written.reference.map(ToString::to_string),
+        ),
         Some(written) => (
             Some(written.policy_json),
             Some(written.generation.to_string()),
             Some(written.authority.to_string()),
+            None,
             written.reference.map(ToString::to_string),
         ),
-        None => (None, None, None, None),
+        None => (None, None, None, None, None),
     };
     serde_json::json!({ "metadata": { "uid": pod_uid.as_str(), "annotations": {
         (SANDBOX_NETWORK_POLICY_ANNOTATION): policy,
         (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): generation,
         (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): authority,
+        (pplx_space_sandbox_pod::SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION): template_policy,
         (pplx_space_sandbox_pod::SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): reference,
     } } })
 }

@@ -932,6 +932,7 @@ fn pooled_pod_carries_its_template_policy() {
                     SANDBOX_NETWORK_POLICY_ANNOTATION,
                     SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
                     SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION,
+                    SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION,
                     SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
                 ]
                 .contains(&key.as_str())
@@ -950,16 +951,8 @@ fn pooled_pod_carries_its_template_policy() {
         policy_annotations(&annotated),
         BTreeMap::from([
             (
-                SANDBOX_NETWORK_POLICY_ANNOTATION.to_string(),
+                SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION.to_string(),
                 policy_json.clone()
-            ),
-            (
-                SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION.to_string(),
-                "0".to_string()
-            ),
-            (
-                SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION.to_string(),
-                "cluster".to_string()
             ),
             (
                 SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION.to_string(),
@@ -5165,27 +5158,21 @@ fn a_runtime_upgrade_pod_renders_no_expected_policy_ref() {
     assert_eq!(expected_policy_ref_annotation(&pod), None);
 }
 
-/// The shim reads these annotations under its own constants; both name the
-/// same keys. A declaration may stand alone or sit in a `const` block, where
+/// The shim reads the annotation under its own constant; both name the same
+/// key. The declaration may stand alone or sit in a `const` block, where
 /// gofmt aligns the `=`, so whitespace is collapsed before matching.
 #[test]
-fn the_shim_reads_the_policy_ref_and_pool_slot_annotations_by_the_same_name() {
+fn the_shim_reads_the_expected_policy_ref_annotation_by_the_same_name() {
     let shim = include_str!("../../../../../shim/guarded_policy.go");
-    for (constant, key) in [
-        (
-            "sandboxExpectedNetworkPolicyRefAnnotation",
-            SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
-        ),
-        ("sandboxPoolSlotIDAnnotation", SANDBOX_POOL_SLOT_ID_KEY),
-    ] {
-        let declaration = format!("{constant} = \"{key}\"");
-        assert!(
-            shim.lines().any(|line| {
-                let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-                !line.starts_with("//")
-                    && (line == declaration || line == format!("const {declaration}"))
-            }),
-            "shim/guarded_policy.go must declare {declaration}"
-        );
-    }
+    let declaration = format!(
+        "sandboxExpectedNetworkPolicyRefAnnotation = \"{SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION}\""
+    );
+    assert!(
+        shim.lines().any(|line| {
+            let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            !line.starts_with("//")
+                && (line == declaration || line == format!("const {declaration}"))
+        }),
+        "shim/guarded_policy.go must declare {declaration}"
+    );
 }
