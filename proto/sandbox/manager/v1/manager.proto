@@ -155,42 +155,46 @@ service SandboxManager {
   // Wake for the Pod named in start_context.route_identity.pod_uid, which is
   // required. Only root may call it. A request without that pod_uid, with
   // target_state STOPPED, or with suspend_restore_storage_uri,
-  // suspend_restore_source_node, expected_local_artifact_id or
-  // runtime_upgrade is refused with InvalidArgument before anything runs, and
-  // a sandbox with no row on this node with NotFound; GuardedWake never
-  // creates a row. A blocking call with implicit_wake_source that the
-  // sandbox's wake policy refuses is answered without the wait below, as Wake
-  // answers it. Under the sandbox's
-  // wake lock it waits while a transition moves the sandbox, a cleanup that
-  // hasn't failed owns it or an activation is armed on it; a non-blocking
-  // call answers WAKE_TRANSITION_WAIT then and starts nothing. A sandbox
-  // whose cleanup failed is refused with FailedPrecondition, as Wake refuses
-  // it. Then a STARTED or PAUSED sandbox whose route names another Pod, or
-  // none, is refused with FailedPrecondition, and nothing is adopted, resumed
-  // or started; the Wake goes on from the row it compared. The resume, start
-  // and restore it runs compare the row again when they first read it and
-  // after each lock they wait on, and the claim of a start or restore
-  // compares the node execution of the row it decided from. The Wake also
-  // compares the row again after it adopts the route. When one of these finds
-  // the row moving, the Wake waits again. When it finds the row settled in a
-  // state other than the one expected, or on another node execution, nothing
-  // is claimed and the Wake decides again from that row; a non-blocking call
-  // answers WAKE_TRANSITION_WAIT in both cases. The resume write, the network
-  // policy record before a resume, the activity timer write and the adoption
-  // write each compare the pod_uid again in their own transaction or under the
-  // same database guard, and route adoption compares it on the row it reads,
-  // also when it has nothing to write. The row the answer is built from is
-  // compared too: a STARTED or PAUSED sandbox whose route names another Pod or
-  // none, or a sandbox in any other state whose route names another Pod, is
-  // answered with FailedPrecondition after the Wake's own writes, which stay.
-  // In those other states a non-blocking WAKE_TRANSITION_WAIT is still
-  // answered, and carries route_identity only when that route names the
-  // pod_uid. The sandbox can still change once the answer is sent, so the
-  // caller checks the route it gets back.
-  // Otherwise the request runs as Wake. As for GuardedCreate and
-  // GuardedStart, an Unimplemented the Wake handler returns is answered as
-  // FailedPrecondition, so Unimplemented from this method only means it
-  // isn't served.
+  // suspend_restore_source_node, expected_local_artifact_id or runtime_upgrade
+  // is refused with InvalidArgument before anything runs, and a sandbox with
+  // no row on this node with NotFound; GuardedWake never creates a row. A
+  // blocking call with implicit_wake_source that the sandbox's wake policy
+  // refuses is answered without the wait below, as Wake answers it. Under the
+  // sandbox's wake lock it waits while a transition moves the sandbox, a
+  // cleanup that hasn't failed owns it or an activation is armed on it; a
+  // non-blocking call answers WAKE_TRANSITION_WAIT then and starts nothing. A
+  // sandbox whose cleanup failed is refused with FailedPrecondition, as Wake
+  // refuses it. Then a STARTED or PAUSED sandbox whose route names another
+  // Pod, or none, is refused with FailedPrecondition, and nothing is adopted,
+  // resumed or started; the Wake goes on from the row it compared. The resume,
+  // start and restore it runs compare the row again when they first read it
+  // and after each lock they wait on, with the node execution of the row the
+  // Wake decided from, and so do the resume write and the claim of a start or
+  // restore. The Wake also compares the row again after it adopts the route,
+  // or when a transition or cleanup that owns the row refuses that adoption;
+  // an adoption refused for any other reason is answered as it is. On a
+  // STARTED sandbox these compare the state and the pod_uid, not the node
+  // execution. When one of these finds the row moving, the Wake waits again.
+  // When it finds the row settled in a state other than the one expected, or
+  // on another node execution where that is compared, nothing is claimed and
+  // the Wake decides again from that row; a non-blocking call answers
+  // WAKE_TRANSITION_WAIT in both cases. Before a start or restore claims the
+  // row, the route's generation and open claim are checked again, and so is
+  // the wake policy of a blocking call with implicit_wake_source. The resume
+  // write, the network policy record before a resume, the activity timer write
+  // and the adoption write each compare the pod_uid again in their own
+  // transaction or under the same database guard, and route adoption compares
+  // it on the row it reads, also when it has nothing to write. The row the
+  // answer is built from is compared too: a STARTED or PAUSED sandbox whose
+  // route names another Pod or none, or a sandbox in any other state whose
+  // route names another Pod, is answered with FailedPrecondition after the
+  // Wake's own writes, which stay. In those other states a non-blocking
+  // WAKE_TRANSITION_WAIT is still answered, and carries route_identity only
+  // when that route names the pod_uid. The sandbox can still change once the
+  // answer is sent, so the caller checks the route it gets back. Otherwise the
+  // request runs as Wake. As for GuardedCreate and GuardedStart, an
+  // Unimplemented the Wake handler returns is answered as FailedPrecondition,
+  // so Unimplemented from this method only means it isn't served.
   rpc GuardedWake(WakeRequest) returns (WakeResponse);
 
   // Create a snapshot of a sandbox (disk-only or full VM state).
@@ -549,8 +553,13 @@ enum WakeTransition {
   WAKE_TRANSITION_RESUME = 2;
   WAKE_TRANSITION_RESTORE = 3;
   WAKE_TRANSITION_START = 4;
-  // Wake observed an in-flight transient lifecycle transition, waited for it to
-  // settle, and then returned without issuing resume/restore/start itself.
+  // The first row Wake read was in an in-flight transient lifecycle
+  // transition. A blocking call's transition is mapped from that first row and
+  // doesn't list what the call did: one that waited for the transition to
+  // settle and then resumed, restored or started the sandbox answers it too. A
+  // non-blocking GuardedWake also answers it when the sandbox changed after the
+  // Wake read it, without waiting. Its own resume can have completed before
+  // that, for example when a Stop follows the resume.
   WAKE_TRANSITION_WAIT = 5;
 }
 
