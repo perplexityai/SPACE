@@ -46,7 +46,7 @@ fn read_reserved_dns_upstreams(
 /// Read once per process: like the other launch arguments, a change reaches a
 /// gateway only when it is next launched. A rejected list fails every gateway
 /// launch until Sandbox Manager restarts with a valid one.
-pub(super) fn reserved_dns_upstreams()
+pub(crate) fn reserved_dns_upstreams()
 -> Result<Option<&'static ReservedDnsUpstreams>, ReservedDnsUpstreamConfigError> {
     static UPSTREAMS: OnceLock<
         Result<Option<ReservedDnsUpstreams>, ReservedDnsUpstreamConfigError>,

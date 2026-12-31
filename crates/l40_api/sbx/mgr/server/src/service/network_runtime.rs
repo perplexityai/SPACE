@@ -20,7 +20,7 @@ pub(crate) use known_egress::{
 };
 mod reserved_dns_upstream;
 pub(crate) use reserved_dns_upstream::{
-    ReservedDnsUpstreamConfigError, log_reserved_dns_upstream_configuration,
+    ReservedDnsUpstreamConfigError, log_reserved_dns_upstream_configuration, reserved_dns_upstreams,
 };
 
 #[derive(Debug, thiserror::Error)]

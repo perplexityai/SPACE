@@ -166,9 +166,11 @@ enum NetGatewayRelaunchArgsError {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum NetGatewayRelaunchError {
+pub(crate) enum NetGatewayRelaunchError {
     #[error("launch net-gateway replacement: {0}")]
     Launch(#[source] tonic::Status),
+    #[error(transparent)]
+    ReservedDnsUpstreams(#[from] crate::service::ReservedDnsUpstreamConfigError),
     #[error("{0}")]
     Failed(String),
 }
@@ -1180,7 +1182,11 @@ impl SandboxWatchdog {
     /// (which would invite an immediate pointless re-cycle). This is the only
     /// relaunch entry point for callers outside the watchdog loop — the clear
     /// cannot be forgotten because it is not the caller's job.
-    pub async fn relaunch_netgtw(&self, sandbox_id: &str, uid: u32) -> Result<u32, String> {
+    pub async fn relaunch_netgtw(
+        &self,
+        sandbox_id: &str,
+        uid: u32,
+    ) -> Result<u32, NetGatewayRelaunchError> {
         self.relaunch_netgtw_replacing(sandbox_id, uid, None)
             .await
             .map(|relaunch| relaunch.pid)
@@ -1195,7 +1201,7 @@ impl SandboxWatchdog {
         sandbox_id: &str,
         uid: u32,
         old_pid: u32,
-    ) -> Result<NetGatewayRelaunch, String> {
+    ) -> Result<NetGatewayRelaunch, NetGatewayRelaunchError> {
         self.relaunch_netgtw_replacing(sandbox_id, uid, Some(old_pid))
             .await
     }
@@ -1205,18 +1211,20 @@ impl SandboxWatchdog {
         sandbox_id: &str,
         uid: u32,
         replace_gateway_pid: Option<u32>,
-    ) -> Result<NetGatewayRelaunch, String> {
+    ) -> Result<NetGatewayRelaunch, NetGatewayRelaunchError> {
         let info = self
             .sidecars
             .lock()
             .await
             .get(sandbox_id)
             .cloned()
-            .ok_or_else(|| format!("sandbox {sandbox_id} is not monitored"))?;
+            .ok_or_else(|| {
+                NetGatewayRelaunchError::Failed(format!("sandbox {sandbox_id} is not monitored"))
+            })?;
         if info.uid != Some(uid) {
-            return Err(format!(
+            return Err(NetGatewayRelaunchError::Failed(format!(
                 "sandbox {sandbox_id} sidecar authority changed before net-gateway relaunch"
-            ));
+            )));
         }
         relaunch_netgtw(
             &info,
@@ -1229,7 +1237,6 @@ impl SandboxWatchdog {
             replace_gateway_pid,
         )
         .await
-        .map_err(|error| error.to_string())
     }
 
     pub async fn update_network_counters(
@@ -3585,8 +3592,13 @@ async fn relaunch_netgtw(
         .await
         .map_err(|e| failed(e.to_string()))?;
 
-    let args = net_gateway_relaunch_args(db, sandbox_id, feature_flags)
-        .map_err(|error| failed(error.to_string()))?;
+    let args =
+        net_gateway_relaunch_args(db, sandbox_id, feature_flags).map_err(|error| match error {
+            NetGatewayRelaunchArgsError::ReservedDnsUpstreams(error) => {
+                NetGatewayRelaunchError::ReservedDnsUpstreams(error)
+            }
+            other => failed(other.to_string()),
+        })?;
     let process_uid = crate::service::gateway_identity::launch_uid(uid)
         .map_err(|error| failed(error.to_string()))?;
 
