@@ -50,7 +50,10 @@ pub fn map_io_error(error: std::io::Error) -> Status {
             // or seeking a FIFO or terminal (ESPIPE). The path's kind refuses
             // the request, as a directory's does; the reason tells it from a
             // hop's refusal with the same code.
-            libc::ENXIO | libc::ESPIPE => {
+            // Darwin uses a distinct socket-only EOPNOTSUPP, unlike Linux.
+            raw if matches!(raw, libc::ENXIO | libc::ESPIPE)
+                || (cfg!(target_os = "macos") && raw == libc::EOPNOTSUPP) =>
+            {
                 let mut status = Status::failed_precondition(error.to_string());
                 status.metadata_mut().insert(
                     pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY,

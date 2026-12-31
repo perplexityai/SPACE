@@ -156,3 +156,44 @@ async fn retained_cursor_reattachment_reclaims_backpressure_without_observer_tak
         drop(final_reader);
     }
 }
+
+#[test]
+fn an_evicted_start_keeps_its_id_and_key_claimed_until_retention_ends() {
+    let mut records = Records::default();
+    let id = |n: usize| ProcessId::parse(format!("process-{n}")).unwrap();
+    let key = |n: usize| IdempotencyKey::parse(format!("key-{n}")).unwrap();
+    let now = Instant::now();
+    for n in 0..=EVICTED_START_LIMIT {
+        records.processes.insert(id(n), record());
+        records.keys.insert(key(n), id(n));
+        records.remove_ended(&id(n), now);
+    }
+    let failed = EVICTED_START_LIMIT + 2;
+    let unlaunched = record();
+    unlaunched.state.lock().unwrap().info = None;
+    records.processes.insert(id(failed), unlaunched);
+    records.keys.insert(key(failed), id(failed));
+    records.remove_ended(&id(failed), now);
+    assert!(records.processes.is_empty() && records.keys.is_empty());
+    let last = EVICTED_START_LIMIT;
+    let unused = EVICTED_START_LIMIT + 1;
+    for (process, start_key, evicted) in [
+        (last, unused, true),
+        (unused, last, true),
+        (unused, unused, false),
+        // It never launched, so a retry may run it.
+        (failed, failed, false),
+        // Forgotten: the bound keeps the most recent evictions.
+        (0, 0, false),
+    ] {
+        assert_eq!(
+            records.was_evicted(&id(process), &key(start_key)),
+            evicted,
+            "process {process}, key {start_key}"
+        );
+    }
+    for start in &mut records.evicted {
+        start.ended = now.checked_sub(PROCESS_RETENTION).unwrap();
+    }
+    assert!(!records.was_evicted(&id(last), &key(last)));
+}

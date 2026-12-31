@@ -53,7 +53,7 @@ mod payload;
 mod placement;
 mod process;
 mod worker_executable;
-pub use attached::{AttachedCommand, AttachedProgram};
+pub use attached::{AttachedChild, AttachedCommand, AttachedProgram};
 pub use execution::{CreateExecutionServiceError, ExecutionService, ExecutionServiceConfig};
 use idempotency::IdempotencyStore;
 pub use identity_policy::IdentityPolicy;

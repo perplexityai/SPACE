@@ -50,17 +50,139 @@ async fn attached_command_runs_as_the_account_with_caller_env_over_sandbox_env()
         .await
         .expect("prepare");
     command.command_mut().stdout(Stdio::piped());
-    let output = command
-        .spawn()
-        .expect("spawn")
-        .wait_with_output()
-        .await
-        .expect("output");
-    assert!(output.status.success());
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output(command.spawn().await.expect("spawn")).await,
         format!("{}|sandbox|caller", nix::unistd::geteuid())
     );
+}
+
+/// What the command printed, once it has exited successfully.
+async fn output(mut child: AttachedChild) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut printed = String::new();
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    stdout.read_to_string(&mut printed).await.expect("output");
+    assert!(child.wait().await.expect("exit").success());
+    printed
+}
+
+#[tokio::test]
+async fn cancelling_an_attached_spawn_before_or_after_send_reaps_the_child() {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    use std::time::Duration;
+
+    for queued in [false, true] {
+        let lifecycle = crate::lifecycle::Lifecycle::new(CancellationToken::new());
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", "exec sleep 30"]).process_group(0);
+        let attached = AttachedCommand {
+            command,
+            admission: AttachedSpawn {
+                _executable: None,
+                _permit: slots.clone().try_acquire_owned().unwrap(),
+                _operation: lifecycle.admit().unwrap(),
+            },
+        };
+        // The rendezvous holds the spawn thread before send. Its sender
+        // closes after send; never poll the future a second time.
+        let (probe, rx) = std::sync::mpsc::sync_channel(0);
+        crate::process::SPAWN_PROBE.set(Some(probe));
+        let mut spawn = Box::pin(attached.spawn());
+        assert!(futures_util::poll!(&mut spawn).is_pending());
+        let limit = Duration::from_secs(5);
+        let pid = if queued {
+            let pid = rx.recv_timeout(limit).unwrap();
+            assert_eq!(
+                rx.recv_timeout(limit),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+            drop(spawn);
+            pid
+        } else {
+            drop(spawn);
+            assert_eq!(lifecycle.admitted_count(), 1);
+            assert_eq!(slots.available_permits(), 0);
+            rx.recv_timeout(limit).unwrap()
+        };
+        tokio::time::timeout(limit, async {
+            while kill(Pid::from_raw(pid.try_into().unwrap()), None) != Err(Errno::ESRCH) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("child still running or unreaped");
+        tokio::time::timeout(limit, async {
+            while lifecycle.admitted_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(slots.available_permits(), 1);
+    }
+}
+
+#[tokio::test]
+async fn wait_closes_unclaimed_stdin() {
+    let service = ExecutionService::with_config(
+        CancellationToken::new(),
+        ExecutionServiceConfig {
+            filesystem_execution: FilesystemExecutionMode::Direct,
+            identity_policy: IdentityPolicy::Guest,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut command = service
+        .attached_command(
+            current_user(),
+            nix::unistd::geteuid().as_raw(),
+            AttachedProgram::ShellCommand("exec cat"),
+            &[],
+        )
+        .await
+        .unwrap();
+    command.command_mut().stdin(Stdio::piped());
+    let mut child = command.spawn().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+// An attached command spawns as a start does, on the thread that kills and
+// reaps a child the runtime cannot take over. The process tests cover that
+// cleanup; this one fails if an attached command spawns any other way.
+#[tokio::test]
+async fn an_attached_command_the_runtime_cannot_take_over_fails_to_spawn() {
+    let service = ExecutionService::with_config(
+        CancellationToken::new(),
+        ExecutionServiceConfig {
+            filesystem_execution: FilesystemExecutionMode::Direct,
+            identity_policy: IdentityPolicy::Guest,
+            ..Default::default()
+        },
+    )
+    .expect("service");
+    let uid = nix::unistd::geteuid().as_raw();
+    let command = service
+        .attached_command(
+            current_user(),
+            uid,
+            AttachedProgram::ShellCommand("sleep 30"),
+            &[],
+        )
+        .await
+        .expect("prepare");
+    crate::process::REFUSE_ADOPTION.set(true);
+    let refused = command.spawn().await;
+    crate::process::REFUSE_ADOPTION.set(false);
+    let refused = refused.err().expect("the adoption must fail");
+    assert_eq!(refused.raw_os_error(), Some(libc::EMFILE));
 }
 
 /// `id` stands in for the worker: launched by root for `nobody`, it must run
@@ -97,13 +219,7 @@ async fn attached_worker_executes_the_pinned_file_without_root_credentials() {
         .await
         .expect("prepare");
     prepared.command_mut().stdout(Stdio::piped());
-    let output = prepared
-        .spawn()
-        .expect("spawn")
-        .wait_with_output()
-        .await
-        .expect("output");
-    let identity = String::from_utf8_lossy(&output.stdout);
+    let identity = output(prepared.spawn().await.expect("spawn")).await;
     assert!(
         identity.starts_with(&format!("uid={}(", nobody.uid)),
         "{identity}"
