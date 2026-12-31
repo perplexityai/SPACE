@@ -6,8 +6,7 @@
 //! where a thread of a caller would call it before it sleeps.
 
 use io_uring::opcode::{
-    AsyncCancel, AsyncCancel2, MsgRingData, MsgRingSendFd, Nop, PollAdd, Read, Splice, Tee,
-    Write as WriteEntry,
+    AsyncCancel2, MsgRingData, MsgRingSendFd, Nop, PollAdd, Read, Splice, Tee, Write as WriteEntry,
 };
 use io_uring::squeue::{Entry, Entry128};
 use io_uring::types::{CancelBuilder, DestinationSlot, Fd, Fixed};
@@ -290,34 +289,21 @@ fn a_second_completion_for_an_id_is_dropped() {
     });
 }
 
+/// A future gives one result, so the readiness events before the last one
+/// would be lost.
 #[test]
-fn a_multishot_entry_completes_at_its_last_completion() {
-    on_ring(sized::<Entry>(8, 16), |ring| async move {
-        let (reader, mut writer) = pipe().expect("a pipe");
-        let readable = u32::try_from(libc::POLLIN).expect("POLLIN is positive");
-        let entry = PollAdd::new(Fd(reader.as_raw_fd()), readable).multi(true);
-        // SAFETY: a poll has no address in it.
-        let sent = unsafe { ring.send(entry.build()) };
-        let mut poll = sent.expect("send a poll");
-        submit(&ring);
-
-        // Each write makes one completion that says "more follow".
-        for _ in 0..2 {
-            writer.write_all(b"x").expect("write to the pipe");
-            settle(&ring).await;
-            assert!(is_pending(&mut poll));
-        }
-        assert_eq!((ring.inflight_req(), ring.stray_completions()), (1, 0));
-
-        let entry = AsyncCancel::new(poll.as_user_data()).build();
-        // SAFETY: a cancel has no address in it.
-        let sent = unsafe { ring.send(entry) };
-        let cancel = sent.expect("send a cancel");
-        submit(&ring);
-        assert_eq!(cancel.await, 0);
-        assert_eq!(poll.await, -libc::ECANCELED);
-        assert_eq!((ring.inflight_req(), ring.stray_completions()), (0, 0));
-    });
+fn send_refuses_a_multishot_poll() {
+    let ring: AsyncIoRing = sized(8, 16).build().expect(REFUSED);
+    let (reader, _writer) = pipe().expect("a pipe");
+    let readable = u32::try_from(libc::POLLIN).expect("POLLIN is positive");
+    let entry = PollAdd::new(Fd(reader.as_raw_fd()), readable).multi(true);
+    // SAFETY: a poll has no address in it.
+    let sent = unsafe { ring.send(entry.build()) };
+    let Err(refused) = sent else {
+        panic!("a multishot poll was queued");
+    };
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(ring.inflight_req(), 0);
 }
 
 #[test]
