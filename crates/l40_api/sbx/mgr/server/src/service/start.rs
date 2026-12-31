@@ -140,11 +140,209 @@ struct StartSandboxContext {
     /// Set only from [`StartAdmission::refuses_unguarded_forward_rules`],
     /// never from the wire, and cleared for Template Manager's Starts.
     refuses_unguarded_forward_rules: bool,
+    /// Set only from [`StartAdmission::guarded_pod`], never from the wire.
+    guarded_pod: Option<GuardedStartPod>,
+}
+
+/// The pod a `GuardedWake`'s Start or resume runs for, and the state and
+/// node execution of the row the Wake decided from. The Start reads the row
+/// it goes on with through [`Self::recheck`], first, after each lock it waits
+/// on, and before and after it adopts a local checkpoint. Its claim takes
+/// [`Self::node_execution`].
+#[derive(Clone, Debug)]
+pub(super) struct GuardedStartPod {
+    pod_uid: pplx_space_k8s_ids::PodUid,
+    decided_from: SandboxState,
+    node_execution: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    /// The activity of a Wake with `implicit_wake_source`.
+    implicit_activity: Option<super::activation_support::GuestActivityKind>,
+    row_changed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl GuardedStartPod {
+    pub(super) fn new(
+        pod_uid: pplx_space_k8s_ids::PodUid,
+        decided_from: SandboxState,
+        node_execution: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    ) -> Self {
+        Self {
+            pod_uid,
+            decided_from,
+            node_execution,
+            implicit_activity: None,
+            row_changed: Arc::default(),
+        }
+    }
+
+    /// Sets the activity whose implicit wake [`Self::recheck_before_claim`]
+    /// compares with the sandbox's wake policy; `None` for an explicit Wake.
+    pub(super) fn for_implicit_wake(
+        mut self,
+        activity: Option<super::activation_support::GuestActivityKind>,
+    ) -> Self {
+        self.implicit_activity = activity;
+        self
+    }
+
+    pub(super) fn pod_uid(&self) -> &pplx_space_k8s_ids::PodUid {
+        &self.pod_uid
+    }
+
+    /// The node execution of the row the Wake decided from.
+    pub(super) fn node_execution(
+        &self,
+    ) -> Option<pplx_space_sandbox_model::SandboxActivationAttemptId> {
+        self.node_execution
+    }
+
+    /// Whether a read or a refused write found that the row changed since the
+    /// Wake decided from it: unsettled, settled in another state, or on
+    /// another node execution. The Wake reads the row again then: it waits for
+    /// a row that is still moving, and decides again from a settled one.
+    pub(super) fn found_row_changed(&self) -> bool {
+        self.row_changed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sets [`Self::found_row_changed`].
+    pub(super) fn mark_row_changed(&self) {
+        self.row_changed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The status of a Start whose claim `error` refused. A claim refused
+    /// with [`crate::db::BeginActivationError::ExecutionChanged`] sets
+    /// [`Self::found_row_changed`].
+    pub(super) fn claim_status(
+        &self,
+        error: crate::db::BeginActivationError,
+        context: &str,
+    ) -> Status {
+        if matches!(error, crate::db::BeginActivationError::ExecutionChanged) {
+            self.mark_row_changed();
+        }
+        super::runtime_upgrade::begin_activation_status(error, context)
+    }
+
+    /// Reads the row with [`crate::db::compare_guarded_wake_row`], as the Wake
+    /// did before it called Start. A compared row in the state and on the node
+    /// execution the Wake decided from is returned. A missing row is
+    /// `NotFound`; a STARTED or PAUSED row whose route names another pod is
+    /// `FailedPrecondition`. A row a transition is moving, that a cleanup
+    /// owns, or with an armed activation, and a compared row in another state
+    /// or on another node execution, are `Unavailable`, and
+    /// [`Self::found_row_changed`] is set. The node execution of a STARTED row
+    /// isn't compared: the Wake claims nothing on it, and its pod UID is
+    /// compared.
+    pub(super) fn recheck(
+        &self,
+        service: &SandboxManagerService,
+        sandbox_id: &str,
+    ) -> Result<crate::db::SandboxRow, Status> {
+        self.recheck_in(service, sandbox_id, self.decided_from)
+    }
+
+    /// [`Self::recheck`] for a row expected in `state`: STARTED once the
+    /// Wake's own resume succeeded.
+    pub(super) fn recheck_in(
+        &self,
+        service: &SandboxManagerService,
+        sandbox_id: &str,
+        state: SandboxState,
+    ) -> Result<crate::db::SandboxRow, Status> {
+        let read =
+            crate::db::compare_guarded_wake_row(&*service.db_conn()?, sandbox_id, &self.pod_uid)
+                .map_err(super::activation::map_activation_operation_error)?;
+        match read {
+            crate::db::GuardedWakeRead::Compared(row) if row.state.is_unowned(state) => {
+                if state != SandboxState::Started {
+                    self.require_node_execution(&row)?;
+                }
+                Ok(*row)
+            }
+            crate::db::GuardedWakeRead::Compared(row) => {
+                self.mark_row_changed();
+                Err(Status::unavailable(format!(
+                    "GuardedWake: sandbox {} is now {}; the Wake decides again from it",
+                    row.id, row.state
+                )))
+            }
+            crate::db::GuardedWakeRead::Unsettled(row) => {
+                self.mark_row_changed();
+                Err(Status::unavailable(format!(
+                    "GuardedWake: sandbox {} is {}; the Wake waits for it to settle",
+                    row.id, row.state
+                )))
+            }
+        }
+    }
+
+    /// [`Self::recheck`] under the activation lock, before a Start or a
+    /// restore claims the row. A start that failed before it reached the node
+    /// leaves the row on the node execution it had, with the route claim and
+    /// the policy that start stored. So the wake policy of an implicit Wake
+    /// and the generation and open claim of `route` are checked again here, as
+    /// the Wake and its Start checked them before the lock, with the same
+    /// answers.
+    pub(super) fn recheck_before_claim(
+        &self,
+        service: &SandboxManagerService,
+        sandbox_id: &str,
+        route: &pplx_space_sandbox_model::SpaceApiRouteIdentity,
+        activation_auto_lifecycle: Option<&pplx_space_auto_lifecycle::AutoLifecyclePolicy>,
+    ) -> Result<(), Status> {
+        let row = self.recheck(service, sandbox_id)?;
+        if self.implicit_activity.is_some()
+            && let Some(refusal) = super::activation::implicit_wake_refusal(
+                &row,
+                activation_auto_lifecycle,
+                self.implicit_activity,
+            )
+        {
+            return Err(refusal);
+        }
+        service
+            .resolve_runtime_activation_identity(
+                &row.id,
+                route.clone(),
+                row.pool_template.is_some(),
+            )
+            .map(drop)
+    }
+
+    /// Refuses `row` with `Unavailable`, and sets
+    /// [`Self::found_row_changed`], when it is on another node execution than
+    /// the row the Wake decided from.
+    pub(super) fn require_node_execution(&self, row: &crate::db::SandboxRow) -> Result<(), Status> {
+        if row.node_execution_id == self.node_execution {
+            return Ok(());
+        }
+        self.mark_row_changed();
+        Err(Status::unavailable(format!(
+            "GuardedWake: sandbox {} is on another node execution; the Wake decides again from it",
+            row.id
+        )))
+    }
+}
+
+impl SandboxManagerService {
+    /// The row a Start reads first, and again after a lock wait or the
+    /// adoption of a local checkpoint: compared for `guarded_pod` by
+    /// [`GuardedStartPod::recheck`], else as it is.
+    fn reload_start_row(
+        &self,
+        sandbox_id: &str,
+        guarded_pod: Option<&GuardedStartPod>,
+    ) -> Result<crate::db::SandboxRow, Status> {
+        match guarded_pod {
+            Some(guarded_pod) => guarded_pod.recheck(self, sandbox_id),
+            None => self.lookup_sandbox(sandbox_id),
+        }
+    }
 }
 
 /// What a `Start` from inside sandbox-manager may claim beyond the wire
 /// request, decided by its caller and checked in the activation's claim.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct StartAdmission {
     /// This cold boot is the runtime upgrade's, and may pass its fence.
     pub(super) runtime_upgrade: Option<crate::db::RuntimeUpgradeOperationId>,
@@ -156,6 +354,9 @@ pub(super) struct StartAdmission {
     /// expected policy reference when the sandbox's persisted cluster policy
     /// has forward rules. Wakes, autostarts and upgrades leave it unset.
     pub(super) refuses_unguarded_forward_rules: bool,
+    /// This is a `GuardedWake`'s Start: a missing row is `NotFound`, and the
+    /// row is compared again after each lock wait.
+    pub(super) guarded_pod: Option<GuardedStartPod>,
 }
 
 struct StartSandboxLookup {
@@ -482,6 +683,7 @@ impl StartSandboxContext {
                 &req.expected_policy_ref,
             )?,
             refuses_unguarded_forward_rules: false,
+            guarded_pod: None,
         })
     }
 }
@@ -806,7 +1008,7 @@ impl SandboxManagerService {
         ctx: &StartSandboxContext,
         restrict_to_template_manager_owned: bool,
     ) -> Result<StartSandboxTarget, Status> {
-        match self.lookup_sandbox(sandbox_id) {
+        match self.reload_start_row(sandbox_id, ctx.guarded_pod.as_ref()) {
             Ok(sandbox) => {
                 super::activation_support::validate_route_identity_sandbox(
                     &ctx.space_api_route_identity,
@@ -817,8 +1019,11 @@ impl SandboxManagerService {
                     restored_snapshot: RestoredSnapshotProvenance::default(),
                 })))
             }
+            // A GuardedWake wakes a sandbox it found here, so its Start never
+            // restores one that is missing.
             Err(status)
                 if status.code() == tonic::Code::NotFound
+                    && ctx.guarded_pod.is_none()
                     && (ctx.checkpoint == SUSPEND_CHECKPOINT
                         || ctx.restore_artifact_as_new.is_some()) =>
             {
@@ -1368,7 +1573,7 @@ impl SandboxManagerService {
         // activation claim, and a retiring upgrade's checkpoint may be stale; a
         // runtime upgrade inserts its fence under this lock.
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
-        let mut sandbox = self.lookup_sandbox(&sandbox.id)?;
+        let mut sandbox = self.reload_start_row(&sandbox.id, ctx.guarded_pod.as_ref())?;
         let mut remote_stage_completed = false;
 
         if sandbox.state.is_unowned(SandboxState::Restoring) {
@@ -1489,7 +1694,7 @@ impl SandboxManagerService {
                 )
                 .await?,
             );
-            sandbox = self.lookup_sandbox(&sandbox.id)?;
+            sandbox = self.reload_start_row(&sandbox.id, ctx.guarded_pod.as_ref())?;
         }
         let _artifact_guard = artifact_guard;
 
@@ -1541,8 +1746,13 @@ impl SandboxManagerService {
             self.refuse_retired_activation_retry(&sandbox.id, open_route_activation.as_ref()),
         )
         .await?;
+        // The question above can take seconds, and the adoption below is by
+        // sandbox ID alone.
+        if let Some(guarded_pod) = &ctx.guarded_pod {
+            sandbox = guarded_pod.recheck(self, &sandbox.id)?;
+        }
 
-        let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
+        let sandbox_dir = self.cache_root().join(&sandbox.id);
         let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let local_vmstate = local_snapshot_dir.join("vmstate");
         if sandbox.current_local_artifact_id.is_none() && local_vmstate.exists() {
@@ -1551,7 +1761,7 @@ impl SandboxManagerService {
             self.local_artifacts
                 .adopt_suspended(&sandbox.id, local_artifact_id, &local_snapshot_path)
                 .map_err(|err| Status::internal(format!("db artifact adoption failed: {err}")))?;
-            sandbox = self.lookup_sandbox(&sandbox.id)?;
+            sandbox = self.reload_start_row(&sandbox.id, ctx.guarded_pod.as_ref())?;
         }
 
         if !remote_stage_completed && restored_snapshot.preparation.is_none() {
@@ -1562,6 +1772,9 @@ impl SandboxManagerService {
                 wait_for_activation_admission(&sandbox.id, staging_lock.lock()),
             )
             .await?;
+            if let Some(guarded_pod) = &ctx.guarded_pod {
+                guarded_pod.recheck(self, &sandbox.id)?;
+            }
             let candidate = ctx
                 .preparation_claim(self)
                 .filter(|_| !sandbox.volume_encryption && restored_snapshot.storage_uri.is_none());
@@ -1682,6 +1895,7 @@ impl SandboxManagerService {
                 open_activation_claim_eligible: ctx.open_activation_claim_eligible,
                 restored_snapshot,
                 expected_node_execution: ctx.expected_node_execution,
+                guarded_pod: ctx.guarded_pod.as_ref(),
             })
             .instrument(resume_span.clone())
             .await;
@@ -1885,6 +2099,7 @@ impl SandboxManagerService {
                     local_artifact_id: None,
                 },
                 expected_node_execution: ctx.expected_node_execution,
+                guarded_pod: None,
             })
             .await?;
         Ok(Some(response))
@@ -1986,9 +2201,11 @@ impl SandboxManagerService {
             runtime_upgrade,
             expected_node_execution,
             refuses_unguarded_forward_rules,
+            guarded_pod,
         } = admission;
         let sandbox_id = &req.sandbox_id;
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
+        start_ctx.guarded_pod = guarded_pod;
         start_ctx.identity_free_direct_authority = identity_free_direct_authority;
         start_ctx.refuses_unguarded_forward_rules =
             refuses_unguarded_forward_rules && !restrict_to_template_manager_owned;
@@ -2279,6 +2496,11 @@ impl SandboxManagerService {
             start_ctx.route_identity_provenance,
             start_ctx.open_activation_claim_eligible,
         );
+        #[cfg(test)]
+        if let Ok(barrier) = super::activation::CLAIM_BARRIER.try_with(Arc::clone) {
+            barrier.entered.notify_one();
+            let _permit = barrier.release.acquire().await.unwrap();
+        }
         // Serialize the whole activation boundary with cleanup. A cleanup
         // admitted for the previous execution must either finish before this
         // start claims the row, or observe the attached replacement generation
@@ -2291,6 +2513,18 @@ impl SandboxManagerService {
         );
         let activation_fence =
             wait_for_activation_admission(id, activation_lock_owner.lock()).await?;
+        if let Err(error) = match &start_ctx.guarded_pod {
+            Some(guarded_pod) => guarded_pod.recheck_before_claim(
+                self,
+                id,
+                &start_ctx.space_api_route_identity,
+                start_ctx.activation_auto_lifecycle.as_ref(),
+            ),
+            None => Ok(()),
+        } {
+            activation_admission_permit.finish(AdmissionPermitOutcome::Failed);
+            return Err(error);
+        }
         // Under the activation lock, so a rollback cleanup of this claim has
         // either finished, leaving its receipt for the check to see, or can't
         // finish before this start claims the row.
@@ -2324,15 +2558,21 @@ impl SandboxManagerService {
                     ),
                     open_claim: open_route_activation.as_ref(),
                     runtime_upgrade: start_ctx.runtime_upgrade,
-                    expected_node_execution: start_ctx.expected_node_execution,
+                    // A GuardedWake claims only the execution of the row it
+                    // decided from.
+                    expected_node_execution: match &start_ctx.guarded_pod {
+                        Some(guarded_pod) => Some(guarded_pod.node_execution()),
+                        None => start_ctx.expected_node_execution,
+                    },
                     restore_upgrade: false,
                 },
             )
             .map_err(|error| {
-                super::runtime_upgrade::begin_activation_status(
-                    error,
-                    "failed to claim starting state before cold activation",
-                )
+                let context = "failed to claim starting state before cold activation";
+                match &start_ctx.guarded_pod {
+                    Some(guarded_pod) => guarded_pod.claim_status(error, context),
+                    None => super::runtime_upgrade::begin_activation_status(error, context),
+                }
             })
         };
         let cleanup_episode = match cleanup_episode {

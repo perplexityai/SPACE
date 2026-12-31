@@ -953,6 +953,84 @@ fn map_runtime_fields_update_error(error: crate::db::Error) -> Status {
     }
 }
 
+/// Why a route adoption was refused, with the status `Wake` answers.
+#[derive(Debug)]
+pub(super) enum RouteAdoptionError {
+    /// A transition is moving the row or a cleanup owns it, so the write
+    /// refused it. The same adoption can succeed once the row settles.
+    RowOwned(Status),
+    /// Any other refusal: an older or conflicting identity, another pod, a
+    /// pending delete receipt for this generation or a newer one, a missing
+    /// row or a database error. It doesn't depend on the state of the row.
+    Refused(Status),
+}
+
+impl From<Status> for RouteAdoptionError {
+    fn from(status: Status) -> Self {
+        Self::Refused(status)
+    }
+}
+
+impl From<RouteAdoptionError> for Status {
+    fn from(error: RouteAdoptionError) -> Self {
+        match error {
+            RouteAdoptionError::RowOwned(status) | RouteAdoptionError::Refused(status) => status,
+        }
+    }
+}
+
+/// The write of an adopted route identity. With `guarded_pod_uid` it
+/// compares the pod UID in the write's transaction (see
+/// [`crate::db::update_space_api_route_identity_for_pod`]).
+fn write_adopted_route_identity(
+    db: &crate::db::Connection,
+    sandbox_id: SandboxId,
+    merged: &SpaceApiRouteIdentity,
+    provenance: crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance,
+    guarded_pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
+) -> Result<(), RouteAdoptionError> {
+    use crate::metrics::sandbox::worker::{
+        RouteIdentityAdoptionOutcome, RouteIdentityAdoptionReason, route_identity_adoption,
+    };
+    let written = match guarded_pod_uid {
+        Some(pod_uid) => crate::db::update_space_api_route_identity_for_pod(
+            db, sandbox_id, merged, provenance, pod_uid,
+        ),
+        None => crate::db::update_space_api_route_identity(db, sandbox_id, merged, provenance)
+            .map(|()| true),
+    }
+    .map_err(|error| {
+        route_identity_adoption(
+            RouteIdentityAdoptionOutcome::Rejected,
+            route_identity_adoption_write_rejection_reason(&error),
+        );
+        let row_owned =
+            crate::db::auto_lifecycle_delete_receipts::is_lifecycle_execution_fence(&error);
+        let status = map_runtime_fields_update_error(error);
+        if row_owned {
+            RouteAdoptionError::RowOwned(status)
+        } else {
+            RouteAdoptionError::Refused(status)
+        }
+    })?;
+    if !written {
+        route_identity_adoption(
+            RouteIdentityAdoptionOutcome::Rejected,
+            RouteIdentityAdoptionReason::StaleOrConflict,
+        );
+        return Err(guarded_wake_other_pod_status().into());
+    }
+    Ok(())
+}
+
+/// How a `GuardedWake` answers a row that runs for another pod, or none.
+pub(super) fn guarded_wake_other_pod_status() -> Status {
+    Status::failed_precondition(format!(
+        "GuardedWake: {}, not the pod the request names",
+        crate::db::ActivationOperationError::OtherPod
+    ))
+}
+
 fn route_identity_adoption_write_rejection_reason(
     error: &crate::db::Error,
 ) -> crate::metrics::sandbox::worker::RouteIdentityAdoptionReason {
@@ -1251,11 +1329,20 @@ impl SandboxManagerService {
     /// control plane just minted would be dropped, and every route token it
     /// signs afterwards would be rejected against the runtime's older
     /// identity. Adopt it here instead.
-    pub(super) fn adopt_authoritative_route_identity(
+    ///
+    /// For a `GuardedWake` (`guarded_pod_uid` set) the row adoption reads,
+    /// under the same database guard and before any early return, is
+    /// compared: a STARTED or PAUSED row whose route names another pod, or
+    /// none, is refused with `FailedPrecondition` and nothing is written.
+    /// The write compares again in its own transaction. An identity with
+    /// nothing to adopt returns before that read; a Wake's adoption compares
+    /// the pod UID itself on that path. A `Wake` passes `None`.
+    pub(super) fn adopt_authoritative_route_identity_for(
         &self,
         sandbox_id: SandboxId,
         incoming: &SpaceApiRouteIdentity,
-    ) -> Result<(), Status> {
+        guarded_pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
+    ) -> Result<(), RouteAdoptionError> {
         use crate::metrics::sandbox::worker::{
             RouteIdentityAdoptionOutcome, RouteIdentityAdoptionReason, route_identity_adoption,
         };
@@ -1297,8 +1384,17 @@ impl SandboxManagerService {
                 RouteIdentityAdoptionOutcome::Rejected,
                 RouteIdentityAdoptionReason::NotFound,
             );
-            return Err(Status::not_found("sandbox not found"));
+            return Err(Status::not_found("sandbox not found").into());
         };
+        if let Some(pod_uid) = guarded_pod_uid
+            && crate::db::route_names_another_live_pod(&sandbox, Some(pod_uid))
+        {
+            route_identity_adoption(
+                RouteIdentityAdoptionOutcome::Rejected,
+                RouteIdentityAdoptionReason::StaleOrConflict,
+            );
+            return Err(guarded_wake_other_pod_status().into());
+        }
         let current = sandbox.space_api_route_identity;
         let mut local = current.clone();
         if incoming.effective_substrate_kind() == Some(NodeManagedBy::Space)
@@ -1375,14 +1471,7 @@ impl SandboxManagerService {
                 );
                 return Ok(());
             }
-            crate::db::update_space_api_route_identity(&db, sandbox_id, &merged, provenance)
-                .map_err(|error| {
-                    route_identity_adoption(
-                        RouteIdentityAdoptionOutcome::Rejected,
-                        route_identity_adoption_write_rejection_reason(&error),
-                    );
-                    map_runtime_fields_update_error(error)
-                })?;
+            write_adopted_route_identity(&db, sandbox_id, &merged, provenance, guarded_pod_uid)?;
             route_identity_adoption(
                 RouteIdentityAdoptionOutcome::Adopted,
                 RouteIdentityAdoptionReason::ControlPlaneMetadata,
@@ -1440,15 +1529,7 @@ impl SandboxManagerService {
             // accepts only control-plane-minted dimensions and preserves every
             // runtime-owned dimension.
         }
-        crate::db::update_space_api_route_identity(&db, sandbox_id, &merged, provenance).map_err(
-            |error| {
-                route_identity_adoption(
-                    RouteIdentityAdoptionOutcome::Rejected,
-                    route_identity_adoption_write_rejection_reason(&error),
-                );
-                map_runtime_fields_update_error(error)
-            },
-        )?;
+        write_adopted_route_identity(&db, sandbox_id, &merged, provenance, guarded_pod_uid)?;
         install_authoritative_route_epoch(&mut epochs, sandbox_id, merged_epoch);
         self.enqueue_network_policy_reconcile(sandbox_id.to_string());
         route_identity_adoption(
@@ -1456,6 +1537,18 @@ impl SandboxManagerService {
             RouteIdentityAdoptionReason::ControlPlaneActivation,
         );
         Ok(())
+    }
+
+    /// [`Self::adopt_authoritative_route_identity_for`] with no pod UID, as
+    /// `Wake` adopts.
+    #[cfg(test)]
+    pub(super) fn adopt_authoritative_route_identity(
+        &self,
+        sandbox_id: SandboxId,
+        incoming: &SpaceApiRouteIdentity,
+    ) -> Result<(), Status> {
+        self.adopt_authoritative_route_identity_for(sandbox_id, incoming, None)
+            .map_err(Status::from)
     }
 
     pub(super) fn update_runtime_fields_for_activation(
@@ -2200,7 +2293,8 @@ use peer_allow_lists::{
     ALLOW_AUTO_LIFECYCLE_DELETE_RECEIPTS, ALLOW_LOCAL_BACKUP_INVENTORY, ALLOW_LOCAL_OPERATOR,
     ALLOW_NODE_DRAIN, ALLOW_RETAINED_FILESYSTEM_DISCARD, ALLOW_SANDBOX_ADMIN_OR_TMPLMGR,
     ALLOW_SANDBOX_AUTO_LIFECYCLE_OPERATOR, ALLOW_SANDBOX_CLUSTER_DELETED_EVICT,
-    ALLOW_SANDBOX_GUARDED_LIFECYCLE, ALLOW_SANDBOX_NETWORK_POLICY_OPERATOR, ALLOW_SANDBOX_OBSERVER,
+    ALLOW_SANDBOX_GUARDED_LIFECYCLE, ALLOW_SANDBOX_GUARDED_WAKE,
+    ALLOW_SANDBOX_NETWORK_POLICY_OPERATOR, ALLOW_SANDBOX_OBSERVER,
     ALLOW_SANDBOX_OBSERVER_OR_TMPLMGR, ALLOW_SANDBOX_OPERATOR, ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR,
     ALLOW_SANDBOX_POOL_ADOPT, ALLOW_SANDBOX_RUNTIME_UPGRADE, ALLOW_SANDBOX_SNAPSHOT_OPERATOR,
     ALLOW_SANDBOX_START_CONTEXT,

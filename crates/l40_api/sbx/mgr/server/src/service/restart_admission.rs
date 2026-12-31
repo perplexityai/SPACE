@@ -225,6 +225,7 @@ restart_rpcs! {
     SandboxPause => ("/space.sandbox.manager.v1.SandboxManager/Pause", StateWriter),
     SandboxResume => ("/space.sandbox.manager.v1.SandboxManager/Resume", StateWriter),
     SandboxWake => ("/space.sandbox.manager.v1.SandboxManager/Wake", StateWriter),
+    SandboxGuardedWake => ("/space.sandbox.manager.v1.SandboxManager/GuardedWake", StateWriter),
     SandboxCreateSnapshot => ("/space.sandbox.manager.v1.SandboxManager/CreateSnapshot", StateWriter),
     SandboxWaitTemplateApps => ("/space.sandbox.manager.v1.SandboxManager/WaitTemplateApps", StateWriter),
     SandboxCreateTemplateBaseSnapshot => ("/space.sandbox.manager.v1.SandboxManager/CreateTemplateBaseSnapshot", StateWriter),

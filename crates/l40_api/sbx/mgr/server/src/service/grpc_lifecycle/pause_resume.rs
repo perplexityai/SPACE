@@ -459,8 +459,14 @@ impl SandboxManagerService {
 
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         self.authorize_template_manager_sandbox(&peer, &sandbox, "Resume")?;
-        self.resume_after_wake_lock(&sandbox.id, resume_policy, blocking, ready_timeout_secs)
-            .await?;
+        self.resume_after_wake_lock(
+            &sandbox.id,
+            resume_policy,
+            None,
+            blocking,
+            ready_timeout_secs,
+        )
+        .await?;
         if publish_node_state {
             mark_sandbox_dirty(&self.db, &sandbox_id);
         }
@@ -526,6 +532,19 @@ impl SandboxManagerService {
                 crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::for_activation_identity(
                     &space_api_route_identity,
                 );
+            let guarded_pod_uid = if request
+                .extensions()
+                .get::<super::super::grpc_core::ComparesLivePodUid>()
+                .is_some()
+            {
+                Some(space_api_route_identity.pod_uid.clone().ok_or_else(|| {
+                    Status::invalid_argument(
+                        "GuardedWake requires start_context.route_identity.pod_uid",
+                    )
+                })?)
+            } else {
+                None
+            };
             if start_context.expected_execution_generation.is_some()
                 && start_context.activation_auto_lifecycle.is_none()
             {
@@ -562,6 +581,7 @@ impl SandboxManagerService {
                 authoritative_route_identity: start_context.route_identity.is_some(),
                 provisional_activation_attempt: false,
                 runtime_upgrade: None,
+                guarded_pod_uid,
             }
         } else {
             self.authorize_peer(&request, "Wake", ALLOW_SANDBOX_OPERATOR)?;
@@ -661,6 +681,13 @@ impl SandboxManagerService {
                 self.lookup_sandbox(&sandbox_id),
                 Err(ref status) if status.code() == tonic::Code::NotFound
             );
+        // GuardedWake refuses a stopped target before it gets here and wakes
+        // only a row that exists: it compares the pod UID of the row it wakes.
+        if stage_from_checkpoint && start.guarded_pod_uid.is_some() {
+            return Err(Status::not_found(format!(
+                "GuardedWake: sandbox not found: {sandbox_id}"
+            )));
+        }
         if stage_from_checkpoint {
             // `target_state` propagates here too: with `blocking: false`,
             // `start_sandbox` still routes through `start_from_checkpoint`

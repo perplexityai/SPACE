@@ -171,6 +171,7 @@ async fn stats_is_served_while_lifecycle_writers_hold_every_slot() {
         "/space.sandbox.manager.v1.SandboxManager/Create",
         "/space.sandbox.manager.v1.SandboxManager/GuardedCreate",
         "/space.sandbox.manager.v1.SandboxManager/GuardedStart",
+        "/space.sandbox.manager.v1.SandboxManager/GuardedWake",
         "/space.sandbox.manager.v1.SandboxManager/StopExecution",
         "/space.sandbox.manager.v1.SandboxManager/DeleteExecution",
         "/space.sandbox.manager.v1.SandboxManager/Stats",
@@ -191,6 +192,7 @@ async fn stats_is_served_while_lifecycle_writers_hold_every_slot() {
     assert_eq!(
         statuses,
         [
+            Some("8".to_string()),
             Some("8".to_string()),
             Some("8".to_string()),
             Some("8".to_string()),

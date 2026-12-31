@@ -1884,6 +1884,7 @@ async fn a_checkpoint_launch_refuses_a_stopped_target() {
                 open_activation_claim_eligible: false,
                 restored_snapshot: RestoredSnapshotProvenance::default(),
                 expected_node_execution: None,
+                guarded_pod: None,
             }),
         )
         .await

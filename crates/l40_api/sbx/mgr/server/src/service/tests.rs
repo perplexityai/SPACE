@@ -3141,6 +3141,7 @@ pub(crate) mod service_tests {
                 &sandbox_id.to_string(),
                 &start,
                 Some(GuestActivityKind::Command),
+                None,
                 |_, _| async {
                     Ok(NetGatewayRouteSecurityPushOutcome {
                         identity: NetGatewayRouteIdentityPushOutcome::Applied {
@@ -3195,6 +3196,7 @@ pub(crate) mod service_tests {
                 &sandbox_id.to_string(),
                 &repeated_start,
                 Some(GuestActivityKind::Command),
+                None,
                 |_, _| async {
                     Ok(NetGatewayRouteSecurityPushOutcome {
                         identity: NetGatewayRouteIdentityPushOutcome::Applied {
@@ -3229,6 +3231,7 @@ pub(crate) mod service_tests {
             .finish_resident_wake_with_gateway_push(
                 &sandbox_id.to_string(),
                 &resumed_start,
+                None,
                 None,
                 |_, _| async {
                     Ok(NetGatewayRouteSecurityPushOutcome {
@@ -3341,6 +3344,7 @@ pub(crate) mod service_tests {
             .finish_resident_wake_after_resume_with_gateway_push(
                 &sandbox_id.to_string(),
                 &start,
+                None,
                 None,
                 async {
                     let row = service.lookup_sandbox(&sandbox_id.to_string()).unwrap();
@@ -3509,6 +3513,7 @@ pub(crate) mod service_tests {
                 &sandbox_id.to_string(),
                 &start,
                 None,
+                None,
                 |_, _| async {
                     push_attempts.set(push_attempts.get() + 1);
                     Err(Status::unavailable("injected gateway outage"))
@@ -3534,6 +3539,7 @@ pub(crate) mod service_tests {
             .finish_resident_wake_with_gateway_push(
                 &sandbox_id.to_string(),
                 &start,
+                None,
                 None,
                 |pushed_sandbox_id, identity| async {
                     push_attempts.set(push_attempts.get() + 1);
@@ -3794,6 +3800,7 @@ pub(crate) mod service_tests {
                     &sandbox_id.to_string(),
                     &start,
                     None,
+                    None,
                     |_, pushed| async move {
                         assert_eq!(pushed.current_node_id, expected_node);
                         assert_eq!(pushed.activation_attempt_id, Some(candidate));
@@ -3891,6 +3898,7 @@ pub(crate) mod service_tests {
                     .finish_resident_wake_with_gateway_push(
                         &id,
                         &start,
+                        None,
                         None,
                         |_, pushed| async move {
                             assert_eq!(pushed.activation_attempt_id, Some(route_attempt));
@@ -22619,6 +22627,7 @@ pub(crate) mod service_tests {
             &sandbox_id,
             existing.state,
             &requested_policy,
+            None,
         )
         .expect("policy update should succeed");
         let row = crate::db::get_sandbox(&conn, &sandbox_id)
@@ -22746,6 +22755,7 @@ pub(crate) mod service_tests {
             &sandbox_id,
             existing.state,
             &requested_policy,
+            None,
         )
         .expect("policy update should succeed");
 
