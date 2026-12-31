@@ -7,5 +7,9 @@ MODULE.bazel*              @perplexityai/space
 Dockerfile*                @perplexityai/space
 *.Dockerfile               @perplexityai/space
 /.bazelrc                  @perplexityai/space
+/.github/workflows/**      @perplexityai/space
+/supply-chain/**           @perplexityai/space
+rust-toolchain.toml        @perplexityai/space
+deny.toml                  @perplexityai/space
 /.coderabbit.yaml          @perplexityai/space
 /.github/CODEOWNERS        @perplexityai/space
