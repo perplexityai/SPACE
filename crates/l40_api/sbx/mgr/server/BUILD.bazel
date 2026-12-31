@@ -814,10 +814,10 @@ space_rust_test(
     rustc_env = {
         "INSTA_WORKSPACE_ROOT": ".",
     },
-    tags = [
-        "exclusive",
-        "no-remote-exec",
-    ],
+    # Tests share process-wide state, so each shard runs its tests one at a
+    # time. Shards are separate processes and can overlap other tests.
+    shard_count = 4,
+    tags = ["no-remote-exec"],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",
@@ -962,5 +962,5 @@ space_privileged_rbe_test_wrapper(
         "CARGO_MANIFEST_DIR": "crates/l40_api/sbx/mgr/server",
     },
     tags = ["privileged-rbe"],
-    test_target = ":unit_test",
+    test_target = ":_unit_test_raw",
 )
