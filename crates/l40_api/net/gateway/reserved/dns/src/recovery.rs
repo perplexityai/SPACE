@@ -15,6 +15,7 @@ use super::{
 pub(super) struct RecoveringResolver {
     config: ResolverConfig,
     provider: LoggingConnectionProvider,
+    plain_dns: bool,
     state: Mutex<ResolverState>,
 }
 
@@ -30,8 +31,14 @@ impl RecoveringResolver {
         runtime: GatewayRuntimeProvider,
         resolver: ReservedResolver,
     ) -> Result<Self, BuildReservedDnsCoreError> {
+        let plain_dns = runtime.plain_dns.is_some();
         let servers = u32::try_from(config.name_servers().len().max(1)).unwrap_or(u32::MAX);
-        let provider = LoggingConnectionProvider::new(runtime, resolver, options.timeout / servers);
+        let server_timeout = if plain_dns {
+            options.timeout / servers
+        } else {
+            options.timeout
+        };
+        let provider = LoggingConnectionProvider::new(runtime, resolver, server_timeout);
         let builder =
             Resolver::builder_with_config(config.clone(), provider.clone()).with_options(options);
         let resolver = crate::metrics::with_reserved_dns_hickory_metrics(|| builder.build())
@@ -39,11 +46,57 @@ impl RecoveringResolver {
         Ok(Self {
             config,
             provider,
+            plain_dns,
             state: Mutex::new(ResolverState {
                 resolver: Arc::new(resolver),
                 last_reset: None,
             }),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_with_tls(
+        config: ResolverConfig,
+        options: ResolverOpts,
+        runtime: GatewayRuntimeProvider,
+        resolver: ReservedResolver,
+        tls_config: rustls::ClientConfig,
+    ) -> Result<Self, BuildReservedDnsCoreError> {
+        let plain_dns = runtime.plain_dns.is_some();
+        let servers = u32::try_from(config.name_servers().len().max(1)).unwrap_or(u32::MAX);
+        let server_timeout = if plain_dns {
+            options.timeout / servers
+        } else {
+            options.timeout
+        };
+        let provider = LoggingConnectionProvider::new(runtime, resolver, server_timeout);
+        let builder = Resolver::builder_with_config(config.clone(), provider.clone())
+            .with_options(options)
+            .with_tls_config(tls_config);
+        let resolver = crate::metrics::with_reserved_dns_hickory_metrics(|| builder.build())
+            .map_err(BuildReservedDnsCoreError::Resolver)?;
+        Ok(Self {
+            config,
+            provider,
+            plain_dns,
+            state: Mutex::new(ResolverState {
+                resolver: Arc::new(resolver),
+                last_reset: None,
+            }),
+        })
+    }
+
+    async fn run_lookup(
+        &self,
+        resolver: &Resolver<LoggingConnectionProvider>,
+        question: &Query,
+    ) -> Result<Lookup, NetError> {
+        let lookup = resolver.lookup(question.name.clone(), question.query_type);
+        if self.plain_dns {
+            with_server_deadlines(lookup).await
+        } else {
+            lookup.await
+        }
     }
 
     // The caller's deadline, cancellation, and lookup permit cover both attempts.
@@ -53,9 +106,7 @@ impl RecoveringResolver {
         question: &Query,
     ) -> Result<Lookup, NetError> {
         let original = self.state.lock().resolver.clone();
-        let result =
-            with_server_deadlines(original.lookup(question.name.clone(), question.query_type))
-                .await;
+        let result = self.run_lookup(&original, question).await;
         if !matches!(result, Err(NetError::NoConnections)) {
             return result;
         }
@@ -96,9 +147,7 @@ impl RecoveringResolver {
             // their original resolver alive. Never hold the lock across I/O.
             state.resolver.clone()
         };
-        let result =
-            with_server_deadlines(replacement.lookup(question.name.clone(), question.query_type))
-                .await;
+        let result = self.run_lookup(&replacement, question).await;
         tracing::info!(
             resolver = provider.as_str(),
             query_type = ?question.query_type,

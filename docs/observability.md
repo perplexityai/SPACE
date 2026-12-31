@@ -1959,7 +1959,9 @@ shows it.
 
 The net-gateway resolves guest queries to the reserved resolver addresses over
 DNS-over-TLS through Hickory, or over plain UDP and TCP DNS on port 53 when
-`SPACE_NET_GATEWAY_RESERVED_DNS_UPSTREAMS` is set (see
+`SPACE_NET_GATEWAY_RESERVED_DNS_UPSTREAMS` is set to a valid list (an empty or
+invalid value keeps DNS-over-TLS, and a change takes effect after restarting
+the sandbox manager and relaunching the gateway; see
 [configuration](configuration.md)). The gateway tracks each upstream address
 and protocol on its own, and the `resolver` tag always names the guest-facing
 address (`cloudflare` or `google`), not the upstream that answered.
@@ -2008,12 +2010,15 @@ timeout), `busy`, `error`, or `cancelled` when the send was dropped first.
 Unlike `gateway.reserved_dns.request.duration_ms`, it excludes cache hits,
 local answers and capacity rejections.
 
-With plain-DNS upstreams, one gateway sends at most 128 upstream queries each
-second, UDP and TCP together, for both resolvers together. A truncated answer
-asked again over TCP counts twice. A query over that rate never reaches an
-upstream or `gateway.reserved_dns.upstream.request.duration_ms`: the guest gets
-SERVFAIL, and `gateway.reserved_dns.request.duration_ms` counts it with
-`reason` `upstream_rate_limited`, logged at debug rather than as a
+With plain-DNS upstreams, one gateway rate-limits upstream sends across UDP and
+TCP and both resolvers together with a token bucket that refills at 128 tokens
+per second up to a burst of 128. A truncated UDP answer retried over TCP
+consumes two tokens. A refused send never reaches an upstream or records
+`gateway.reserved_dns.upstream.request.duration_ms` (if the TCP retry of a
+truncated UDP answer is refused, the initial UDP send still reached the upstream
+and recorded its upstream duration): the guest gets SERVFAIL, and
+`gateway.reserved_dns.request.duration_ms` counts the lookup with `reason`
+`upstream_rate_limited`, logged at debug rather than as a
 `reserved DNS request failed` warning. A query waits for one of the gateway's 64
 upstream UDP sockets, or 16 upstream TCP connections, when all are in use,
 inside its timeout. Direct guest UDP or TCP to a listed plain-DNS upstream on

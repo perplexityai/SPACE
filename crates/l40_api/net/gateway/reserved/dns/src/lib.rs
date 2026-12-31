@@ -215,6 +215,7 @@ impl ReservedDnsCore {
                 &lookup_slots,
                 servers,
                 |lookup_slots| GatewayRuntimeProvider::marked(lookup_slots, plain_dns.clone()),
+                ATTEMPT_TIMEOUT,
             )?),
             lookup_slots,
             inflight: Arc::default(),
@@ -588,12 +589,14 @@ impl HickoryResolverSet {
         lookup_slots: &ResolverSlots,
         servers: impl Fn(ReservedResolver) -> Vec<NameServerConfig>,
         runtime: impl Fn(Arc<Semaphore>) -> GatewayRuntimeProvider,
+        attempt_timeout: Duration,
     ) -> Result<Self, BuildReservedDnsCoreError> {
         let build = |resolver| {
             build_hickory_resolver(
                 resolver,
                 servers(resolver),
                 runtime(lookup_slots.get(resolver).clone()),
+                attempt_timeout,
             )
         };
         Ok(Self {
@@ -692,10 +695,11 @@ fn build_hickory_resolver(
     resolver: ReservedResolver,
     servers: Vec<NameServerConfig>,
     runtime: GatewayRuntimeProvider,
+    attempt_timeout: Duration,
 ) -> Result<RecoveringResolver, BuildReservedDnsCoreError> {
     let config = ResolverConfig::from_parts(None, Vec::new(), servers);
     let mut options = ResolverOpts::default();
-    options.timeout = ATTEMPT_TIMEOUT;
+    options.timeout = attempt_timeout;
     // Hickory retries a failed pool attempt this many times. A plain-DNS
     // retry would ask every server again, so a silent server would get a
     // second datagram for the same query.
@@ -773,6 +777,13 @@ impl QueryRate {
         } else {
             false
         }
+    }
+
+    #[cfg(test)]
+    fn refill_for_test(&self) {
+        let mut state = self.state.lock();
+        state.0 = self.per_second;
+        state.1 = Instant::now();
     }
 }
 

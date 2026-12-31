@@ -49,9 +49,10 @@ async fn plain_dns_upstream_answers_both_reserved_resolvers_with_tcp_fallback() 
 // Each query is one datagram: a silent server is sent no retries.
 #[tokio::test]
 async fn a_silent_first_server_leaves_time_for_the_next() {
+    let attempt_timeout = Duration::from_millis(600);
     let silent = SilentUpstream::start().await;
     let healthy = PlainDnsUpstream::start().await;
-    let core = plain_dns_core(&[silent.addr, healthy.addr]);
+    let core = plain_dns_core_with_timeout(&[silent.addr, healthy.addr], attempt_timeout);
 
     let started = Instant::now();
     for resolver in [ReservedResolver::Cloudflare, ReservedResolver::Google] {
@@ -61,7 +62,7 @@ async fn a_silent_first_server_leaves_time_for_the_next() {
             "{resolver:?}"
         );
     }
-    assert!(started.elapsed() < 2 * ATTEMPT_TIMEOUT);
+    assert!(started.elapsed() < 2 * attempt_timeout);
     assert_eq!(silent.names.lock().len(), 2);
 }
 
@@ -70,9 +71,10 @@ async fn a_silent_first_server_leaves_time_for_the_next() {
 // deadline.
 #[tokio::test]
 async fn a_server_that_stalls_after_truncating_leaves_time_for_the_next() {
+    let attempt_timeout = Duration::from_millis(600);
     let stalling = StallingTcpUpstream::start().await;
     let healthy = PlainDnsUpstream::start().await;
-    let core = plain_dns_core(&[stalling.addr, healthy.addr]);
+    let core = plain_dns_core_with_timeout(&[stalling.addr, healthy.addr], attempt_timeout);
 
     let started = Instant::now();
     assert_eq!(
@@ -80,27 +82,34 @@ async fn a_server_that_stalls_after_truncating_leaves_time_for_the_next() {
         vec![TCP_ANSWER]
     );
     let elapsed = started.elapsed();
-    assert!(elapsed < ATTEMPT_TIMEOUT, "answered after {elapsed:?}");
+    assert!(elapsed < attempt_timeout, "answered after {elapsed:?}");
     assert_eq!(stalling.tcp_connections.load(Ordering::SeqCst), 1);
 }
 
 // One server's stages (UDP answer, TCP connect, and TCP answer) must share a
 // single deadline so a server that is slow in each stage still leaves time
-// within the pool's 4-second attempt for the next server.
+// within the pool's attempt timeout for the next server.
 #[tokio::test]
 async fn a_server_that_is_slow_across_all_stages_leaves_time_for_the_next() {
-    // Stage 1 (1.1s) + stage 2 (1.1s) already exceed the 2s share: the dial
-    // itself must stop at 2s so the healthy second server is tried in time.
+    let attempt_timeout = Duration::from_millis(1_000);
+
+    // Stage 1 (280ms) + stage 2 (280ms) already exceed the 500ms share: the
+    // dial itself must stop at 500ms so the healthy second server is tried in
+    // time.
     let exceeds_during_connect = async {
         let limits = Arc::new(PlainDnsLimits::new());
         let stalling = DelayedStallingTcpUpstream::start(
-            Duration::from_millis(1_100),
-            Duration::from_millis(1_100),
+            Duration::from_millis(280),
+            Duration::from_millis(280),
             limits.tcp_connections.clone(),
         )
         .await;
         let healthy = PlainDnsUpstream::start().await;
-        let core = plain_dns_core_with_limits(&[stalling.addr, healthy.addr], limits);
+        let core = plain_dns_core_with_limits_and_timeout(
+            &[stalling.addr, healthy.addr],
+            limits,
+            attempt_timeout,
+        );
 
         let started = Instant::now();
         assert_eq!(
@@ -108,22 +117,26 @@ async fn a_server_that_is_slow_across_all_stages_leaves_time_for_the_next() {
             vec![TCP_ANSWER]
         );
         let elapsed = started.elapsed();
-        assert!(elapsed < ATTEMPT_TIMEOUT, "answered after {elapsed:?}");
+        assert!(elapsed < attempt_timeout, "answered after {elapsed:?}");
     };
 
-    // Stage 1 (0.8s) + stage 2 (0.8s) leave 0.4s for the stalled TCP answer so
-    // all three stages run and stop at the 2s share, leaving time for a second
-    // server that answers in 0.6s within the 4s attempt.
+    // Stage 1 (200ms) + stage 2 (200ms) leave 100ms for the stalled TCP answer
+    // so all three stages run and stop at the 500ms share, leaving time for a
+    // second server that answers in 200ms within the 1s attempt.
     let exceeds_during_tcp_answer = async {
         let limits = Arc::new(PlainDnsLimits::new());
         let stalling = DelayedStallingTcpUpstream::start(
-            Duration::from_millis(800),
-            Duration::from_millis(800),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
             limits.tcp_connections.clone(),
         )
         .await;
-        let healthy = PlainDnsUpstream::start_with_tcp_delay(Duration::from_millis(600)).await;
-        let core = plain_dns_core_with_limits(&[stalling.addr, healthy.addr], limits);
+        let healthy = PlainDnsUpstream::start_with_tcp_delay(Duration::from_millis(200)).await;
+        let core = plain_dns_core_with_limits_and_timeout(
+            &[stalling.addr, healthy.addr],
+            limits,
+            attempt_timeout,
+        );
 
         let started = Instant::now();
         assert_eq!(
@@ -131,7 +144,7 @@ async fn a_server_that_is_slow_across_all_stages_leaves_time_for_the_next() {
             vec![TCP_ANSWER]
         );
         let elapsed = started.elapsed();
-        assert!(elapsed < ATTEMPT_TIMEOUT, "answered after {elapsed:?}");
+        assert!(elapsed < attempt_timeout, "answered after {elapsed:?}");
         assert_eq!(stalling.tcp_connections.load(Ordering::SeqCst), 1);
     };
 
@@ -142,9 +155,10 @@ async fn a_server_that_is_slow_across_all_stages_leaves_time_for_the_next() {
 // server's full share of the attempt timeout.
 #[tokio::test]
 async fn a_slow_single_stage_answer_gets_the_servers_full_share() {
-    let slow_udp = DelayedUdpUpstream::start(Duration::from_millis(1_500)).await;
+    let attempt_timeout = Duration::from_millis(800);
+    let slow_udp = DelayedUdpUpstream::start(Duration::from_millis(250)).await;
     let backup = PlainDnsUpstream::start().await;
-    let core = plain_dns_core(&[slow_udp.addr, backup.addr]);
+    let core = plain_dns_core_with_timeout(&[slow_udp.addr, backup.addr], attempt_timeout);
 
     assert_eq!(
         answers(&core, ReservedResolver::Cloudflare, "small.example.").await,
@@ -161,7 +175,11 @@ async fn a_slow_single_stage_answer_gets_the_servers_full_share() {
 async fn failed_shared_tcp_connection_closes_despite_unused_cold_burst_handles() {
     let limits = Arc::new(PlainDnsLimits::new());
     let upstream = ToggleableTcpUpstream::start().await;
-    let core = plain_dns_core_with_limits(&[upstream.addr], limits.clone());
+    let core = plain_dns_core_with_limits_and_timeout(
+        &[upstream.addr],
+        limits.clone(),
+        Duration::from_millis(400),
+    );
 
     let burst = join_all((0..8).map(|index| {
         let core = &core;
@@ -213,20 +231,34 @@ async fn failed_shared_tcp_connection_closes_despite_unused_cold_burst_handles()
 // gets one datagram for each query.
 #[tokio::test]
 async fn upstream_udp_sockets_stay_within_their_budget() {
+    let limits = Arc::new(PlainDnsLimits::new());
     let silent = SilentUpstream::start().await;
-    let core = plain_dns_core(&[silent.addr]);
+    let core = plain_dns_core_with_limits_and_timeout(
+        &[silent.addr],
+        limits.clone(),
+        Duration::from_millis(400),
+    );
 
     let lookups = (0..MAX_CONCURRENT_LOOKUPS).flat_map(|index| {
         [ReservedResolver::Cloudflare, ReservedResolver::Google]
             .map(|resolver| response_code(&core, resolver, format!("host-{index}.example.")))
     });
-    let (codes, ports) = tokio::join!(join_all(lookups), async {
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        silent.ports.lock().len()
+    let (codes, (ports, available_permits)) = tokio::join!(join_all(lookups), async {
+        silent.until_received(MAX_UPSTREAM_UDP_SOCKETS).await;
+        (
+            silent.ports.lock().len(),
+            limits.udp_sockets.available_permits(),
+        )
     });
     assert_eq!(ports, MAX_UPSTREAM_UDP_SOCKETS);
+    assert_eq!(available_permits, 0);
     assert!(codes.iter().all(|code| *code == ResponseCode::ServFail));
+    assert_eq!(
+        limits.udp_sockets.available_permits(),
+        MAX_UPSTREAM_UDP_SOCKETS
+    );
 
+    limits.queries.refill_for_test();
     let lookups = (0..MAX_UPSTREAM_UDP_SOCKETS).map(|index| {
         let resolver = if index % 2 == 0 {
             ReservedResolver::Cloudflare
@@ -315,8 +347,9 @@ async fn plain_dns_queries_stay_within_the_query_rate() {
 // broken for the whole gateway. A refused query reports its reason.
 #[tokio::test]
 async fn truncated_bursts_with_rate_refusals_keep_tcp_fallback_working() {
+    let limits = Arc::new(PlainDnsLimits::new());
     let upstream = PlainDnsUpstream::start().await;
-    let core = plain_dns_core(&[upstream.addr]);
+    let core = plain_dns_core_with_limits(&[upstream.addr], limits.clone());
     let burst = |wave: &'static str, lookups: usize| {
         join_all((0..lookups).map(|index| {
             let resolver = if index % 2 == 0 {
@@ -339,8 +372,9 @@ async fn truncated_bursts_with_rate_refusals_keep_tcp_fallback_working() {
                 .contains(&"reason:upstream_rate_limited".to_owned())
     }));
 
-    // Each lookup costs two queries, and the rate has refilled.
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    // Each lookup costs two queries; refill the bucket deterministically instead
+    // of sleeping on wall-clock refill.
+    limits.queries.refill_for_test();
     let codes = burst("warm", 32).await;
     assert!(
         codes.iter().all(|code| *code == ResponseCode::NoError),
@@ -382,9 +416,28 @@ fn plain_dns_core(servers: &[SocketAddr]) -> ReservedDnsCore {
     plain_dns_core_with_limits(servers, Arc::new(PlainDnsLimits::new()))
 }
 
+fn plain_dns_core_with_timeout(
+    servers: &[SocketAddr],
+    attempt_timeout: Duration,
+) -> ReservedDnsCore {
+    plain_dns_core_with_limits_and_timeout(
+        servers,
+        Arc::new(PlainDnsLimits::new()),
+        attempt_timeout,
+    )
+}
+
 fn plain_dns_core_with_limits(
     servers: &[SocketAddr],
     limits: Arc<PlainDnsLimits>,
+) -> ReservedDnsCore {
+    plain_dns_core_with_limits_and_timeout(servers, limits, ATTEMPT_TIMEOUT)
+}
+
+fn plain_dns_core_with_limits_and_timeout(
+    servers: &[SocketAddr],
+    limits: Arc<PlainDnsLimits>,
+    attempt_timeout: Duration,
 ) -> ReservedDnsCore {
     ReservedDnsCore::with_resolver(
         Arc::new(
@@ -397,6 +450,7 @@ fn plain_dns_core_with_limits(
                     lookup_slots,
                     plain_dns: Some(limits.clone()),
                 },
+                attempt_timeout,
             )
             .unwrap(),
         ),
@@ -454,6 +508,7 @@ struct SilentUpstream {
     names: Arc<parking_lot::Mutex<Vec<String>>>,
     /// The distinct source ports, one for each gateway socket.
     ports: Arc<parking_lot::Mutex<HashSet<u16>>>,
+    received: watch::Sender<usize>,
 }
 
 impl SilentUpstream {
@@ -462,17 +517,32 @@ impl SilentUpstream {
         let addr = udp.local_addr().unwrap();
         let names: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
         let ports: Arc<parking_lot::Mutex<HashSet<u16>>> = Arc::default();
-        let (received, seen) = (names.clone(), ports.clone());
+        let (received, _) = watch::channel(0usize);
+        let (recorded, seen, count) = (names.clone(), ports.clone(), received.clone());
         tokio::spawn(async move {
             let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
             loop {
                 let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
                 let query = Message::from_vec(&buffer[..length]).unwrap();
-                received.lock().push(query.queries[0].name.to_ascii());
+                recorded.lock().push(query.queries[0].name.to_ascii());
                 seen.lock().insert(peer.port());
+                count.send_modify(|received| *received += 1);
             }
         });
-        Self { addr, names, ports }
+        Self {
+            addr,
+            names,
+            ports,
+            received,
+        }
+    }
+
+    async fn until_received(&self, expected: usize) {
+        self.received
+            .subscribe()
+            .wait_for(|received| *received >= expected)
+            .await
+            .unwrap();
     }
 }
 
