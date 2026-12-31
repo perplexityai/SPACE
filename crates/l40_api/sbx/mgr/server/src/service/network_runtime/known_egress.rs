@@ -270,14 +270,16 @@ pub(crate) struct NetGatewayLaunchConfig {
     pub(super) reserved_dns_upstreams: Option<ReservedDnsUpstreams>,
 }
 
+/// Fails when the reserved DNS upstream list is set but invalid: the launch
+/// fails rather than start a gateway without the resolvers it was given.
 pub(crate) fn net_gateway_launch_config(
     feature_flags: &pplx_space_feature_flags::FeatureFlagClient,
     sandbox_id: &str,
-) -> NetGatewayLaunchConfig {
-    NetGatewayLaunchConfig {
-        reserved_dns_upstreams: super::reserved_dns_upstream::reserved_dns_upstreams().cloned(),
+) -> Result<NetGatewayLaunchConfig, super::reserved_dns_upstream::ReservedDnsUpstreamConfigError> {
+    Ok(NetGatewayLaunchConfig {
+        reserved_dns_upstreams: super::reserved_dns_upstream::reserved_dns_upstreams()?.cloned(),
         ..net_gateway_launch_config_with(feature_flags, sandbox_id, KnownEgressConfig::current())
-    }
+    })
 }
 
 /// [`net_gateway_launch_config`] against a supplied deploy-time configuration.

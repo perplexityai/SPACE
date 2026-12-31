@@ -1267,7 +1267,10 @@ impl SandboxManagerService {
         let normalized_route_identity =
             space_api_route_identity_for_runtime_activation(space_api_route_identity.clone());
         let route_identity = normalized_route_identity.identity;
-        let gateway_launch_config = net_gateway_launch_config(&self.feature_flags, id);
+        let gateway_launch_config =
+            net_gateway_launch_config(&self.feature_flags, id).map_err(|error| {
+                activation_cleanup.failure(Status::failed_precondition(error.to_string()))
+            })?;
         completion
             .revalidate(id)
             .await

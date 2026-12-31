@@ -161,6 +161,8 @@ enum NetGatewayRelaunchArgsError {
     },
     #[error("sandbox {0} missing from local DB")]
     MissingSandbox(String),
+    #[error(transparent)]
+    ReservedDnsUpstreams(#[from] crate::service::ReservedDnsUpstreamConfigError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -3681,7 +3683,7 @@ fn net_gateway_relaunch_args(
         })?
         .ok_or_else(|| NetGatewayRelaunchArgsError::MissingSandbox(sandbox_id.to_string()))?;
     drop(conn);
-    let config = crate::service::net_gateway_launch_config(feature_flags, sandbox_id);
+    let config = crate::service::net_gateway_launch_config(feature_flags, sandbox_id)?;
     Ok(crate::service::netgtw_launch_args(
         sandbox_id,
         sandbox.pool_template.is_some(),

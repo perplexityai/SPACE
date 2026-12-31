@@ -1,5 +1,7 @@
 use super::super::{NetGatewayLaunchConfig, netgtw_launch_args};
-use super::parse_reserved_dns_upstreams;
+use super::{
+    ReservedDnsUpstreamConfigError, parse_reserved_dns_upstreams, read_reserved_dns_upstreams,
+};
 
 fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
     args.windows(2)
@@ -38,4 +40,28 @@ fn configured_reserved_dns_upstreams_become_gateway_launch_arguments() {
             "{raw:?}"
         );
     }
+}
+
+// A list that is set but unusable must fail the launch, never fall back to
+// public DNS-over-TLS as if it were unset: the operator set it because that
+// path does not work for these sandboxes.
+#[test]
+fn a_set_but_unusable_list_fails_instead_of_falling_back() {
+    use std::env::VarError;
+    use std::os::unix::ffi::OsStringExt;
+
+    assert_eq!(
+        read_reserved_dns_upstreams(Err(VarError::NotPresent)),
+        Ok(None)
+    );
+    assert!(matches!(
+        read_reserved_dns_upstreams(Ok("10.0.0.2,not-an-address".to_owned())),
+        Err(ReservedDnsUpstreamConfigError::Invalid(_))
+    ));
+    assert_eq!(
+        read_reserved_dns_upstreams(Err(VarError::NotUnicode(std::ffi::OsString::from_vec(
+            vec![0xff]
+        )))),
+        Err(ReservedDnsUpstreamConfigError::NotUnicode)
+    );
 }

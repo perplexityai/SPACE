@@ -1959,9 +1959,10 @@ shows it.
 
 The net-gateway resolves guest queries to the reserved resolver addresses over
 DNS-over-TLS through Hickory, or over plain UDP and TCP DNS on port 53 when
-`SPACE_NET_GATEWAY_RESERVED_DNS_UPSTREAMS` is set to a valid list (an empty or
-invalid value keeps DNS-over-TLS, and a change takes effect after restarting
-the sandbox manager and relaunching the gateway; see
+`SPACE_NET_GATEWAY_RESERVED_DNS_UPSTREAMS` is set to a valid list (an empty
+value keeps DNS-over-TLS, an invalid one fails every gateway launch, and a
+change takes effect after restarting the sandbox manager and relaunching the
+gateway; see
 [configuration](configuration.md)). The gateway tracks each upstream address
 and protocol on its own, and the `resolver` tag always names the guest-facing
 address (`cloudflare` or `google`), not the upstream that answered.

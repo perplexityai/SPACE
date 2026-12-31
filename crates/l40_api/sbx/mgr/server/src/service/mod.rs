@@ -2159,8 +2159,8 @@ mod grpc_state_snapshot;
 mod host_control;
 mod network_runtime;
 pub(crate) use network_runtime::{
-    log_known_egress_configuration, log_reserved_dns_upstream_configuration,
-    net_gateway_launch_config, netgtw_launch_args,
+    ReservedDnsUpstreamConfigError, log_known_egress_configuration,
+    log_reserved_dns_upstream_configuration, net_gateway_launch_config, netgtw_launch_args,
 };
 pub(crate) mod gateway_identity;
 mod ingress_protection;
