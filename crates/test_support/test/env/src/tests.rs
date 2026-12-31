@@ -175,9 +175,17 @@ fn command_timeout_reports_output_and_terminates_child_group() {
 #[test]
 fn selected_child() {
     match std::env::var("SPACE_TEST_SELECTED_CHILD").as_deref() {
-        Ok("fail") => panic!("made-up failure"),
-        Ok("skip") => eprintln!("SKIPPED: made up"),
-        _ => {}
+        Ok("helper") => assert!(!super::ran_as_another_user()),
+        told => {
+            if told != Ok("silent") {
+                super::acknowledge_user_child();
+            }
+            match told {
+                Ok("fail") => panic!("made-up failure"),
+                Ok("skip") => eprintln!("SKIPPED: made up"),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -185,13 +193,29 @@ fn selected_child() {
 fn select(name: &str, told: &str) {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command.env("SPACE_TEST_SELECTED_CHILD", told);
-    super::run_selected(&mut command, name);
+    let ack = tempfile::NamedTempFile::new().unwrap();
+    super::run_selected(&mut command, name, ack.path());
 }
 
 #[cfg(unix)]
 #[test]
 fn a_selected_child_that_passes_is_accepted() {
     select("tests::selected_child", "pass");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_helper_acknowledges_the_child_that_reaches_it() {
+    if unprivileged_or_skip("reach the helper without spawning again") {
+        select("tests::selected_child", "helper");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "did not run and pass in the child")]
+fn a_selected_child_that_never_reaches_the_helper_fails_the_parent() {
+    select("tests::selected_child", "silent");
 }
 
 #[cfg(unix)]

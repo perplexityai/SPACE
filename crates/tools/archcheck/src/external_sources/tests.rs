@@ -121,3 +121,136 @@ fn a_tree_without_a_module_file_is_skipped() {
     let dir = tree(&[("Cargo.lock", "")]);
     assert!(check(dir.path(), &config()).expect("readable").is_none());
 }
+
+fn listed_sources(dir: &tempfile::TempDir) -> Vec<String> {
+    scan(dir.path())
+        .expect("the tree is readable")
+        .into_keys()
+        .collect()
+}
+
+#[test]
+fn what_awk_reads_is_not_a_pin() {
+    let dir = tree(&[(
+        "get.sh",
+        "curl -fsSL https://host.dev/t -o t\n\
+         SHA256=$(sha256sum \"${WORK_DIR}/t\" | awk '{ print $1 }')\n\
+         t_sha256=$(awk -F'|' '$2 == name {print $1}' \"${dir}/SHA256SUMS\")\n\
+         current_version=$(awk 'NR == 1 {print $2}' <<< \"$e2fsck_output\")\n\
+         K_VERSION=$(normalize \"${K_VERSION:-v1.2}\")\n\
+         T_VERSION=$(awk '{print $1}' list || echo \"3.4\")\n",
+    )]);
+    assert_eq!(
+        listed_sources(&dir),
+        [
+            "get.sh: K_VERSION=$(normalize \"${K_VERSION:-v1.2}\")",
+            "get.sh: T_VERSION=$(awk '{print $1}' list || echo \"3.4\")",
+            "get.sh: https://host.dev/t",
+        ]
+    );
+}
+
+#[test]
+fn an_address_of_this_machine_is_not_a_pin() {
+    let dir = tree(&[(
+        "docker/Dockerfile.x",
+        "ENV API_URL=http://localhost:8080\n\
+         ENV DATABASE_URL=postgres://postgres@127.0.0.1:${port}/postgres\n\
+         ENV BIND_URL=http://[::1]:9000\n\
+         ENV MIRROR_URL=http://10.0.0.5:8080\n\
+         ENV ALIAS_URL=http://127.0.0.1.nip.io:8080\n\
+         ENV USER_URL=http://localhost@host.dev:8080\n\
+         ENV PATH_URL=\"https://${MIRROR}/t-1.2.tgz\"\n",
+    )]);
+    // Changing a local default changes nothing.
+    assert_eq!(
+        listed_sources(&dir),
+        [
+            "docker/Dockerfile.x: ALIAS_URL=http://127.0.0.1.nip.io:8080",
+            "docker/Dockerfile.x: MIRROR_URL=http://10.0.0.5:8080",
+            "docker/Dockerfile.x: PATH_URL=https://${MIRROR}/t-1.2.tgz",
+            "docker/Dockerfile.x: USER_URL=http://localhost@host.dev:8080",
+        ]
+    );
+}
+
+#[test]
+fn what_a_smoke_test_builds_at_run_time_is_not_a_pin() {
+    let dir = tree(&[(
+        "smoke.py",
+        "urlopen(request)\n\
+         url = self.config.api_url.rstrip(\"/\") + \"/admin/api/v1/groups\"\n\
+         url=self.environment.get(\"CONSOLE_URL\") or \"http://127.0.0.1:3000\",\n\
+         tag=f\"watch-{uuid.uuid4().hex}\",\n\
+         a = f\"https://api.{args.domain}\"\n\
+         b = \"https://api.\" + domain\n\
+         url=f\"https://49983-{sandbox_id}.{domain}{path}\",\n\
+         TOOL_URL = urljoin(base, \"/releases/v1.2.3/tool.tgz\")\n\
+         IMAGE_TAG=f\"tool-{arch}-5.6\"\n\
+         c = \"https://dl.host.dev{path}\"\n",
+    )]);
+    let found = listed_sources(&dir);
+    assert_eq!(
+        found,
+        [
+            "smoke.py: IMAGE_TAG=f\"tool-{arch}-5.6",
+            "smoke.py: TOOL_URL=urljoin(base, \"/releases/v1.2.3/tool.tgz\")",
+            "smoke.py: https://dl.host.dev{path}",
+        ]
+    );
+}
+
+/// Git on the fixture alone, whatever a hook set for this process.
+fn git(root: &Path, args: &[&str]) {
+    let mut command = std::process::Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    let status = command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?}");
+}
+
+const FETCH: &str = "curl https://host.dev/t\n";
+
+#[test]
+fn untracked_and_ignored_files_are_not_sources() {
+    let dir = tree(&[
+        (".gitignore", "ignored.sh\n"),
+        ("tracked.sh", FETCH),
+        ("ignored.sh", FETCH),
+        ("scratch/untracked.sh", FETCH),
+    ]);
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["add", ".gitignore", "tracked.sh"]);
+    assert_eq!(listed_sources(&dir), ["tracked.sh: https://host.dev/t"]);
+}
+
+#[test]
+fn a_staged_new_file_is_a_source() {
+    let dir = tree(&[("new/staged.sh", FETCH)]);
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["add", "new/staged.sh"]);
+    assert_eq!(listed_sources(&dir), ["new/staged.sh: https://host.dev/t"]);
+}
+
+#[test]
+fn without_git_every_file_is_a_source() {
+    let dir = tree(&[("copied.sh", FETCH)]);
+    assert_eq!(listed_sources(&dir), ["copied.sh: https://host.dev/t"]);
+}
+
+#[test]
+fn a_checkout_git_cannot_list_is_an_error() {
+    let dir = tree(&[(".git", "gitdir: missing\n"), ("copied.sh", FETCH)]);
+    let error = scan(dir.path()).expect_err("no silent fallback to every file");
+    assert!(error.to_string().contains("git ls-files"), "{error}");
+}

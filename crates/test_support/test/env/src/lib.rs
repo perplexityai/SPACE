@@ -15,6 +15,8 @@ pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>
 
 const CHILD: &str = "SPACE_TEST_ENV_CHILD";
 const ACK: &str = "SPACE_TEST_ENV_CHILD_ACK";
+#[cfg(unix)]
+const USER_ACK: &str = "SPACE_TEST_OTHER_USER_ACK";
 
 /// Run the current libtest case with values set before the child starts.
 /// Returns true in the child; the parent waits for success and returns false.
@@ -56,14 +58,27 @@ pub fn ran_as_another_user() -> bool {
     use std::os::unix::process::CommandExt as _;
 
     if !nix::unistd::geteuid().is_root() {
+        acknowledge_user_child();
         return false;
     }
+    // Owned by that user, who writes it.
+    let ack = tempfile::NamedTempFile::new_in("/tmp").expect("create child acknowledgement");
+    std::os::unix::fs::chown(ack.path(), Some(65534), Some(65534))
+        .expect("give away the child acknowledgement");
     // Reached through `/proc`, whatever the folders above the binary allow.
     let mut command = Command::new("/proc/self/exe");
     // That user may be kept out of the temporary directory of root.
     command.uid(65534).gid(65534).env("TMPDIR", "/tmp");
-    run_selected(&mut command, &test_name());
+    run_selected(&mut command, &test_name(), ack.path());
     true
+}
+
+/// Tells the parent in `ran_as_another_user` that its child reached the call.
+#[cfg(unix)]
+fn acknowledge_user_child() {
+    if let Some(ack) = std::env::var_os(USER_ACK) {
+        std::fs::write(ack, test_name()).expect("acknowledge selected test");
+    }
 }
 
 #[cfg(unix)]
@@ -71,15 +86,15 @@ pub fn ran_as_another_user() -> bool {
     clippy::panic,
     reason = "Child failure must fail the parent libtest case"
 )]
-fn run_selected(command: &mut Command, name: &str) {
+fn run_selected(command: &mut Command, name: &str, ack: &std::path::Path) {
     command.args(["--exact", name, "--nocapture", "--include-ignored"]);
+    command.env(USER_ACK, ack);
     let (_, output) = run_command(command, Duration::from_secs(60))
         .unwrap_or_else(|error| panic!("test child {name}: {error}"));
-    let said = String::from_utf8_lossy(&output.stdout);
     let complained = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success()
-            && said.contains("test result: ok. 1 passed; 0 failed; 0 ignored;")
+            && std::fs::read_to_string(ack).is_ok_and(|held| held == name)
             && !complained.lines().any(|line| line.starts_with("SKIPPED:")),
         "{name} did not run and pass in the child: {}\n{}",
         output.status,

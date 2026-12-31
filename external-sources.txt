@@ -190,14 +190,10 @@ ci/scripts/install-tools.py: https://github.com/wild-linker/wild/releases/downlo
 ci/scripts/install-tools.py: https://go.dev/dl/go{go_version}.linux-amd64.tar.gz
 ci/scripts/install-tools.py: https://packages.cloud.google.com/apt
 ci/scripts/install-tools.py: https://packages.cloud.google.com/apt/doc/apt-key.gpg
-ci/scripts/run-python-tests.sh: PRUNE_CLUSTER_ARTIFACTS_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:${postgres_port}/postgres
 ci/scripts/run-python-tests.sh: https://sh.rustup.rs
-ci/scripts/test-ensure-uv.sh: SHA256=$(sha256sum "${WORK_DIR}/uv.tar.gz" | awk '{ print $1 }')
-ci/scripts/test-ensure-uv.sh: SHA256=$(shasum -a 256 "${WORK_DIR}/uv.tar.gz" | awk '{ print $1 }')
 ci/scripts/test-ensure-uv.sh: VERSION=9.9.9
 ci/scripts/test-ensure-uv.sh: https://github.com/astral-sh/uv/releases/download/${VERSION}/uv-${TARGET}.tar.gz
 ci/scripts/test-ensure-uv.sh: https://releases.astral.sh/github/uv/releases/download/${VERSION}/uv-${TARGET}.tar.gz
-ci/scripts/tfswitch-lite.sh: expected_sha256=$(awk -v file="${zip_name}" '$2 == file {print $1}' "${tmp_sums}")
 ci/scripts/tfswitch-lite.sh: https://releases.hashicorp.com/terraform/${version}
 docker/Dockerfile.api: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
 docker/Dockerfile.api: FROM ghcr.io/astral-sh/uv:0.9.9@sha256:f6e3549ed287fee0ddde2460a2a74a2d74366f84b04aaa34c1f19fec40da8652 AS uv
@@ -277,8 +273,6 @@ docker/Dockerfile.space-rollout-mng: https://dl.k8s.io/release/${KUBECTL_VERSION
 docker/Dockerfile.ui: FROM deps AS builder
 docker/Dockerfile.ui: FROM public.ecr.aws/docker/library/node:22-bookworm AS deps
 docker/Dockerfile.ui: FROM public.ecr.aws/docker/library/node:22-bookworm-slim
-docker/Dockerfile.ui: NEXT_PUBLIC_API_URL=http://localhost:8080
-docker/Dockerfile.ui: NEXT_PUBLIC_DATA_PLANE_URL=http://localhost:8090
 docker/Dockerfile.worker: AWS_CLI_IMAGE=public.ecr.aws/aws-cli/aws-cli:2.27.41
 docker/Dockerfile.worker: FROM ${AWS_CLI_IMAGE} AS aws-cli
 docker/Dockerfile.worker: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
@@ -344,8 +338,6 @@ infra/space/packer/scripts/base/05-grpc-health-probe.sh: https://github.com/grpc
 infra/space/packer/scripts/base/06-e2fsprogs.sh: ${E2FSPROGS_URL:-https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz}
 infra/space/packer/scripts/base/06-e2fsprogs.sh: E2FSPROGS_SHA256=144af53f2bbd921cef6f8bea88bb9faddca865da3fbc657cc9b4d2001097d5db
 infra/space/packer/scripts/base/06-e2fsprogs.sh: checksum 144af53f2bbd921cef6f8bea88bb9faddca865da3fbc657cc9b4d2001097d5db
-infra/space/packer/scripts/base/06-e2fsprogs.sh: current_lib_version=$(awk '/Using EXT2FS Library version/ {gsub(",", "", $5); print $5}' <<< "$e2fsck_version_output")
-infra/space/packer/scripts/base/06-e2fsprogs.sh: current_version=$(awk 'NR == 1 {print $2}' <<< "$e2fsck_version_output")
 scripts/bench-netgtw-throughput.sh: DOWNLOAD_URL=https://ash-speed.hetzner.com/100MB.bin
 scripts/bench-netgtw-throughput.sh: https://ash-speed.hetzner.com/100MB.bin
 scripts/bench-netgtw-throughput.sh: https://github.com
@@ -369,25 +361,13 @@ scripts/tests/observability/logs/fixture.Dockerfile: checksum a99cfc517144bc59b1
 scripts/tests/observability/metrics/workload.Dockerfile: FROM ${WORKLOAD_RUNTIME_IMAGE}
 scripts/tests/observability/metrics/workload.Dockerfile: WORKLOAD_RUNTIME_IMAGE=debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
 scripts/tests/observability/metrics/workload.Dockerfile: checksum a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
-scripts/tests/repro-ecw-timeout-rearm.py: https://api.{domain}{path}
-scripts/tests/smoke-ecw-reconnect-restore.py: https://49983-{sandbox_id}.{args.data_domain}{path}
-scripts/tests/smoke-ecw-reconnect-restore.py: https://api.
-scripts/tests/smoke-ecw-reconnect-restore.py: https://api.{args.domain}
-scripts/tests/smoke-ecw-reconnect-restore.py: url=f"https://49983-{sandbox_id}.{args.data_domain}{path}
 scripts/tests/smoke-kind-parallel.sh: REGISTRY_IMAGE=public.ecr.aws/docker/library/registry:2
 scripts/tests/smoke-kind-parallel.sh: REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io
-scripts/tests/test-sandbox-egress-isolation.py: https://api.{domain}{path}
 scripts/tests/test_kind_host_paths.py: FC_VERSION=v1.15.1
 scripts/tests/test_kind_host_paths.py: SPACE_FC_KERNEL_SHA256=FAKE_KERNEL_SHA256,
 scripts/tests/test_kind_host_paths.py: SPACE_FC_KERNEL_VERSION=6.1.999",
 scripts/tests/test_kind_host_paths.py: https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.999
-scripts/trace_parity.py: https://api.{site}
 space_smoke/adapters.py: UNSELECTED_POD_IMAGE=registry.k8s.io/pause:3.10
-space_smoke/adapters.py: https://api.{self.domain}
-space_smoke/adapters.py: tag=f"space-smoke-watch-{uuid.uuid4().hex}
-space_smoke/adapters.py: url=self.config.api_url.rstrip("/") + "/admin/api/v1/node-groups
-space_smoke/adapters.py: url=self.config.api_url.rstrip("/") + f"/admin/api/v1/node-groups/{gid}
-space_smoke/adapters.py: url=self.environment.get("SPACE_SMOKE_CONSOLE_URL") or "http://127.0.0.1:3000
 templates/firecracker/kernel/Dockerfile: FROM base AS smoke
 templates/firecracker/kernel/Dockerfile: FROM base AS toolchain
 templates/firecracker/kernel/Dockerfile: FROM scratch AS export
@@ -405,5 +385,4 @@ templates/firecracker/seed/Dockerfile: FROM scratch AS cloud-image
 templates/firecracker/seed/Dockerfile: FROM ubuntu:26.04@sha256:da6fc2be547864451aa253836dd926da33623312df4a9a243e35dc877c378a78 AS builder
 templates/firecracker/seed/rootfs-builder.sh: ${SPACE_UBUNTU_APT_MIRROR:-https://archive.ubuntu.com/ubuntu}
 templates/firecracker/seed/rootfs-builder.sh: SEED_IMAGE_SIGNER=D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
-templates/firecracker/seed/rootfs-builder.sh: checksum=$(awk -v name="$name" '$2 == name || $2 == "*" name { print $1 }' "${verify_dir}/SHA256SUMS")
 templates/firecracker/seed/rootfs-builder.sh: https://cloud-images.ubuntu.com/minimal/releases/${release}/${date}

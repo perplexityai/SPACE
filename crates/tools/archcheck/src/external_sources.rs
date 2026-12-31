@@ -5,16 +5,22 @@
 //! tree that differs from the list fails, so a changed source shows up as a
 //! changed line of a file that a person approves.
 //!
+//! In a git checkout the files read are those git tracks or has staged, so an
+//! untracked or ignored local file is not a finding.
+//!
 //! Without a `MODULE.bazel` the check is skipped: a partial copy of the tree
 //! does not hold the inputs. The hermetic Bazel test stages them from
 //! `bazel/bazel_files_repo.bzl`, which repeats the file rules of
-//! `file_sources` and `walk`.
+//! `file_sources` and `walk`. That copy holds no `.git`, and the rule that
+//! stages it takes untracked files too.
 
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    fs,
+    fs, io,
+    net::IpAddr,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use crate::{
@@ -236,6 +242,94 @@ fn bzl_sources(text: &str) -> Vec<(String, usize)> {
         .collect()
 }
 
+/// The part of a URL before its path, from what follows `://`.
+fn authority(rest: &str) -> &str {
+    rest.split(['/', '?', '#']).next().unwrap_or_default()
+}
+
+fn loopback(authority: &str) -> bool {
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    host == "localhost"
+        || host == "0.0.0.0"
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether the domain of `authority` is filled in at run time, as in
+/// `api.{domain}`, or in `api.` before a concatenation.
+fn templated_domain(authority: &str) -> bool {
+    let mut rest = authority;
+    while let Some((head, _)) = rest
+        .strip_suffix('}')
+        .and_then(|inner| inner.rsplit_once('{'))
+    {
+        rest = head.strip_suffix('$').unwrap_or(head);
+    }
+    (rest != authority || authority.ends_with('.')) && !rest.trim_end_matches('.').contains('.')
+}
+
+/// Whether the literal `text`, which starts after `before`, pins a version
+/// of something fetched.
+fn pins(before: &str, text: &str) -> bool {
+    let digits = |text: &str| text.chars().any(|c| c.is_ascii_digit());
+    let url = text.split_once("://").filter(|(scheme, _)| {
+        !text.contains(char::is_whitespace)
+            && scheme.chars().all(|c| c.is_ascii_alphabetic() || c == '+')
+    });
+    if let Some((_, rest)) = url {
+        let authority = authority(rest);
+        let counted = if templated_domain(authority) {
+            rest.strip_prefix(authority).unwrap_or_default()
+        } else {
+            text
+        };
+        return !loopback(authority) && digits(counted);
+    }
+    // In a Python f-string, digits between braces belong to names.
+    if before.ends_with('f') {
+        let mut depth = 0_usize;
+        return text.chars().any(|c| {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && c.is_ascii_digit()
+        });
+    }
+    digits(text)
+}
+
+/// The quoted parts of `value`, each with the unquoted text before it. The
+/// last may be open, as `pin` trims a closing quote off the whole value.
+fn quoted(value: &str) -> Vec<(String, &str)> {
+    let mut parts = Vec::new();
+    let mut before = String::new();
+    let mut rest = value;
+    while let Some(at) = rest.find(['"', '\'']) {
+        let (head, tail) = rest.split_at(at);
+        before.push_str(head);
+        let mut tail = tail.chars();
+        let Some(quote) = tail.next() else { break };
+        let tail = tail.as_str();
+        let (body, after) = tail.split_once(quote).unwrap_or((tail, ""));
+        parts.push((before.clone(), body));
+        rest = after;
+    }
+    parts
+}
+
+/// Whether the command `before` ends in is awk, whose program and files pin
+/// nothing.
+fn of_awk(before: &str) -> bool {
+    let command = before.rsplit(['|', ';', '&', '(', ')']).next();
+    let name = command.and_then(|command| command.split_whitespace().next());
+    matches!(name, Some("awk" | "gawk" | "mawk"))
+}
+
 /// `NAME=value` where `NAME` selects what is fetched and `value` is literal.
 fn pin(line: &str) -> Option<String> {
     let line = line.trim();
@@ -250,12 +344,24 @@ fn pin(line: &str) -> Option<String> {
     let selects = name
         .split('_')
         .any(|part| PINS.contains(&part.to_ascii_uppercase().as_str()));
-    let digits = |text: &str| text.chars().any(|c| c.is_ascii_digit());
     // Of a call, only a quoted default pins anything.
     let literal = if value.contains('(') {
-        value.split(['"', '\'']).skip(1).step_by(2).any(digits)
+        // A path appended to a base URL known only at run time is a route.
+        let route = |text: &str| {
+            text.starts_with('/') && value.contains(".rstrip(\"/\") +") && !value.contains("://")
+        };
+        quoted(value)
+            .into_iter()
+            .any(|(before, text)| !of_awk(&before) && !route(text) && pins(&before, text))
     } else {
-        digits(value) && !value.starts_with('$')
+        // A Python f-string keeps its prefix, and may keep a comma.
+        let (before, text) = value
+            .strip_prefix("f\"")
+            .or_else(|| value.strip_prefix("f'"))
+            .map_or(("", value), |text| {
+                ("f", text.trim_end_matches([',', '"', '\'']))
+            });
+        !value.starts_with('$') && pins(before, text)
     };
     (is_name && selects && literal).then(|| format!("{name}={value}"))
 }
@@ -292,6 +398,10 @@ fn logical_lines(text: &str) -> Vec<(String, usize)> {
 
 fn fetched(line: &str) -> impl Iterator<Item = String> {
     urls(line)
+        .filter(|url| {
+            !url.split_once("://")
+                .is_some_and(|(_, rest)| templated_domain(authority(rest)))
+        })
         .map(str::to_owned)
         .chain(checksums(line).map(|sum| format!("checksum {sum}")))
         .chain(pin(line))
@@ -351,6 +461,61 @@ fn lock_sources(path: &Path, text: &str) -> Result<Vec<(String, usize)>, LoadErr
         .collect())
 }
 
+/// Whether files below a directory of this name are left unread.
+fn skipped(directory: &str) -> bool {
+    let hidden = directory.starts_with('.') && directory != ".github";
+    hidden || directory == "target" || directory == "node_modules"
+}
+
+/// The files to read: in a git checkout, those in the index; otherwise, as in
+/// the staged copy the Bazel test reads, every file.
+fn candidates(root: &Path) -> Result<Vec<PathBuf>, LoadError> {
+    let mut paths = Vec::new();
+    if !root.join(".git").exists() {
+        walk(root, &mut paths)?;
+        return Ok(paths);
+    }
+    let read_error = |source| LoadError::Read {
+        path: root.to_path_buf(),
+        source,
+    };
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--cached"])
+        // Find the repository from `root`; a hook's index still applies.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .map_err(|error| {
+            read_error(io::Error::other(format!(
+                "git ls-files did not run: {error}"
+            )))
+        })?;
+    if !output.status.success() {
+        return Err(read_error(io::Error::other(format!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))));
+    }
+    for path in String::from_utf8_lossy(&output.stdout).split_terminator('\0') {
+        let mut directories = path.split('/');
+        directories.next_back();
+        if directories.any(skipped) {
+            continue;
+        }
+        let path = root.join(path);
+        // A deleted file is still in the index; symlinks are skipped.
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => paths.push(path),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(LoadError::Read { path, source }),
+        }
+    }
+    Ok(paths)
+}
+
 /// Every file below `dir`, skipping build output and hidden directories other
 /// than `.github`. Symlinks are skipped.
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), LoadError> {
@@ -364,8 +529,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), LoadError> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if file_type.is_dir() {
-            let hidden = name.starts_with('.') && name != ".github";
-            if !hidden && name != "target" && name != "node_modules" {
+            if !skipped(&name) {
                 walk(&entry.path(), out)?;
             }
         } else if file_type.is_file() {
@@ -404,8 +568,7 @@ fn file_sources(root: &Path, path: &str) -> Result<Vec<(String, usize)>, LoadErr
 
 /// Every source the tree names, as `path: source`.
 fn scan(root: &Path) -> Result<Sources, LoadError> {
-    let mut paths = Vec::new();
-    walk(root, &mut paths)?;
+    let mut paths = candidates(root)?;
     paths.sort();
     let mut sources = Sources::new();
     for path in paths {
