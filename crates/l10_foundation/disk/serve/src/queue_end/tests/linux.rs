@@ -222,6 +222,24 @@ fn a_stop_that_was_never_polled_ends_the_process_when_dropped() {
     drop(run(serving(device)).stop());
 }
 
+/// The caller can return from `main` after the drop, long before the limit, and
+/// the thread that watches the time goes with the process.
+#[test]
+fn a_polled_stop_that_is_dropped_ends_the_process() {
+    let name = "linux::a_polled_stop_that_is_dropped_ends_the_process";
+    if !is_child() {
+        return assert_ended_for(name, "the stop was dropped before its end");
+    }
+    let (device, _ends) = two_queues();
+    let device = Stops(device, std::future::pending());
+    run(async {
+        let stop = serving(device).await.stop();
+        let dropped = tokio::time::timeout(Duration::from_millis(20), stop).await;
+        assert!(dropped.is_err(), "the wait has no end");
+    });
+    // The child returns from its test, and so ends with success.
+}
+
 /// With no thread to time the wait there is no limit, so the process ends. No
 /// thread writes the line either.
 #[test]

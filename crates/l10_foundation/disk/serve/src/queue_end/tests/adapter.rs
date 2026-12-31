@@ -817,19 +817,18 @@ fn queues_that_end_after_the_limit_of_the_stop_are_not_a_stop() {
 }
 
 #[test]
-fn a_dropped_stop_of_the_adapter_ends_the_process_at_the_limit() {
+fn a_dropped_stop_of_the_adapter_ends_the_process() {
     let Some(queues) = queues() else {
         return assert_child(
-            "a_dropped_stop_of_the_adapter_ends_the_process_at_the_limit",
+            "a_dropped_stop_of_the_adapter_ends_the_process",
             75,
-            "had no end",
+            "the stop was dropped before its end",
         );
     };
     run(async {
         let (serving, _port, _reports, _cdev) = started(queues).await;
-        let dropped = timeout(Duration::from_millis(20), serving.stop_within(SHORT)).await;
+        let dropped = timeout(Duration::from_millis(20), serving.stop()).await;
         assert!(dropped.is_err(), "no queue has ended");
-        thread::sleep(SHORT * 5);
         end_with_success();
     });
 }
