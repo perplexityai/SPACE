@@ -478,10 +478,46 @@ pub fn bind_control(path: &Path) -> io::Result<UnixListener> {
     socket.listen(i32::MAX.unsigned_abs())
 }
 
+/// The shortest and the longest wait before an accept is tried again.
+const ACCEPT_WAITS: (Duration, Duration) = (Duration::from_millis(10), Duration::from_secs(1));
+
+/// Whether a failed accept says nothing of the listener: the process or the
+/// system is out of something for now, or the peer has gone.
+fn passes(error: &io::Error) -> bool {
+    use nix::libc::{ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM};
+
+    matches!(
+        error.raw_os_error(),
+        Some(ECONNABORTED | EMFILE | ENFILE | ENOBUFS | ENOMEM)
+    )
+}
+
+/// The next peer of `listener`. After a failure that [`passes`] it waits and
+/// tries again, for longer each time. `wait` is the last wait; it stays with
+/// the caller, so that dropping the future does not start over.
+pub(super) async fn accept(listener: &UnixListener, wait: &mut Duration) -> io::Result<UnixStream> {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                *wait = Duration::ZERO;
+                return Ok(stream);
+            }
+            Err(error) if passes(&error) => {
+                *wait = (*wait * 2).clamp(ACCEPT_WAITS.0, ACCEPT_WAITS.1);
+                tracing::warn!(%error, ?wait, "no peer was taken; trying again");
+                tokio::time::sleep(*wait).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Serves the protocol on `listener` until the answer to a stop is
 /// written; then it returns `Ok`. Dropping the future ends the serving at
-/// once, with every peer. An error of the accept ends the serving with
-/// that error; what the program does then is the program's matter.
+/// once, with every peer. An accept that fails for lack of descriptors or
+/// memory, or for a peer that has gone, is tried again after a wait of at
+/// most a second. Any other error of the accept ends the serving with that
+/// error; what the program does then is the program's matter.
 ///
 /// A peer of another user than [`ServeOptions::allowed_uid`] and
 /// [`ServeOptions::also_allowed_uid`] gets no answer: its connection is
@@ -495,11 +531,11 @@ pub async fn serve_control(
 ) -> io::Result<()> {
     let max_peers = options.max_peers.max(1);
     let mut peers = JoinSet::new();
+    let mut wait = Duration::ZERO;
     loop {
         tokio::select! {
-            accepted = listener.accept(), if peers.len() < max_peers => {
-                let (stream, _) = accepted?;
-                peers.spawn(serve_peer(stream, Arc::clone(&handler), options));
+            accepted = accept(&listener, &mut wait), if peers.len() < max_peers => {
+                peers.spawn(serve_peer(accepted?, Arc::clone(&handler), options));
             }
             Some(served) = peers.join_next() => {
                 if matches!(served, Ok(true)) {

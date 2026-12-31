@@ -14,13 +14,14 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
+use rustix::process::{Resource, getrlimit};
 use tokio::io::{AsyncWriteExt as _, Interest};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
@@ -38,6 +39,25 @@ pub const MAX_FILES_PER_SEND: usize = 253;
 /// record, a socket, and two for each of 255 layers.
 pub const MAX_FILES: usize = 521;
 
+/// The descriptors of the process's limit that [`serve_files`] leaves to the
+/// rest of the process.
+const SPARE_FILES: usize = 64;
+
+/// Held from the count of the open files to the receive that opens more.
+static RECEIVING: Mutex<()> = Mutex::new(());
+
+/// How many files a receive may open now. None where the open files cannot
+/// be counted.
+fn room() -> usize {
+    let limit = getrlimit(Resource::Nofile)
+        .current
+        .map_or(usize::MAX, |limit| {
+            usize::try_from(limit).unwrap_or(usize::MAX)
+        });
+    let open = std::fs::read_dir("/proc/self/fd").map_or(usize::MAX, Iterator::count);
+    limit.saturating_sub(open).saturating_sub(SPARE_FILES)
+}
+
 /// Why a line with files was not sent or not taken.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -45,7 +65,8 @@ pub enum FilesError {
     /// The socket failed.
     #[error("the control socket failed: {0}")]
     Io(#[from] io::Error),
-    /// The kernel cut the files of a message short, so some are lost.
+    /// The kernel cut the files of a message short, so some are lost: there
+    /// was no room for them.
     #[error("files of the message were lost")]
     Truncated,
     /// More files than [`MAX_FILES`].
@@ -127,10 +148,15 @@ fn send_once(stream: &UnixStream, bytes: &[u8], files: &[BorrowedFd<'_>]) -> io:
 /// Reads up to the newline and takes the files that come on the way. Nothing
 /// is to be done with them before [`receive_end`] has seen the sender's end.
 pub async fn receive_line(stream: &UnixStream) -> Result<Received, FilesError> {
+    read_line(stream, false).await
+}
+
+/// [`receive_line`], with the files held to [`room`] when `spare` is set.
+async fn read_line(stream: &UnixStream, spare: bool) -> Result<Received, FilesError> {
     let mut received = Received::default();
     let mut buffer = [0u8; 4096];
     loop {
-        let count = receive_some(stream, &mut buffer, &mut received.files).await?;
+        let count = receive_some(stream, &mut buffer, &mut received.files, spare).await?;
         if count == 0 {
             return Err(FilesError::Unfinished);
         }
@@ -150,25 +176,39 @@ pub async fn receive_line(stream: &UnixStream) -> Result<Received, FilesError> {
 
 /// Waits for the sender to shut down its sending side after the line.
 pub async fn receive_end(stream: &UnixStream) -> Result<(), FilesError> {
+    read_end(stream, false).await
+}
+
+/// [`receive_end`], as [`read_line`].
+async fn read_end(stream: &UnixStream, spare: bool) -> Result<(), FilesError> {
     let mut buffer = [0u8; 1];
     let mut late = Vec::new();
-    match receive_some(stream, &mut buffer, &mut late).await? {
+    match receive_some(stream, &mut buffer, &mut late, spare).await? {
         0 if late.is_empty() => Ok(()),
         _ => Err(FilesError::AfterLine),
     }
 }
 
-/// One `recvmsg`. The files go to the end of `files`.
+/// One `recvmsg`. The files go to the end of `files`. With `spare` the
+/// kernel is given room for no more than [`room`] says, and drops the rest.
 async fn receive_some(
     stream: &UnixStream,
     buffer: &mut [u8],
     files: &mut Vec<OwnedFd>,
+    spare: bool,
 ) -> Result<usize, FilesError> {
     let (count, cut) = stream
         .async_io(Interest::READABLE, || {
             let mut space =
                 [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FILES_PER_SEND))];
-            let mut control = RecvAncillaryBuffer::new(&mut space);
+            let receiving = spare.then(|| RECEIVING.lock().unwrap_or_else(PoisonError::into_inner));
+            let most = receiving.as_ref().map_or(MAX_FILES_PER_SEND, |_| room());
+            let bytes = match most.min(MAX_FILES_PER_SEND) {
+                0 => 0,
+                most => rustix::cmsg_space!(ScmRights(most)),
+            };
+            let space = space.get_mut(..bytes).unwrap_or_default();
+            let mut control = RecvAncillaryBuffer::new(space);
             let mut slices = [IoSliceMut::new(&mut *buffer)];
             let message = recvmsg(stream, &mut slices, &mut control, RecvFlags::CMSG_CLOEXEC)?;
             // Taken before anything is checked: what is not taken here would
@@ -194,7 +234,10 @@ async fn receive_some(
 /// not taken. It returns the answer's line.
 pub type TakeFiles = dyn Fn(Result<Received, FilesError>) -> Vec<u8> + Send + Sync;
 
-/// Serves calls with files on `listener` until the future is dropped. A peer
+/// Serves calls with files on `listener` until the future is dropped, or an
+/// accept fails as [`super::serve_control`] says. The files of all peers leave
+/// 64 descriptors of the process's limit free: a call whose files
+/// do not fit there is [`FilesError::Truncated`]. A peer
 /// of another user than `allowed_uid` is closed with nothing read. `limit` is
 /// for the whole of what a peer sends, and again for the answer. `take` runs
 /// only once the sender has ended; it must not wait for a disk.
@@ -205,10 +248,11 @@ pub async fn serve_files(
     take: Arc<TakeFiles>,
 ) -> io::Result<()> {
     let mut peers = JoinSet::new();
+    let mut wait = Duration::ZERO;
     loop {
         tokio::select! {
-            accepted = listener.accept(), if peers.len() < DEFAULT_MAX_PEERS => {
-                let (stream, _) = accepted?;
+            accepted = socket::accept(&listener, &mut wait), if peers.len() < DEFAULT_MAX_PEERS => {
+                let stream = accepted?;
                 peers.spawn(serve_peer(stream, allowed_uid, limit, Arc::clone(&take)));
             }
             Some(_) = peers.join_next() => {}
@@ -229,8 +273,8 @@ async fn serve_peer(
         return;
     }
     let call = async {
-        let received = receive_line(&stream).await?;
-        receive_end(&stream).await?;
+        let received = read_line(&stream, true).await?;
+        read_end(&stream, true).await?;
         Ok(received)
     };
     // Past the limit the future is dropped, and its files with it.

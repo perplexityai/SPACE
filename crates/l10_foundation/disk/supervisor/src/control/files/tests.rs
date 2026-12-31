@@ -8,7 +8,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 
-use crate::control::{ControlError, bind_control};
+use crate::control::{
+    Answer, ControlError, ControlHandler, Request, ServeOptions, bind_control, serve_control,
+};
 
 use super::{
     FilesError, MAX_FILES, MAX_FILES_PER_SEND, TakeFiles, call_with_files, receive_end,
@@ -339,4 +341,115 @@ async fn no_file_is_sent_once_the_limit_has_passed() {
     let mut sent = Vec::new();
     server.read_to_end(&mut sent).await.unwrap();
     assert!(sent.is_empty(), "{sent:?}");
+}
+
+/// The descriptors that this process has open.
+fn open_files() -> u64 {
+    std::fs::read_dir("/proc/self/fd").unwrap().count() as u64
+}
+
+/// How many more files the process can open now.
+fn can_open(most: usize) -> usize {
+    let file = marked("one");
+    let taken: Vec<_> = std::iter::from_fn(|| file.try_clone().ok())
+        .take(most)
+        .collect();
+    taken.len()
+}
+
+/// Lowers the limit of open files to `more` than are open now.
+fn leave_room_for(more: u64) {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let limit = Rlimit {
+        current: Some(open_files() + more),
+        ..getrlimit(Resource::Nofile)
+    };
+    setrlimit(Resource::Nofile, limit).unwrap();
+}
+
+/// A peer that has sent `count` files and not the end of its line.
+async fn stalled(path: &std::path::Path, count: usize) -> UnixStream {
+    let stream = UnixStream::connect(path).await.unwrap();
+    let file = marked("one");
+    let files = vec![file.as_fd(); count];
+    stream.writable().await.unwrap();
+    super::send_once(&stream, b"{", &files).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stream
+}
+
+/// The peers together cannot take the descriptors that the rest of the
+/// process needs, and a refused peer leaves the others served.
+#[tokio::test]
+async fn files_of_many_peers_leave_room_for_the_process() {
+    if std::env::var_os(ALONE).is_none() {
+        return alone("control::files::tests::files_of_many_peers_leave_room_for_the_process");
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let (path, taken) = serve(folder.path(), own_uid(), LIMIT);
+    leave_room_for(360);
+    let first = stalled(&path, 200).await;
+    // These still fit under the limit, with nothing to spare for the rest.
+    let second = stalled(&path, 140).await;
+    assert_eq!(can_open(32), 32, "no room is left");
+    // The second peer did not fit, and was answered as one with no files.
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+    let file = marked("one");
+    let answer = call_with_files(&path, None, b"{}\n", &[file.as_fd()], LIMIT).await;
+    assert_eq!(answer.unwrap(), b"1\n");
+    drop((first, second));
+}
+
+/// With no descriptor left for a new peer the listener stays, and takes the
+/// peer once there is one.
+#[tokio::test]
+async fn a_server_with_no_descriptor_left_takes_the_peer_later() {
+    if std::env::var_os(ALONE).is_none() {
+        return alone(
+            "control::files::tests::a_server_with_no_descriptor_left_takes_the_peer_later",
+        );
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let (files, _taken) = serve(folder.path(), own_uid(), LIMIT);
+    let control = folder.path().join("c.sock");
+    let listener = bind_control(&control).unwrap();
+    let options = ServeOptions::new(own_uid());
+    let serving = tokio::spawn(serve_control(listener, Arc::new(Ends), options));
+    // Both calls are in the backlogs before the process has no descriptor.
+    let mut peers: Vec<_> = [
+        (&files, &b"{}\n"[..]),
+        (&control, b"{\"version\":1,\"verb\":\"stop\"}\n"),
+    ]
+    .into_iter()
+    .map(|(path, line)| {
+        let mut peer = std::os::unix::net::UnixStream::connect(path).unwrap();
+        std::io::Write::write_all(&mut peer, line).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        UnixStream::from_std(peer).unwrap()
+    })
+    .collect();
+    leave_room_for(8);
+    let file = marked("one");
+    let taken: Vec<_> = std::iter::from_fn(|| file.try_clone().ok()).collect();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(taken);
+    for peer in &mut peers {
+        let mut answer = String::new();
+        let read = tokio::time::timeout(LIMIT, peer.read_to_string(&mut answer));
+        read.await.unwrap().unwrap();
+        assert!(!answer.is_empty());
+    }
+    serving.await.unwrap().unwrap();
+}
+
+/// Answers a stop and nothing else.
+struct Ends;
+
+#[async_trait::async_trait]
+impl ControlHandler for Ends {
+    async fn handle(&self, _: Request) -> Answer {
+        Answer::Stopped
+    }
 }
