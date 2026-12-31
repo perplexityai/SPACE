@@ -946,16 +946,17 @@ impl DnsHandle for LoggingDnsHandle {
         let connection = self.0.clone();
         stream::poll_fn(move |cx| {
             let mut response = ready!(responses.poll_next_unpin(cx));
-            if plain_dns && protocol == Protocol::Udp {
-                if let Some(Ok(reply)) = &mut response {
-                    if reply.truncation && reply.response_code == ResponseCode::ServFail {
-                        // Hickory's `DnsError::from_response` turns SERVFAIL into an
-                        // error before `NameServerPool` checks `truncation`, so a
-                        // truncated UDP SERVFAIL would skip TCP retry and failover.
-                        // Clear the error code so the pool retries this server over TCP.
-                        reply.metadata.response_code = ResponseCode::NoError;
-                    }
-                }
+            if plain_dns
+                && protocol == Protocol::Udp
+                && let Some(Ok(reply)) = &mut response
+                && reply.truncation
+                && reply.response_code == ResponseCode::ServFail
+            {
+                // Hickory's `DnsError::from_response` turns SERVFAIL into an
+                // error before `NameServerPool` checks `truncation`, so a
+                // truncated UDP SERVFAIL would skip TCP retry and failover.
+                // Clear the error code so the pool retries this server over TCP.
+                reply.metadata.response_code = ResponseCode::NoError;
             }
             let server_failed = plain_dns
                 && matches!(
