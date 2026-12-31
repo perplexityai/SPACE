@@ -30,6 +30,16 @@ pub const DEVICE_STANDS_EXIT_CODE: u8 = 75;
 /// this is three times that.
 pub const STOP_LIMIT: Duration = Duration::from_secs(30);
 
+/// What `start` and `resume` have beyond the limit of the transport before the
+/// process ends. The transport gives its own error at its limit, so this only
+/// ends a call that the transport cannot: one that is blocked, as in a log.
+#[cfg(target_os = "linux")]
+const START_MARGIN: Duration = Duration::from_secs(1);
+
+/// The longest wait that is timed: more would overflow the clock.
+#[cfg(target_os = "linux")]
+const LONGEST_WAIT: Duration = Duration::from_secs(u32::MAX as u64);
+
 /// How long the process waits for its last line to be written.
 const REPORT_LIMIT: Duration = Duration::from_millis(500);
 
@@ -182,10 +192,12 @@ where
     /// It sets the panic hook of the process before any queue worker exists,
     /// and the hook stays for as long as the process runs. It blocks its thread
     /// as [`UVMUblkDev::start`] does. A drop of this future once it has been
-    /// polled, before it is ready, ends the process.
+    /// polled, before it is ready, ends the process. So does a start that has
+    /// no end 1 s after `limit`, also one that blocks its thread.
     pub async fn start(device: UVMUblkDev<T, P, W>, limit: Duration) -> (Self, Started) {
+        let within = limit.saturating_add(START_MARGIN);
         let (serving, started) =
-            Self::start_with(device, async |device| device.start(limit).await).await;
+            Self::start_within(device, within, async |device| device.start(limit).await).await;
         match started {
             Ok(started) => (serving, started),
             Err(error) => end_process(&device_stands(DeviceCall::Start, &error)),
@@ -195,8 +207,9 @@ where
     /// As [`Self::start`], for a recovered device, with
     /// [`UVMUblkDev::resume`].
     pub async fn resume(device: UVMUblkDev<T, P, W>, limit: Duration) -> Self {
+        let within = limit.saturating_add(START_MARGIN);
         let (serving, resumed) =
-            Self::start_with(device, async |device| device.resume(limit).await).await;
+            Self::start_within(device, within, async |device| device.resume(limit).await).await;
         match resumed {
             Ok(()) => serving,
             Err(error) => end_process(&device_stands(DeviceCall::Recover, &error)),
@@ -233,54 +246,100 @@ impl Deadline {
     }
 }
 
+/// A limit on a wait: the process ends at it unless [`Self::met`] is called
+/// before. A thread watches the time, so a wait that blocks its caller is ended
+/// too. A drop does not call the thread off.
 #[cfg(target_os = "linux")]
-fn end_process_at_limit(limit: Duration) -> ! {
+struct Limit {
+    what: &'static str,
+    limit: Duration,
+    deadline: Arc<Deadline>,
+    done: mpsc::Sender<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl Limit {
+    fn set(what: &'static str, limit: Duration) -> Self {
+        let limit = limit.min(LONGEST_WAIT);
+        let deadline = Arc::new(Deadline::new(Instant::now() + limit));
+        let (done, ended) = mpsc::channel::<()>();
+        let watched = Arc::clone(&deadline);
+        let watcher = std::thread::Builder::new().spawn(move || {
+            let left = || watched.at.saturating_duration_since(Instant::now());
+            match ended.recv_timeout(left()) {
+                Ok(()) => return,
+                // The wait was dropped with no end.
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(left()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if watched.missed() {
+                end_process_at_limit(what, limit);
+            }
+        });
+        if let Err(error) = watcher {
+            end_process(&format!(
+                "no thread watches the wait for the {what}: {error}"
+            ));
+        }
+        Self {
+            what,
+            limit,
+            deadline,
+            done,
+        }
+    }
+
+    /// The wait has ended. It does not return at or after the deadline.
+    fn met(self) {
+        // The thread can be writing why it ends the process, with the exit
+        // still to come: a late end must not return.
+        if !self.deadline.met(Instant::now()) {
+            end_process_at_limit(self.what, self.limit);
+        }
+        // It fails only when the thread is gone, and then nothing is left to
+        // call off.
+        let _ = self.done.send(());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn end_process_at_limit(what: &str, limit: Duration) -> ! {
     end_process(&format!(
-        "the wait for the stop had no end within {limit:?}"
+        "the wait for the {what} had no end within {limit:?}"
     ))
 }
 
 /// Waits for the stop of the device. A wait that fails or does not end before
-/// `limit` is up ends the process, and this then never returns. A thread watches
-/// the time, so a wait that blocks its caller is ended too. Only an end of the
-/// wait before the deadline calls the thread off: a wait that is dropped still
-/// ends the process at the limit.
+/// `limit` is up ends the process, and this then never returns. A wait that is
+/// dropped still ends the process at the limit: see [`Limit`].
 #[cfg(target_os = "linux")]
 async fn wait_within(device: impl AwaitStop, limit: Duration) {
-    let deadline = Arc::new(Deadline::new(Instant::now() + limit));
-    let (done, ended) = mpsc::channel::<()>();
-    let watched = Arc::clone(&deadline);
-    let watcher = std::thread::Builder::new().spawn(move || {
-        let left = || watched.at.saturating_duration_since(Instant::now());
-        match ended.recv_timeout(left()) {
-            Ok(()) => return,
-            // The wait was dropped with no end.
-            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(left()),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if watched.missed() {
-            end_process_at_limit(limit);
-        }
-    });
-    if let Err(error) = watcher {
-        end_process(&format!("no thread watches the wait for the stop: {error}"));
-    }
+    let limit = Limit::set("stop", limit);
     let stopped = device.stopped().await;
     if let Err(error) = &stopped {
         end_process_if_device_stands(DeviceCall::Stop, error);
     }
-    // The thread can be writing why it ends the process, with the exit still
-    // to come: a late end must not return.
-    if !deadline.met(Instant::now()) {
-        end_process_at_limit(limit);
-    }
-    // It fails only when the thread is gone, and then nothing is left to call off.
-    let _ = done.send(());
+    limit.met();
     // A panic on another thread can be writing why it ends the process, with
     // the exit still to come: a return here would let the caller end with
     // success.
     if ENDING.load(Ordering::SeqCst) {
         wait_for_the_end();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<Q: QueueEnds> ServingDevice<Q> {
+    /// [`Self::start_with`], ended with the process if it has no end `within`.
+    async fn start_within<R>(
+        device: Q,
+        within: Duration,
+        start: impl AsyncFnOnce(&mut Q) -> R,
+    ) -> (Self, R) {
+        let limit = Limit::set("start of the queues", within);
+        let started = Self::start_with(device, start).await;
+        limit.met();
+        started
     }
 }
 

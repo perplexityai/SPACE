@@ -155,6 +155,24 @@ fn a_stop_that_ends_while_a_panic_is_reported_does_not_return() {
     unsafe { libc::_exit(0) }
 }
 
+/// The start blocks its thread for ever, as a blocked log of the transport
+/// would.
+#[test]
+fn a_start_that_blocks_its_thread_ends_the_process_at_the_limit() {
+    let name = "linux::a_start_that_blocks_its_thread_ends_the_process_at_the_limit";
+    if !is_child() {
+        return assert_ended_for(name, "start of the queues had no end");
+    }
+    let (device, _ends) = two_queues();
+    let start = async |_: &mut TwoQueues| {
+        loop {
+            std::thread::park();
+        }
+    };
+    let limit = Duration::from_millis(200);
+    let _serving: (_, ()) = run(ServingDevice::start_within(device, limit, start));
+}
+
 const POLL_BLOCKS: &str = "the queue poll blocks";
 
 /// Queues whose first poll blocks its thread for ever. It stands in for a
