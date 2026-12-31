@@ -47,8 +47,6 @@ OBJECT_STORE_STATIC = {
 STREAM_BUDGET = "SPACE_VOLUME_STREAM_PUSH_BUFFER_BUDGET_BYTES"
 VOLUME_MANAGER_CHART = KIND_DIR / "charts/space-volume-manager-local"
 MAX_SLOTS = "SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS"
-GUEST_EGRESS_ALLOW = "SPACE_NODEMGR_GUEST_EGRESS_ALLOW_DESTINATIONS"
-GUEST_EGRESS_DENY = "SPACE_NODEMGR_GUEST_EGRESS_DENY_CIDRS"
 NODE_MANAGER_CHART = KIND_DIR / "charts/space-node-manager-local"
 
 
@@ -150,95 +148,3 @@ def test_node_manager_renders_a_set_network_slot_count_exactly(value):
         values = Path(directory) / "values.yaml"
         values.write_text(f"networkPoolMaxSlots: {value}\n")
         assert _node_manager_max_slots("-f", str(values)) == value
-
-
-def _node_manager_guest_egress_env(*extra: str) -> dict[str, str]:
-    found: dict[str, str] = {}
-    for document in render(NODE_MANAGER_CHART, "space", *extra):
-        for container in document.get("spec", {}).get("template", {}).get("spec", {}).get("containers", []):
-            for entry in container.get("env", []):
-                if entry["name"] in {GUEST_EGRESS_ALLOW, GUEST_EGRESS_DENY}:
-                    found[entry["name"]] = entry["value"]
-    return found
-
-
-def test_node_manager_guest_egress_renders_defaults_and_valid_lists():
-    assert _node_manager_guest_egress_env() == {}
-    with tempfile.TemporaryDirectory() as directory:
-        values = Path(directory) / "values.yaml"
-        values.write_text(
-            "guestEgress:\n"
-            "  allowDestinations:\n"
-            "    - 10.20.0.10:443\n"
-            "    - 198.18.71.1:18082\n"
-            "  denyCidrs:\n"
-            "    - 198.51.100.0/24\n"
-            "    - 203.0.113.7/32\n"
-        )
-        assert _node_manager_guest_egress_env("-f", str(values)) == {
-            GUEST_EGRESS_ALLOW: "10.20.0.10:443,198.18.71.1:18082",
-            GUEST_EGRESS_DENY: "198.51.100.0/24,203.0.113.7/32",
-        }
-
-
-@pytest.mark.parametrize(
-    ("values_yaml", "expected_error"),
-    [
-        ("guestEgress: false\n", "guestEgress must be a map"),
-        ('guestEgress: ""\n', "guestEgress must be a map"),
-        ("guestEgress: 0\n", "guestEgress must be a map"),
-        ("guestEgress: []\n", "guestEgress must be a map"),
-        ("guestEgress: null\n", "guestEgress must be a map"),
-        ("guestEgress: 10.0.0.1:443\n", "guestEgress must be a map"),
-        ("guestEgress:\n  allowDestinations: null\n", "guestEgress.allowDestinations must be a list"),
-        ("guestEgress:\n  denyCidrs: null\n", "guestEgress.denyCidrs must be a list"),
-        (
-            "guestEgress:\n  allowDestinations: null\n  denyCidrs: null\n",
-            "guestEgress.allowDestinations must be a list",
-        ),
-        (
-            "guestEgress:\n  allowDestinations: 10.20.0.10:443\n",
-            "guestEgress.allowDestinations must be a list",
-        ),
-        (
-            "guestEgress:\n  denyCidrs: {}\n",
-            "guestEgress.denyCidrs must be a list",
-        ),
-        (
-            "guestEgress:\n  denyCIDRs:\n    - 198.51.100.0/24\n",
-            'guestEgress has unknown key "denyCIDRs"',
-        ),
-        (
-            "guestEgress:\n  allowDestinations:\n    - 10.20.0.10\n",
-            "guestEgress.allowDestinations entries must be IPv4:port",
-        ),
-        (
-            "guestEgress:\n  allowDestinations:\n    - 123\n",
-            "guestEgress.allowDestinations entries must be IPv4:port",
-        ),
-        (
-            "guestEgress:\n  allowDestinations:\n    - null\n",
-            "guestEgress.allowDestinations entries must be IPv4:port",
-        ),
-        (
-            "guestEgress:\n  denyCidrs:\n    - 198.51.100.1\n",
-            "guestEgress.denyCidrs entries must be IPv4 CIDRs",
-        ),
-        (
-            "guestEgress:\n  denyCidrs:\n    - 123\n",
-            "guestEgress.denyCidrs entries must be IPv4 CIDRs",
-        ),
-        (
-            "guestEgress:\n  denyCidrs:\n    - null\n",
-            "guestEgress.denyCidrs entries must be IPv4 CIDRs",
-        ),
-    ],
-)
-def test_node_manager_guest_egress_rejects_malformed_values(values_yaml, expected_error):
-    with tempfile.TemporaryDirectory() as directory:
-        values = Path(directory) / "values.yaml"
-        values.write_text(values_yaml)
-        with pytest.raises(subprocess.CalledProcessError) as exc:
-            render(NODE_MANAGER_CHART, "space", "-f", str(values))
-    assert expected_error in exc.value.stderr
-

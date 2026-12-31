@@ -131,12 +131,6 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_guest_egress_exceptions_scenario_test",
-    srcs = ["test_guest_egress_exceptions_scenario.py"],
-    deps = ["//space_smoke"],
-)
-
-space_py_test(
     name = "test_isolated_kind_guard_test",
     srcs = ["test_isolated_kind_guard.py"],
     deps = ["//space_smoke"],

@@ -263,8 +263,8 @@ in order:
    '
    ```
 
-5. Roll node manager back, and restore the warm-pool settings afterwards if the
-   node uses a warm pool.
+5. Roll node manager back. If the node uses a warm pool, restore the warm-pool
+   settings and restart (or roll out) node manager so it reloads them.
 
 ## API, admission and limits
 
