@@ -2,6 +2,7 @@
 # gazelle:exclude .venv
 # gazelle:exclude fuzz
 # gazelle:exclude infra
+# gazelle:exclude lints
 # gazelle:exclude scripts/generate-env-contract.rs
 # gazelle:exclude target
 # Exclude Vite build output directory (generated assets, no source files).

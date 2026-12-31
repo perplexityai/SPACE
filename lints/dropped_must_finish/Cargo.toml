@@ -1,0 +1,19 @@
+[package]
+name = "dropped_must_finish"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dylint_linting = "=6.8.0"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+# Its own workspace: it builds only on the pinned nightly, and no build of the
+# product includes it.
+[workspace]
