@@ -1605,6 +1605,7 @@ impl KubernetesSubstrate {
                         sandbox_id,
                         replacement_build(claim.row.generation),
                         &claim,
+                        restore_lease_token,
                     )
                     .await?;
                     tracing::info!(
@@ -1658,6 +1659,7 @@ impl KubernetesSubstrate {
                     sandbox_id,
                     replacement_build(claim.row.generation),
                     &claim,
+                    restore_lease_token,
                 )
                 .await?;
                 tracing::warn!(
@@ -1768,6 +1770,7 @@ impl KubernetesSubstrate {
                         sandbox_id,
                         replacement_build(claim.row.generation),
                         &claim,
+                        restore_lease_token,
                     )
                     .await?;
                     if started_recovery_requires_handoff
@@ -1916,6 +1919,7 @@ impl KubernetesSubstrate {
                     sandbox_id,
                     replacement_build(claim.row.generation),
                     &claim,
+                    restore_lease_token,
                 )
                 .await?;
                 if !self
@@ -2102,7 +2106,7 @@ impl KubernetesSubstrate {
             runtime_upgrade: runtime_upgrade.is_some(),
         };
         let network_policy = self
-            .pod_network_policy_for_build(sandbox.id, build, &claim)
+            .pod_network_policy_for_build(sandbox.id, build, &claim, restore_lease_token)
             .await?;
         let expected_network_policy_ref = network_policy.expected_ref(sandbox.id, build)?;
         let egress_forward_rules = network_policy.policy.has_egress_forward_rules();

@@ -119,6 +119,14 @@ pub const SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION: &str =
     "space.pplx.net/network-policy-generation";
 pub const SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION: &str =
     "space.pplx.net/network-policy-authority";
+/// The template default network policy JSON carried on a warm-pool slot Pod
+/// (and on an adopted warm-pool Pod that inherits its template's policy).
+/// Keeping it separate from [`SANDBOX_NETWORK_POLICY_ANNOTATION`] ensures a
+/// shim that predates warm-pool template inheritance rejects the Pod when
+/// [`SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION`] is present instead of
+/// sending the template body as a generation-0 sandbox override.
+pub const SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION: &str =
+    "space.pplx.net/template-network-policy";
 /// The effective network policy reference the Pod expects its sandbox to
 /// hold. The SPACE shim sends it on the sandbox's Create or Start and fails
 /// the Pod unless Sandbox Manager answers with that policy or one the shim
@@ -1484,16 +1492,8 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
     }
     if let Some(pooled) = pooled_network_policy {
         annotations.insert(
-            SANDBOX_NETWORK_POLICY_ANNOTATION.to_string(),
+            SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION.to_string(),
             pooled.network_policy_json.to_string(),
-        );
-        annotations.insert(
-            SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION.to_string(),
-            "0".to_string(),
-        );
-        annotations.insert(
-            SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION.to_string(),
-            PolicyAuthority::Cluster.to_string(),
         );
         annotations.insert(
             SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION.to_string(),
