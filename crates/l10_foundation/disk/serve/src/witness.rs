@@ -41,9 +41,11 @@ pub enum WitnessVerdict {
 ///
 /// It blocks, so do not call it on a thread that serves requests. `limit` is one
 /// deadline for the whole check: a try to start it is made only when time is
-/// left, which the thread can be paused after. A check that did not start in
-/// time is [`WitnessVerdict::CouldNotRun`] with `TimedOut`, and syncs
-/// that ended after it are not [`WitnessVerdict::Ok`], however early their
+/// left, which the thread can be paused after. A check that could not be started
+/// in time is [`WitnessVerdict::CouldNotRun`], with the error of the last try
+/// of the step that ran out of time, or with `TimedOut` if that step had no
+/// try. Syncs
+/// that ended after the deadline are not [`WitnessVerdict::Ok`], however early their
 /// answer is read. The error of a sync is [`WitnessVerdict::Failed`] only if it
 /// is read before the caller gives up; after that the answer is
 /// [`WitnessVerdict::NotKnown`]. The thread of the syncs looks at the time

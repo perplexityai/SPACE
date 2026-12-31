@@ -105,7 +105,8 @@ file, which errors it has been told of. A file opened after a sync of the writer
 returned the error does not hear it.
 
 A limit of zero, or one that runs out before the files are duplicated or the
-thread is started, answers `CouldNotRun` with `TimedOut`. After `start` or
+thread is started, answers `CouldNotRun`. Its error is that of the last try of
+the step that ran out of time, or `TimedOut` if that step had no try. After `start` or
 `resume` has set the panic hook, a panic of the thread of the syncs ends the
 process with 75 and does not answer `Failed`.
 
