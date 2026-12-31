@@ -3855,7 +3855,9 @@ async fn write_whole(file: &Arc<dyn VirtualFile>, offset: u64, bytes: &[u8]) -> 
 #[async_trait]
 impl VirtualFile for LSMTFile {
     async fn needs_new_blocks(&self, offset: u64, len: u64) -> Result<bool> {
-        if self.file_type != LSMTFileType::HybridReadWrite {
+        // The plan counts sectors in 32 bits.
+        if self.file_type != LSMTFileType::HybridReadWrite || len / ALIGNMENT > u64::from(u32::MAX)
+        {
             return Ok(true);
         }
         let len = usize::try_from(len).context("the length of a write")?;

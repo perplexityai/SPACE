@@ -1485,3 +1485,9 @@ async fn a_sparse_upper_without_an_index_file_refuses_a_lower_layer_on_each_kind
         assert_eq!(data.len(), BLOCK + SIZE as u64);
     }
 }
+
+#[tokio::test]
+async fn a_length_past_32_bits_of_sectors_needs_new_blocks() {
+    let (_data, file) = Probe::hybrid(Answer::Done, 1 << 20).await;
+    assert!(file.needs_new_blocks(0, 1 << 41).await.unwrap());
+}

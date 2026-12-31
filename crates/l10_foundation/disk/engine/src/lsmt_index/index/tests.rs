@@ -151,6 +151,9 @@ fn a_fold_leaves_a_long_list_alone_for_small_layers() {
         assert_eq!(fold.runs.first().map(Stored::len), Some(100_000));
         assert!(fold.runs.len() <= 16);
     }
+    // Layer 0 wrote over block 0: the long list still has its own mapping, with its tag.
+    let kept = fold.runs.first().and_then(|run| run.iter().next());
+    assert_eq!(kept, Some(SegmentMapping::new(0, 1, 8, false, 255)));
 }
 
 /// One old mapping that many newer ones cut: the list that is being made gets

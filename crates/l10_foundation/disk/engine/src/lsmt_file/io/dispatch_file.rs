@@ -35,8 +35,9 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::runtime::Handle;
+use tokio::time::Instant;
 
 use super::virtual_file::VirtualFile;
 use crate::ranged_read::RangePlan;

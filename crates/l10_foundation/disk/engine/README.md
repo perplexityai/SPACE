@@ -361,6 +361,8 @@ The report of `cargo llvm-cov` that is named above lists lines of `readwrite.rs`
 
 Reader-starves-writer: a write to the write file of a `HybridReadWrite` or `SparseReadWrite` file waits for the reads that hold a range over its blocks, and while it waits it does not hold back a new one. So a steady stream of overlapping reads of the write file can keep a write waiting without bound.
 
+## `io_ring`
+
 Building blocks for I/O through Linux io_uring. Today the module holds the id allocator that hands out the index of a registered buffer or file, and a ring (Linux only): its builder, and the registration of buffers and files in its sparse tables. The ring does not send anything yet.
 
 The files with code from the source, at the pin of the section Source above. Each one names its source path, lines and commit in the comment at its top. A file name without a folder is a file under `src/io_ring`.

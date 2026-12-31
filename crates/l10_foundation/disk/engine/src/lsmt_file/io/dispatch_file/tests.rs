@@ -316,12 +316,20 @@ async fn a_piece_of_a_changed_object_is_not_asked_for_again() {
     assert_eq!(inner.offsets(), [0, 8]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn all_pieces_together_have_one_time_limit() {
     // Each piece ends well inside the limit, and the three do not.
     let slow = Fault::Slow(Duration::from_millis(400));
     let inner = Capped::new(24, vec![(0, slow), (8, slow), (16, slow)]);
-    let (read, _) = read_capped(&inner, 24, Duration::from_millis(1000)).await;
+    // Only this runtime has the paused clock, so the pieces run on it.
+    let pieces = PieceSettings {
+        bytes: inner.cap,
+        attempts: 3,
+        total: Duration::from_millis(1000),
+    };
+    let handle = tokio::runtime::Handle::current();
+    let file = RuntimeDispatchFile::with_pieces(inner.clone(), handle, pieces);
+    let read = file.read_at_into(0, &mut [0; 24]).await;
     let kind = read.unwrap_err().kind();
     assert_eq!(kind, FileErrorKind::Io(std::io::ErrorKind::TimedOut));
     assert_eq!(inner.offsets(), [0, 8, 16]);
