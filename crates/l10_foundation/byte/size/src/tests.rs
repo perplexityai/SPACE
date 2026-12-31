@@ -39,3 +39,13 @@ fn role_sizes_support_policy_caps_without_global_maximum() {
     );
     assert_eq!(disk.ensure_at_most(DiskSize::gib(20).unwrap()), Ok(disk));
 }
+
+// THROWAWAY: makes CI fail on the archcheck rule `test_early_return`. Revert
+// before merge.
+#[test]
+fn throwaway_red_early_return() {
+    if std::env::var_os("SPACE_THROWAWAY_NEVER_SET").is_none() {
+        return;
+    }
+    assert_eq!(MemorySize::b(0), Err(SizeParseError::Zero));
+}
