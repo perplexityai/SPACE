@@ -14,6 +14,7 @@ workspace = true
 nix = { workspace = true, features = ["fs", "process", "resource", "signal"] }
 pplx-space-disk-merge = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
+pplx-space-must-finish = { path = "../../must/finish" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }

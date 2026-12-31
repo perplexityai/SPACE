@@ -16,3 +16,19 @@ pub use helper_process::{
     HelperProcess, MOST_MAPPINGS, MemoryLimit, RESERVE_BYTES, Room, STALL_LIMIT, confine_helper,
     end_helper, open_helper,
 };
+
+/// Throwaway: a timeout that drops a guarded stop, to show that the lint turns
+/// red. Revert it.
+#[allow(dead_code)]
+async fn throwaway_dropped_stop() {
+    use pplx_space_must_finish::{Guarded, Policy};
+
+    struct Loud;
+    impl Policy for Loud {
+        fn dropped_unfinished(&mut self) {}
+    }
+
+    let stop = Guarded::new(Loud, std::future::pending::<()>());
+    let limit = std::time::Duration::from_millis(20);
+    let _ = tokio::time::timeout(limit, stop).await;
+}
