@@ -31,9 +31,9 @@ pub(super) const DATA_START: u64 = HEADER_SIZE / ALIGNMENT;
 /// Writes into `target` the sealed layer that takes the place of a run of sealed layers, and
 /// gives the size of that file in bytes.
 ///
-/// `files_oldest_first` holds the file of each layer of the run: the oldest layer first and
-/// the newest last. A read of any block through the new layer gives what a read through the
-/// run gave. `target` is a new, empty file. `uuid`, `parent_uuid` and `user_tag` go into the
+/// `layers_oldest_first` holds each layer of the run with the proof of its seal (see
+/// [`SealProof`]): the oldest layer first and the newest last. A read of any block through
+/// the new layer gives what a read through the run gave. `target` is a new, empty file. `uuid`, `parent_uuid` and `user_tag` go into the
 /// header block and the trailer as they are: the function does not compare them with the ids
 /// of the run.
 ///
@@ -41,14 +41,14 @@ pub(super) const DATA_START: u64 = HEADER_SIZE / ALIGNMENT;
 /// as a sealed layer. It does not sync a directory and it renames nothing.
 ///
 /// Before the first write it refuses a `target` that holds bytes, a `user_tag` that is
-/// longer than its field, fewer than 2 files or more than
-/// [`MAX_RUN_LAYERS`](super::run::MAX_RUN_LAYERS), a file that is not a sealed layer, and
-/// layers whose virtual sizes are not one multiple of 512 bytes.
+/// longer than its field, fewer than 2 layers or more than
+/// [`MAX_RUN_LAYERS`](super::run::MAX_RUN_LAYERS), a layer that a read-only open would refuse
+/// for its proof, and layers whose virtual sizes are not all equal.
 ///
 /// After an error, or a call that was dropped, `target` is not a layer to use. A write of a
 /// dropped call can still run, so the caller removes the file and takes a new one.
 pub async fn write_merged_layer(
-    files_oldest_first: &[Arc<dyn VirtualFile>],
+    layers_oldest_first: &[SealedLayer],
     target: &Arc<dyn VirtualFile>,
     uuid: Uuid,
     parent_uuid: Option<Uuid>,
@@ -56,7 +56,7 @@ pub async fn write_merged_layer(
 ) -> Result<u64> {
     let no_hint = |_, _, _| {};
     write_merged_layer_ahead(
-        files_oldest_first,
+        layers_oldest_first,
         target,
         uuid,
         parent_uuid,
@@ -69,9 +69,9 @@ pub async fn write_merged_layer(
 
 /// [`write_merged_layer`], which can tell `will_read` what the copy of the data will read, as
 /// [`copy_pieces_ahead`](super::copy::copy_pieces_ahead) does with the window `ahead_bytes`; 0
-/// tells nothing. The place of a layer is its place in `files_oldest_first`.
+/// tells nothing. The place of a layer is its place in `layers_oldest_first`.
 pub async fn write_merged_layer_ahead(
-    files_oldest_first: &[Arc<dyn VirtualFile>],
+    layers_oldest_first: &[SealedLayer],
     target: &Arc<dyn VirtualFile>,
     uuid: Uuid,
     parent_uuid: Option<Uuid>,
@@ -85,7 +85,7 @@ pub async fn write_merged_layer_ahead(
         will_read,
     };
     write_merged_layer_in_flight(
-        files_oldest_first,
+        layers_oldest_first,
         target,
         uuid,
         parent_uuid,
@@ -99,7 +99,7 @@ pub async fn write_merged_layer_ahead(
 /// [`copy_pieces_in_flight`](super::copy::copy_pieces_in_flight). The file is the same with
 /// every count of reads.
 pub async fn write_merged_layer_in_flight(
-    files_oldest_first: &[Arc<dyn VirtualFile>],
+    layers_oldest_first: &[SealedLayer],
     target: &Arc<dyn VirtualFile>,
     uuid: Uuid,
     parent_uuid: Option<Uuid>,
@@ -114,7 +114,7 @@ pub async fn write_merged_layer_in_flight(
     // Before the data, so that a user tag that is too long leaves the file empty.
     let mut header = rw_header(0, RwLayout::LogStructured, uuid, parent_uuid, user_tag)?;
     let run = merge_run_data_in_flight(
-        files_oldest_first,
+        layers_oldest_first,
         target.as_ref(),
         DATA_START,
         DEFAULT_COPY_BUFFER_BYTES,

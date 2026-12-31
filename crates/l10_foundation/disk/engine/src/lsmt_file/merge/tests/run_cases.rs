@@ -6,14 +6,15 @@
 //! `write_cases`.
 
 use super::files::{MemFile, assert_send, block_on};
+use super::write_cases::layer_of;
 use crate::lsmt_file::backend::local::LocalFile;
-use crate::lsmt_file::error::{FileError, FileErrorKind};
+use crate::lsmt_file::error::{FileError, FileErrorKind, SealError};
 use crate::lsmt_file::helper::{rw_header, write_header_block};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::merge::run::{MAX_RUN_LAYERS, MergedRun, RunError, load_run, merge_run_data};
 use crate::lsmt_file::merge::write::write_merged_layer;
 use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
-use crate::lsmt_file::types::RwLayout;
+use crate::lsmt_file::types::{RwLayout, SealProof, SealedLayer};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::SegmentMapping;
 use rand::rngs::StdRng;
@@ -171,8 +172,23 @@ async fn read_through(merged: &MergedRun, file: &Arc<dyn VirtualFile>) -> Vec<u8
     disk
 }
 
-async fn merge_into(files: &[Arc<dyn VirtualFile>], target: &dyn VirtualFile) -> FileError {
-    merge_run_data(files, target, DATA_START, 4096, 0, &|_, _, _| {}, |_| {})
+/// Each file with the proof that its size and header give.
+async fn sealed(files: &[Arc<dyn VirtualFile>]) -> Vec<SealedLayer> {
+    let mut layers = Vec::with_capacity(files.len());
+    for file in files {
+        layers.push(layer_of(file.clone()).await);
+    }
+    layers
+}
+
+/// `file` with a proof of nothing, for a test in which no byte of it is read.
+fn unread(file: Arc<dyn VirtualFile>) -> SealedLayer {
+    let proof = SealProof::new(Uuid::now_v7(), 1).unwrap();
+    SealedLayer { file, proof }
+}
+
+async fn merge_into(layers: &[SealedLayer], target: &dyn VirtualFile) -> FileError {
+    merge_run_data(layers, target, DATA_START, 4096, 0, &|_, _, _| {}, |_| {})
         .await
         .unwrap_err()
 }
@@ -185,7 +201,7 @@ fn run_error(error: &FileError) -> RunError {
 async fn a_run_of_fewer_than_2_files_is_refused_without_a_read() {
     for count in [0, 1] {
         let mem: Vec<Arc<MemFile>> = (0..count).map(|_| Arc::new(MemFile::empty())).collect();
-        let files: Vec<Arc<dyn VirtualFile>> = mem.iter().map(|file| file.clone() as _).collect();
+        let files: Vec<SealedLayer> = mem.iter().map(|file| unread(file.clone())).collect();
         let target = MemFile::empty();
         let error = merge_into(&files, &target).await;
         assert_eq!(run_error(&error), RunError::TooFewLayers { count });
@@ -203,12 +219,12 @@ async fn a_run_of_254_files_loads_and_one_more_is_refused_without_a_read() {
     assert_eq!(MAX_RUN_LAYERS, 254);
     let layer: Arc<dyn VirtualFile> = Arc::new(MemFile::empty());
     write_layer(&layer, SECTORS, &[data(0, 1, 7)]).await;
-    let files = vec![layer; MAX_RUN_LAYERS];
+    let files = vec![layer_of(layer).await; MAX_RUN_LAYERS];
     let run = load_run(&files).await.unwrap();
     assert_eq!(run.layers.len(), MAX_RUN_LAYERS);
 
     let mem = Arc::new(MemFile::empty());
-    let files: Vec<Arc<dyn VirtualFile>> = vec![mem.clone(); 255];
+    let files = vec![unread(mem.clone()); 255];
     let target = MemFile::empty();
     let error = merge_into(&files, &target).await;
     assert_eq!(run_error(&error), RunError::TooManyLayers { count: 255 });
@@ -229,7 +245,7 @@ async fn layers_of_unequal_virtual_sizes_are_refused() {
     files.push(other);
 
     let target = MemFile::empty();
-    let error = merge_into(&files, &target).await;
+    let error = merge_into(&sealed(&files).await, &target).await;
     assert_eq!(
         run_error(&error),
         RunError::VirtualSizeMismatch {
@@ -248,7 +264,7 @@ async fn layers_of_unequal_virtual_sizes_are_refused() {
 #[tokio::test]
 async fn a_file_that_is_not_a_sealed_layer_is_refused_with_its_place() {
     let dir = tempfile::tempdir().unwrap();
-    let sealed = layers(&dir, &[vec![data(0, 2, 1)]]).await.remove(0);
+    let sealed_file = layers(&dir, &[vec![data(0, 2, 1)]]).await.remove(0);
 
     // A writable upper: a header block and no trailer.
     let upper = local(&dir.path().join("upper"));
@@ -263,15 +279,19 @@ async fn a_file_that_is_not_a_sealed_layer_is_refused_with_its_place() {
     write_header_block(&upper, &header).await.unwrap();
     let empty = local(&dir.path().join("empty"));
 
+    let size = SealError::FileSize {
+        sealed: 1,
+        found: 0,
+    };
     for (file, check) in [
         (
-            upper,
-            "trailer magic, trailer type, file type or sealedness doesn't match",
+            layer_of(upper).await,
+            "trailer magic, trailer type, file type or sealedness doesn't match".to_owned(),
         ),
-        (empty, "failed to read file header."),
+        (unread(empty), size.to_string()),
     ] {
         let target = MemFile::empty();
-        let error = merge_into(&[sealed.clone(), file], &target).await;
+        let error = merge_into(&[layer_of(sealed_file.clone()).await, file], &target).await;
         assert_eq!(error.to_string(), format!("layer 1 of the run: {check}"));
         assert_eq!(error.source().unwrap().to_string(), check);
         assert!(target.writes().is_empty());
@@ -290,7 +310,7 @@ async fn a_damaged_older_index_is_refused(
     let changes = vec![data(0, 2, 1), data(4, 2, 2), data(8, 2, 3)];
     let files = layers(&dir, &[changes.clone(), changes]).await;
     let sound: Arc<dyn VirtualFile> = Arc::new(MemFile::empty());
-    write_merged_layer(&files, &sound, Uuid::now_v7(), None, None)
+    write_merged_layer(&sealed(&files).await, &sound, Uuid::now_v7(), None, None)
         .await
         .unwrap();
 
@@ -308,7 +328,8 @@ async fn a_damaged_older_index_is_refused(
 
     let target = Arc::new(MemFile::empty());
     let output: Arc<dyn VirtualFile> = target.clone();
-    let result = write_merged_layer(&files, &output, Uuid::now_v7(), None, None).await;
+    let result =
+        write_merged_layer(&sealed(&files).await, &output, Uuid::now_v7(), None, None).await;
 
     let Err(error) = result else {
         panic!("the merge was not refused");
@@ -404,7 +425,7 @@ async fn a_cut_index_is_refused() {
 async fn the_load_gives_the_records_the_virtual_size_and_the_file_size_of_each_layer() {
     let dir = tempfile::tempdir().unwrap();
     let files = layers(&dir, &[vec![data(1, 3, 1), zero(10, 2)], vec![]]).await;
-    let run = load_run(&files).await.unwrap();
+    let run = load_run(&sealed(&files).await).await.unwrap();
     assert_eq!(run.virtual_size, SECTORS * 512);
     assert_eq!(
         run.layers[0].index.mappings(),
@@ -431,7 +452,7 @@ async fn a_read_through_the_merged_mappings_and_the_new_file_gives_what_the_run_
     let target = local(&dir.path().join("new"));
     let mut copied = Vec::new();
     let merged = assert_send(merge_run_data(
-        &files,
+        &sealed(&files).await,
         target.as_ref(),
         DATA_START,
         1024,
@@ -480,7 +501,7 @@ fn a_read_after_a_merge_of_random_layers_gives_what_the_run_gave() {
             let files = layers(&dir, &of).await;
             let target = local(&dir.path().join("new"));
             let merged = merge_run_data(
-                &files,
+                &sealed(&files).await,
                 target.as_ref(),
                 DATA_START,
                 1536,
@@ -505,7 +526,7 @@ async fn a_failed_write_of_the_new_file_keeps_the_kind_of_the_error_of_the_file(
     let path = dir.path().join("new");
     std::fs::write(&path, b"").unwrap();
     let target = LocalFile::open_ro(&path).unwrap();
-    let error = merge_into(&files, &target).await;
+    let error = merge_into(&sealed(&files).await, &target).await;
     assert_eq!(
         error.to_string(),
         "copy of the merge: write of piece 0 at byte 4096 of the new file"
@@ -522,7 +543,7 @@ async fn a_plan_that_is_refused_writes_nothing() {
     let files = layers(&dir, &[vec![data(0, 2, 1)], vec![data(2, 2, 2)]]).await;
     let target = MemFile::empty();
     let error = merge_run_data(
-        &files,
+        &sealed(&files).await,
         &target,
         NO_PHYSICAL_OFFSET,
         4096,
@@ -549,7 +570,7 @@ async fn records_past_the_virtual_size_are_not_merged() {
     let files = layers(&dir, &of).await;
     let target = local(&dir.path().join("new"));
     let merged = merge_run_data(
-        &files,
+        &sealed(&files).await,
         target.as_ref(),
         DATA_START,
         1024,
@@ -580,7 +601,7 @@ async fn layers_of_no_virtual_size_are_refused() {
     }
 
     let target = MemFile::empty();
-    let error = merge_into(&files, &target).await;
+    let error = merge_into(&sealed(&files).await, &target).await;
     assert_eq!(
         error.to_string(),
         "merge refused: the layers of the run have no virtual size"

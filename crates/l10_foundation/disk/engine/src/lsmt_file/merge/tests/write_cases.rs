@@ -6,7 +6,6 @@ use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::Result;
 use crate::lsmt_file::helper::{parse_uuid_field, rw_header, verify_ht};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::merge::run::RunError;
 use crate::lsmt_file::merge::write::{DATA_START, end_layer, write_merged_layer};
 use crate::lsmt_file::{
     self, LSMTFile, LSMTReadOnlyFile, RwLayout, SealProof, SealedLayer, open_file_rw,
@@ -14,7 +13,6 @@ use crate::lsmt_file::{
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::SegmentMapping;
-use std::error::Error as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,7 +27,7 @@ const PARENT: Uuid = Uuid::from_u128(0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0001);
 
 /// `file` with the proof that its size and header give. A caller of the library must not
 /// take a proof from the file under test (see `SealProof`); a test of the merge may.
-async fn layer_of(file: Arc<dyn VirtualFile>) -> SealedLayer {
+pub(super) async fn layer_of(file: Arc<dyn VirtualFile>) -> SealedLayer {
     let size = file.size().await.unwrap();
     let header = verify_ht(&file, false, size).await.unwrap();
     let uuid = parse_uuid_field(&header.uuid).unwrap();
@@ -41,13 +39,18 @@ async fn open_file_ro(file: Arc<dyn VirtualFile>) -> Result<LSMTReadOnlyFile> {
     lsmt_file::open_file_ro(layer_of(file).await).await
 }
 
-/// The open that compares no parent: the layers of these runs name none.
-async fn open_files_ro(files: &[Arc<dyn VirtualFile>]) -> Result<LSMTReadOnlyFile> {
+/// Each file with its proof, as [`layer_of`] gives it.
+async fn layers_of(files: &[Arc<dyn VirtualFile>]) -> Vec<SealedLayer> {
     let mut layers = Vec::with_capacity(files.len());
     for file in files {
         layers.push(layer_of(file.clone()).await);
     }
-    lsmt_file::open_files_ro_unchecked(&layers).await
+    layers
+}
+
+/// The open that compares no parent: the layers of these runs name none.
+async fn open_files_ro(files: &[Arc<dyn VirtualFile>]) -> Result<LSMTReadOnlyFile> {
+    lsmt_file::open_files_ro_unchecked(&layers_of(files).await).await
 }
 
 /// What one write file of a run holds before its seal, in sectors.
@@ -155,7 +158,7 @@ async fn merge_and_compare(virtual_size: u64, layers: &[Layer]) -> (TempDir, u64
     let files = run(&dir, virtual_size, layers).await;
     let target = local(&dir.path().join("merged"));
     let size = assert_send(write_merged_layer(
-        &files,
+        &layers_of(&files).await,
         &target,
         UUID,
         Some(PARENT),
@@ -263,7 +266,7 @@ async fn the_header_and_the_trailer_hold_the_ids_of_the_caller() {
     let files = run(&dir, 64 * 512, &[layer(&[(0, 1, 1)], &[]), layer(&[], &[])]).await;
     let target = local(&dir.path().join("merged"));
     let size = write_merged_layer(
-        &files,
+        &layers_of(&files).await,
         &target,
         UUID,
         Some(PARENT),
@@ -289,7 +292,7 @@ async fn the_header_and_the_trailer_hold_the_ids_of_the_caller() {
 async fn refused(files: &[Arc<dyn VirtualFile>], user_tag: Option<&[u8]>) -> String {
     let target = Arc::new(MemFile::empty());
     let as_file: Arc<dyn VirtualFile> = target.clone();
-    let error = write_merged_layer(files, &as_file, UUID, None, user_tag)
+    let error = write_merged_layer(&layers_of(files).await, &as_file, UUID, None, user_tag)
         .await
         .unwrap_err();
     assert!(target.writes().is_empty(), "{error}");
@@ -324,24 +327,26 @@ async fn a_run_that_cannot_be_merged_leaves_the_new_file_empty() {
 async fn a_virtual_size_that_is_no_multiple_of_512_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let files = run(&dir, 1024, &[layer(&[], &[]), layer(&[], &[])]).await;
-    // No write file is made with such a size, so it is set in the two trailers.
+    // No write file is made with such a size, so it is set in the headers and the trailers.
     for place in 0..2 {
         let path = dir.path().join(format!("layer{place}"));
         let mut bytes = std::fs::read(&path).unwrap();
         let at = bytes.len() - 4096;
-        let (mut trailer, _) = HeaderTrailer::read_from_prefix(&bytes[at..]).unwrap();
-        trailer.virtual_size = U64::new(1000);
-        bytes[at..at + size_of::<HeaderTrailer>()].copy_from_slice(trailer.as_bytes());
+        for at in [0, at] {
+            let (mut block, _) = HeaderTrailer::read_from_prefix(&bytes[at..]).unwrap();
+            block.virtual_size = U64::new(1000);
+            bytes[at..at + size_of::<HeaderTrailer>()].copy_from_slice(block.as_bytes());
+        }
         std::fs::write(&path, bytes).unwrap();
     }
     let target = Arc::new(MemFile::empty());
     let as_file: Arc<dyn VirtualFile> = target.clone();
-    let error = write_merged_layer(&files, &as_file, UUID, None, None)
+    let error = write_merged_layer(&layers_of(&files).await, &as_file, UUID, None, None)
         .await
         .unwrap_err();
     assert_eq!(
-        error.source().unwrap().downcast_ref::<RunError>(),
-        Some(&RunError::VirtualSizeNotSectors { size: 1000 })
+        error.to_string(),
+        "layer 0 of the run: the virtual size 1000 is not a multiple of 512 bytes"
     );
     assert!(target.writes().is_empty());
 }
@@ -352,7 +357,7 @@ async fn a_new_file_that_holds_bytes_is_refused_and_kept() {
     let files = run(&dir, 64 * 512, &[layer(&[], &[]), layer(&[], &[])]).await;
     let target = Arc::new(MemFile::new(vec![9; 10]));
     let as_file: Arc<dyn VirtualFile> = target.clone();
-    let error = write_merged_layer(&files, &as_file, UUID, None, None)
+    let error = write_merged_layer(&layers_of(&files).await, &as_file, UUID, None, None)
         .await
         .unwrap_err();
     assert_eq!(
@@ -369,13 +374,13 @@ async fn the_new_file_is_synced_and_a_failed_sync_is_an_error() {
 
     let target = Arc::new(MemFile::empty());
     let as_file: Arc<dyn VirtualFile> = target.clone();
-    write_merged_layer(&files, &as_file, UUID, None, None)
+    write_merged_layer(&layers_of(&files).await, &as_file, UUID, None, None)
         .await
         .unwrap();
     assert_eq!(target.writes_at_each_sync(), [target.writes().len()]);
 
     let target: Arc<dyn VirtualFile> = Arc::new(MemFile::empty().with_fault(Fault::SyncFails));
-    let error = write_merged_layer(&files, &target, UUID, None, None)
+    let error = write_merged_layer(&layers_of(&files).await, &target, UUID, None, None)
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "the test file fails this sync");
@@ -388,7 +393,7 @@ async fn a_file_that_does_not_open_after_the_write_is_an_error() {
     // The first read of the new file is that of the open after the sync, which fails.
     let fault = Fault::ReadFails { call: 0 };
     let target: Arc<dyn VirtualFile> = Arc::new(MemFile::empty().with_fault(fault));
-    let error = write_merged_layer(&files, &target, UUID, None, None)
+    let error = write_merged_layer(&layers_of(&files).await, &target, UUID, None, None)
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "the merged layer does not open");

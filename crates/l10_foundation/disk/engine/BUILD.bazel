@@ -185,6 +185,7 @@ space_rust_test(
         "src/lsmt_file/tests/port_seal_mends.rs",
         "src/lsmt_file/tests/port_seal_onto.rs",
         "src/lsmt_file/tests/port_seal_power.rs",
+        "src/lsmt_file/tests/merge_proof.rs",
         "src/lsmt_file/tests/port_seal_proof.rs",
         "src/lsmt_file/tests/port_seal_stream.rs",
         "src/lsmt_file/tests/port_sealed_index.rs",
