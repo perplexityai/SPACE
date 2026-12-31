@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn acknowledgement_binds_both_profiles_in_order() {
+    let normal = ConfinementProfile::default();
+    let maximum = ConfinementProfile {
+        execute: vec!["/bin/tool".into()],
+        ..Default::default()
+    };
+    let mut ack = ConfinementAck {
+        generation: 1,
+        service_generation: "guest".into(),
+        level: ConfinementLevel::Landlock as i32,
+        profile_digest: Vec::new(),
+    };
+    normal.verify_ack(None, Some(&ack), 1, "guest").unwrap();
+    normal
+        .verify_ack(Some(&maximum), Some(&ack), 1, "guest")
+        .unwrap_err();
+    ack.profile_digest = normal.profile_digest(None).unwrap();
+    normal.verify_ack(None, Some(&ack), 1, "guest").unwrap();
+    normal
+        .verify_ack(Some(&maximum), Some(&ack), 1, "guest")
+        .unwrap_err();
+    ack.profile_digest = normal.profile_digest(Some(&maximum)).unwrap();
+    normal
+        .verify_ack(Some(&maximum), Some(&ack), 1, "guest")
+        .unwrap();
+    maximum
+        .verify_ack(Some(&normal), Some(&ack), 1, "guest")
+        .unwrap_err();
+    normal
+        .verify_ack(Some(&normal), Some(&ack), 1, "guest")
+        .unwrap_err();
+    normal.verify_ack(None, Some(&ack), 1, "guest").unwrap_err();
+}
+
+#[test]
 fn executable_roots_share_the_profile_budget() {
     let mut profile = ConfinementProfile {
         read_only: vec!["/usr".into()],

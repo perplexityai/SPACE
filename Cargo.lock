@@ -10455,6 +10455,7 @@ dependencies = [
  "prost",
  "prost-types",
  "semver",
+ "sha2 0.11.0",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

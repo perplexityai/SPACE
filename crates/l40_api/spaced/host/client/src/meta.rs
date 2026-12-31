@@ -81,17 +81,20 @@ impl SpacedHostClient {
     ) -> Result<proto::ConfigureGuestResponse, tonic::Status> {
         // Wake can replay an upgrade and restore in one future. Keep the
         // profile-bearing RPC out of that stack even for access-only calls.
-        Box::pin(self.apply_guest(privilege_elevation, ssh, generation, None)).await
+        Box::pin(self.apply_guest(privilege_elevation, ssh, generation, None, None)).await
     }
 
-    /// Configure a fresh managed guest. No missing or weaker acknowledgement
-    /// can authorize a subsequent launch, including through legacy hosts.
+    /// Require evidence of the installed profiles before admitting work.
     pub async fn configure_confined_guest(
         &self,
         profile: proto::ConfinementProfile,
+        maximum: Option<proto::ConfinementProfile>,
         generation: u64,
     ) -> Result<proto::ConfinementAck, tonic::Status> {
         profile.validate()?;
+        if let Some(maximum) = &maximum {
+            maximum.validate()?;
+        }
         if generation == 0 {
             return Err(tonic::Status::invalid_argument(
                 "confinement generation is required",
@@ -103,6 +106,7 @@ impl SpacedHostClient {
                 None,
                 generation,
                 Some(profile.clone()),
+                maximum.clone(),
             )
             .await?;
         if response.applied_generation != generation {
@@ -111,6 +115,7 @@ impl SpacedHostClient {
             ));
         }
         profile.verify_ack(
+            maximum.as_ref(),
             response.confinement.as_ref(),
             generation,
             &response.service_generation,
@@ -126,6 +131,7 @@ impl SpacedHostClient {
         ssh: Option<proto::SshAccessConfig>,
         generation: u64,
         confinement: Option<proto::ConfinementProfile>,
+        maximum_confinement: Option<proto::ConfinementProfile>,
     ) -> Result<proto::ConfigureGuestResponse, tonic::Status> {
         let proto_elevation = match privilege_elevation {
             pplx_space_guest_config::PrivilegeElevation::Disabled => {
@@ -138,11 +144,13 @@ impl SpacedHostClient {
         self.call_meta_once("configure_guest", |mut client| {
             let ssh = ssh.clone();
             let confinement = confinement.clone();
+            let maximum_confinement = maximum_confinement.clone();
             async move {
                 client
                     .configure_guest(proto::ConfigureGuestRequest {
                         config: Some(proto::GuestConfig {
                             confinement,
+                            maximum_confinement,
                             access: Some(proto::GuestAccessConfig {
                                 privilege_elevation: proto_elevation,
                                 ssh,

@@ -7,7 +7,7 @@ use crate::protocol::*;
 #[derive(Default)]
 pub(super) struct ConfigFence {
     access_generation: u64,
-    managed: Option<(u64, proto::ConfinementProfile)>,
+    managed: Option<(u64, Vec<u8>)>,
 }
 
 impl ConfigFence {
@@ -16,7 +16,7 @@ impl ConfigFence {
         grants: &'a ssh_grant::Grants,
         generation: u64,
         ssh: Option<&proto::SshAccessConfig>,
-        profile: Option<&proto::ConfinementProfile>,
+        profile: Option<&[u8]>,
     ) -> Result<Option<ssh_grant::Update<'a>>, Status> {
         if let Some(profile) = profile {
             if grants.admit().is_ok() {
@@ -151,8 +151,17 @@ impl Meta for SpacedHostService {
             .ok_or_else(|| Status::invalid_argument("guest config access section is required"))?;
         use pplx_space_spaced_guest_protocol::proto::platform::GuestSetting;
         let confinement = config.confinement;
-        let required = if let Some(profile) = &confinement {
-            profile.validate()?;
+        let maximum = config.maximum_confinement;
+        if maximum.is_some() && confinement.is_none() {
+            return Err(Status::invalid_argument(
+                "maximum requires a normal profile",
+            ));
+        }
+        let digest = confinement
+            .as_ref()
+            .map(|p| p.profile_digest(maximum.as_ref()))
+            .transpose()?;
+        let required = if digest.is_some() {
             if request.generation == 0
                 || access.privilege_elevation != proto::PrivilegeElevation::Disabled as i32
                 || access
@@ -174,7 +183,7 @@ impl Meta for SpacedHostService {
             &self.inner.ssh_grant,
             request.generation,
             access.ssh.as_ref(),
-            confinement.as_ref(),
+            digest.as_deref(),
         )?;
         let refused = update.as_ref().and_then(|update| update.refused()).cloned();
         let ssh = access.ssh.map(|ssh| {
@@ -199,11 +208,13 @@ impl Meta for SpacedHostService {
                 |mut client| {
                     let ssh = ssh.clone();
                     let confinement = confinement.clone();
+                    let maximum_confinement = maximum.clone();
                     async move {
                         client
                             .configure_guest(BridgeGuestConfigureGuestRequest {
                                 config: Some(BridgeGuestConfig {
                                     confinement,
+                                    maximum_confinement,
                                     access: Some(BridgeGuestAccessConfig {
                                         privilege_elevation,
                                         ssh,
@@ -221,11 +232,12 @@ impl Meta for SpacedHostService {
         }
         if let Some(profile) = confinement {
             profile.verify_ack(
+                maximum.as_ref(),
                 response.confinement.as_ref(),
                 generation,
                 &response.service_generation,
             )?;
-            fence.managed = Some((generation, profile));
+            fence.managed = digest.map(|digest| (generation, digest));
         }
         if let Some(refused) = refused {
             return Err(refused);
@@ -487,7 +499,9 @@ fn profile_retries_neither_revoke_ssh_nor_compete_with_access_generations() {
         user_ca_public_key: "configured".into(),
         ..Default::default()
     };
-    let profile = proto::ConfinementProfile::default();
+    let profile = proto::ConfinementProfile::default()
+        .profile_digest(None)
+        .unwrap();
     fence
         .begin(&grants, 1, Some(&ssh), None)
         .unwrap()
@@ -503,6 +517,8 @@ fn profile_retries_neither_revoke_ssh_nor_compete_with_access_generations() {
     fence.begin(&grants, 9, None, None).unwrap();
     fence.begin(&grants, 7, None, Some(&profile)).unwrap();
     fence.managed = Some((7, profile.clone()));
+    assert!(matches!(fence.begin(&grants, 7, None, Some(&[1; 32])),
+        Err(status) if status.code() == tonic::Code::FailedPrecondition));
     assert!(fence.begin(&grants, 8, None, None).is_err());
     assert!(fence.begin(&grants, 8, None, Some(&profile)).is_err());
 }

@@ -49,22 +49,21 @@ fn merge_guest_config_layers(
     sandbox_override: Option<&GuestConfigV1>,
 ) -> GuestConfigV1 {
     if let Some(config) = sandbox_override.filter(|c| c.has_confinement()) {
-        // A legacy row may still have active grants. Close both independently
-        // of whether this version can deliver the profile.
+        // Close both access paths even if the profile cannot be delivered.
         let mut projected = GuestConfigV1 {
             access: Some(GuestAccessConfigV1 {
                 privilege_elevation: Some(PrivilegeElevation::Disabled),
                 ssh: Some(pplx_space_guest_config::SshAccessPolicy::disabled().into()),
                 ..Default::default()
             }),
-            confinement: config
-                .confinement
-                .as_ref()
-                .filter(|p| p.is_valid())
-                .cloned(),
             ..Default::default()
         };
-        if projected.confinement.is_none() {
+        if config.valid_confinement() {
+            projected.confinement.clone_from(&config.confinement);
+            projected
+                .maximum_confinement
+                .clone_from(&config.maximum_confinement);
+        } else {
             projected
                 .extra
                 .insert(GuestConfigV1::UNREADABLE_CONFINEMENT.into(), true.into());
@@ -299,18 +298,34 @@ mod tests {
 
     #[test]
     fn only_the_sandbox_can_supply_a_confinement_profile() {
-        let config = GuestConfigV1 {
-            confinement: Some(pplx_space_guest_config::SandboxConfinement {
-                execute: vec!["/usr/bin/tool".into()],
-                ..Default::default()
-            }),
+        use pplx_space_guest_config::registry::ConfinementLevel::ProcessTree;
+        let normal = pplx_space_guest_config::SandboxConfinement {
+            minimum_level: ProcessTree,
+            execute: vec!["/usr/bin/tool".into()],
             ..Default::default()
         };
-        let template = row_with_guest_config(Some(config.clone()), None, 0);
-        assert!(template.guest_config.is_none());
-        let row = row_with_guest_config(None, Some(config.clone()), 3);
-        assert_eq!(row.guest_config.unwrap().confinement, config.confinement);
-        assert_eq!(row.guest_config_generation, 3);
+        let mut ceiling = normal.clone();
+        ceiling.execute.push("/usr/bin/export".into());
+        let rpc = pplx_space_guest_config::SandboxConfinement {
+            minimum_level: Default::default(),
+            ..normal.clone()
+        };
+        for (profile, maximum_confinement) in
+            [(rpc, None), (normal.clone(), None), (normal, Some(ceiling))]
+        {
+            let config = GuestConfigV1 {
+                confinement: Some(profile),
+                maximum_confinement,
+                ..Default::default()
+            };
+            let template = row_with_guest_config(Some(config.clone()), None, 0);
+            assert!(template.guest_config.is_none());
+            let row = row_with_guest_config(None, Some(config.clone()), 3);
+            let projected = row.guest_config.unwrap();
+            assert_eq!(projected.confinement, config.confinement);
+            assert_eq!(projected.maximum_confinement, config.maximum_confinement);
+            assert_eq!(row.guest_config_generation, 3);
+        }
     }
 
     #[test]

@@ -124,7 +124,7 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
             ..Default::default()
         });
         let strict = client
-            .configure_confined_guest(ConfinementProfile::default(), 7)
+            .configure_confined_guest(ConfinementProfile::default(), None, 7)
             .await
             .unwrap_err();
         assert_eq!(strict.code(), tonic::Code::FailedPrecondition);
@@ -135,13 +135,13 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
                 ..Default::default()
             };
             let ack = client
-                .configure_confined_guest(profile.clone(), 7)
+                .configure_confined_guest(profile.clone(), None, 7)
                 .await
                 .unwrap();
             for (change, generation) in [(profile.clone(), 8), (limits.clone().unwrap(), 7)] {
                 assert_eq!(
                     client
-                        .configure_confined_guest(change, generation)
+                        .configure_confined_guest(change, None, generation)
                         .await
                         .unwrap_err()
                         .code(),
@@ -149,7 +149,10 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
                 );
             }
             assert_eq!(
-                client.configure_confined_guest(profile, 7).await.unwrap(),
+                client
+                    .configure_confined_guest(profile, None, 7)
+                    .await
+                    .unwrap(),
                 ack
             );
             ack

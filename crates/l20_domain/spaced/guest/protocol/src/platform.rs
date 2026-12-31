@@ -19,9 +19,27 @@ impl ConfinementProfile {
         Ok(())
     }
 
-    /// Check at both forwarding boundaries: an old peer can ignore a field.
+    pub fn profile_digest(&self, maximum: Option<&Self>) -> Result<Vec<u8>, Status> {
+        use prost::Message;
+        use sha2::{Digest, Sha256};
+
+        if maximum.is_some_and(|m| self.allow_rpc_only || m.allow_rpc_only) {
+            return Err(Status::invalid_argument("split profiles require Landlock"));
+        }
+        let mut digest = Sha256::new();
+        for profile in std::iter::once(self).chain(maximum) {
+            profile.validate()?;
+            let bytes = profile.encode_to_vec();
+            digest.update((bytes.len() as u64).to_be_bytes());
+            digest.update(bytes);
+        }
+        Ok(digest.finalize().to_vec())
+    }
+
+    /// Check the policy actually installed by this guest instance.
     pub fn verify_ack(
         &self,
+        maximum: Option<&Self>,
         ack: Option<&ConfinementAck>,
         generation: u64,
         service: &str,
@@ -32,6 +50,8 @@ impl ConfinementProfile {
             || service.is_empty()
             || ack.generation != generation
             || ack.service_generation != service
+            || ((maximum.is_some() || !ack.profile_digest.is_empty())
+                && ack.profile_digest != self.profile_digest(maximum)?)
             || !(ack.level() == ConfinementLevel::Landlock
                 || self.allow_rpc_only && ack.level() == ConfinementLevel::RpcOnly)
         {

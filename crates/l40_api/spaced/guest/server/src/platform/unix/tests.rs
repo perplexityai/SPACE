@@ -43,6 +43,7 @@ async fn managed_guest_publishes_only_after_access_settings_succeed() {
                         ssh: None,
                     }),
                     confinement,
+                    maximum_confinement: None,
                 }),
                 generation,
             }),
