@@ -66,7 +66,9 @@ knownEgress:
 # for a truncated answer), in the given order. Each server gets an equal part
 # of the 4 s attempt across all stages (UDP, TCP connect, and TCP answer
 # together). An answer, NXDOMAIN and REFUSED included, is final, so list only
-# servers that know the same zones; a SERVFAIL goes to the next server. Each
+# servers that know the same zones; a SERVFAIL goes to the next server, so all
+# listed servers must also share the same validation and filtering policy (such
+# as DNSSEC validation). Each
 # sandbox sends at most 128 queries each second, UDP and TCP together; a query
 # over that rate gets SERVFAIL. Guests
 # can not send to these servers on port 53 directly, whatever their policy;
