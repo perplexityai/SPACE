@@ -527,13 +527,11 @@ impl KubernetesSubstrate {
             claim,
             claim_lifecycle,
             source,
-            caller,
-            None,
+            (caller, None),
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn redrive_unschedulable_restore_cross_node_with_absence(
         &self,
         path: crate::metrics::sandbox::restore::RedrivePath,
@@ -541,8 +539,10 @@ impl KubernetesSubstrate {
         claim: &SandboxExecutionClaim,
         claim_lifecycle: SandboxLifecycle,
         (caller_source_node, predecessor_uid, suspend_restore_storage_uri): RedriveSource<'_>,
-        (restore_lease_token, client_id, runtime_upgrade): RedriveCaller<'_>,
-        upgrade_absent: Option<&mut bool>,
+        ((restore_lease_token, client_id, runtime_upgrade), upgrade_absent): (
+            RedriveCaller<'_>,
+            Option<&mut bool>,
+        ),
     ) -> Result<RedriveOutcome, SubstrateError> {
         let mut metric = RedriveMetricGuard {
             path,
@@ -919,6 +919,7 @@ impl KubernetesSubstrate {
         // all**; if a successor appears before our POST, the 409 step-aside
         // below retains it.
         let deleted_uid = live_identity.as_ref().map(|(u, _)| u.clone());
+        let mut predecessor_deleted_by_this_call = false;
         if let Some(mut delete_identity) = live_identity {
             let mut precondition_retries = 0usize;
             loop {
@@ -930,7 +931,11 @@ impl KubernetesSubstrate {
                     .delete_sandbox_pod_for_redrive(pod_name, &uid, &resource_version)
                     .await
                 {
-                    Ok(K8sBlockingDeleteOutcome::Deleted | K8sBlockingDeleteOutcome::NotFound) => {
+                    Ok(K8sBlockingDeleteOutcome::Deleted) => {
+                        predecessor_deleted_by_this_call = true;
+                        break;
+                    }
+                    Ok(K8sBlockingDeleteOutcome::NotFound) => {
                         break;
                     }
                     Ok(K8sBlockingDeleteOutcome::PreconditionFailed) => {
@@ -1389,7 +1394,11 @@ impl KubernetesSubstrate {
                         ))
                         .await
                     {
-                        Ok(true) if !post_attempted => {
+                        Ok(true)
+                            if claim.created
+                                && predecessor_deleted_by_this_call
+                                && !post_attempted =>
+                        {
                             if let Some(absent) = upgrade_absent {
                                 *absent = true;
                             }

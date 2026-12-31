@@ -1486,6 +1486,192 @@ async fn a_label_loss_redrive_with_runtime_upgrade_clears_upgrade_witness() -> R
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum UnprovenAbsenceCase {
+    PredecessorDisappearsOnDelete404,
+    PredecessorDisappearsOnGet404,
+    RetryTakeover,
+}
+
+/// When the predecessor disappears before redrive (`GET 404` or `DELETE 404`)
+/// or on a `Retry` takeover (`!claim.created`), `ensure_pod_exists` must
+/// preserve `UpgradePod::MayRun` instead of clearing it to `UpgradePod::Absent`.
+#[rstest::rstest]
+#[case::delete_404(UnprovenAbsenceCase::PredecessorDisappearsOnDelete404)]
+#[case::get_404(UnprovenAbsenceCase::PredecessorDisappearsOnGet404)]
+#[case::retry_takeover(UnprovenAbsenceCase::RetryTakeover)]
+#[tokio::test(flavor = "current_thread")]
+async fn redrive_with_runtime_upgrade_preserves_may_run_when_absence_is_unproven(
+    #[case] case: UnprovenAbsenceCase,
+) -> Result<(), BoxError> {
+    use crate::pod_ops::{PodMaterializationOwnership, UpgradePod};
+    use crate::test_fixtures as kube_script;
+    use axum::http::{Method, StatusCode};
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let (sandbox_id, mut substrate, _) =
+        suspended_forward_rules_sandbox(&db.pool, Vec::new()).await?;
+    let source = pplx_space_accounts::NodeId::new();
+    kube_script::register_test_k8s_node(&db.pool, source, "source", "10.0.0.10", "ready").await?;
+    let token = uuid::Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE sandboxes \
+         SET lifecycle = 'restoring', \
+             active_node_id = $2, \
+             restore_lease_token = $3, \
+             restore_lease_expires_at = NOW() + INTERVAL '5 minutes' \
+         WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(source)
+    .bind(token)
+    .execute(&db.pool)
+    .await?;
+
+    let initial_nodes = match case {
+        UnprovenAbsenceCase::RetryTakeover => vec![(*node("source", false, 8)).clone()],
+        UnprovenAbsenceCase::PredecessorDisappearsOnDelete404
+        | UnprovenAbsenceCase::PredecessorDisappearsOnGet404 => {
+            vec![(*node("source", true, 8)).clone()]
+        }
+    };
+    let (caches, pod_store, set_nodes, set_pods) = changing_node_and_pod_cache(initial_nodes);
+    substrate.k8s.caches = caches;
+    substrate.pod_store = pod_store;
+
+    let preseeded_pod: Option<(String, serde_json::Value)> = match case {
+        UnprovenAbsenceCase::RetryTakeover => {
+            let claim = substrate
+                .store
+                .ensure_active_execution_claim_for_lifecycle(
+                    sandbox_id,
+                    SandboxLifecycle::Restoring,
+                    Some(token),
+                    Some((
+                        SandboxActivationAttemptId::new(),
+                        SandboxTransitionTargetState::Started,
+                    )),
+                    None,
+                    None,
+                )
+                .await?;
+            let mut pod_json = predecessor_pod_json(&claim.row.pod_name, "source");
+            pod_json["metadata"]["annotations"] = serde_json::json!({
+                pplx_space_sandbox_pod::SANDBOX_ID_ANNOTATION: sandbox_id.to_string(),
+                pplx_space_sandbox_pod::SANDBOX_EXECUTION_GENERATION_ANNOTATION: claim.row.generation.to_string(),
+            });
+            let pod: k8s_openapi::api::core::v1::Pod =
+                serde_json::from_value(pod_json.clone()).expect("valid pod json");
+            set_pods(vec![crate::sandbox_pod_view::SandboxPodView::from(pod)]);
+            Some((claim.row.pod_name, pod_json))
+        }
+        UnprovenAbsenceCase::PredecessorDisappearsOnDelete404
+        | UnprovenAbsenceCase::PredecessorDisappearsOnGet404 => None,
+    };
+
+    let lose_label = Arc::new(set_nodes);
+    let publish_pods = Arc::new(set_pods);
+    let live = Arc::new(Mutex::new(preseeded_pod));
+    let live_pod = Arc::clone(&live);
+    let (client, log) = kube_script::scripted_kube_client(move |request| {
+        let mut live = live_pod.lock().unwrap();
+        match request.method {
+            Method::POST => {
+                let name = request
+                    .body
+                    .as_ref()
+                    .and_then(|body| body.pointer("/metadata/name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                lose_label(vec![(*node("source", false, 8)).clone()]);
+                let pod_json = predecessor_pod_json(&name, "source");
+                let pod: k8s_openapi::api::core::v1::Pod =
+                    serde_json::from_value(pod_json.clone()).expect("valid pod json");
+                publish_pods(vec![crate::sandbox_pod_view::SandboxPodView::from(pod)]);
+                *live = Some((name, pod_json.clone()));
+                kube_script::KubeReply::Json(StatusCode::OK, pod_json)
+            }
+            Method::DELETE => {
+                *live = None;
+                publish_pods(Vec::new());
+                match case {
+                    UnprovenAbsenceCase::PredecessorDisappearsOnDelete404 => {
+                        kube_script::kube_status(StatusCode::NOT_FOUND, "NotFound")
+                    }
+                    UnprovenAbsenceCase::PredecessorDisappearsOnGet404
+                    | UnprovenAbsenceCase::RetryTakeover => {
+                        kube_script::kube_status(StatusCode::OK, "Success")
+                    }
+                }
+            }
+            _ => match case {
+                UnprovenAbsenceCase::PredecessorDisappearsOnGet404 => {
+                    kube_script::kube_status(StatusCode::NOT_FOUND, "NotFound")
+                }
+                UnprovenAbsenceCase::PredecessorDisappearsOnDelete404
+                | UnprovenAbsenceCase::RetryTakeover => match live.as_ref() {
+                    Some((name, pod_json)) if request.path.ends_with(name.as_str()) => {
+                        kube_script::KubeReply::Json(StatusCode::OK, pod_json.clone())
+                    }
+                    _ => kube_script::kube_status(StatusCode::NOT_FOUND, "NotFound"),
+                },
+            },
+        }
+    });
+    substrate.k8s.client = client;
+    substrate
+        .k8s
+        .sandbox_pod_config
+        .restore_source_node_hard_pin = true;
+
+    let sandbox = fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox must be visible")?;
+    let upgrade = crate::pod_runtime_upgrade::PodUpgrade {
+        operation_id: uuid::Uuid::now_v7(),
+        target: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            .parse()?,
+        authorization_id: "test-auth".to_string(),
+        authorization_reason: "test".to_string(),
+        memory_loss: false,
+        target_state: pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState::Started,
+        checkpoint_local_artifact_id: None,
+    };
+    let ownership =
+        PodMaterializationOwnership::new(None, Some(token), None).upgrading_runtime(Some(upgrade));
+
+    let err = substrate
+        .ensure_pod_exists(&sandbox, None, Some("source"), Some(URI), ownership)
+        .await
+        .expect_err("redrive must fail placement without a labeled node");
+
+    assert!(is_placement_refusal(&err.error), "{:?}", err.error);
+    assert_eq!(
+        err.upgrade_pod,
+        UpgradePod::MayRun,
+        "unproven absence or Retry takeover must preserve UpgradePod::MayRun"
+    );
+    let expected_posts = match case {
+        UnprovenAbsenceCase::RetryTakeover => 0,
+        UnprovenAbsenceCase::PredecessorDisappearsOnDelete404
+        | UnprovenAbsenceCase::PredecessorDisappearsOnGet404 => 1,
+    };
+    assert_eq!(
+        kube_script::requests_matching(&log, &Method::POST).len(),
+        expected_posts,
+        "no successor Pod should be posted"
+    );
+    assert!(
+        execution_rows(&db.pool, sandbox_id)
+            .await?
+            .iter()
+            .all(|row| !row.active),
+        "execution claim was retired"
+    );
+    Ok(())
+}
+
 /// On a placement refusal for an existing execution, fallback adoption must
 /// reject a same-name replacement Pod whose UID does not match the execution
 /// row's recorded `pod_uid`.

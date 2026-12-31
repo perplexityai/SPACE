@@ -1304,7 +1304,6 @@ impl KubernetesSubstrate {
                         pod_client.as_ref(),
                         runtime_upgrade.as_ref(),
                     );
-                    let mut redrive_upgrade_absent = false;
                     let redriven =
                         Box::pin(self.redrive_unschedulable_restore_cross_node_with_absence(
                             crate::metrics::sandbox::restore::RedrivePath::Retry,
@@ -1312,8 +1311,7 @@ impl KubernetesSubstrate {
                             &claim,
                             claim_lifecycle,
                             src,
-                            who,
-                            Some(&mut redrive_upgrade_absent),
+                            (who, None),
                         ))
                         .await;
                     // A failed re-drive may have left its successor pod
@@ -1324,9 +1322,6 @@ impl KubernetesSubstrate {
                     let redriven = match redriven {
                         Ok(outcome) => outcome,
                         Err(error) => {
-                            if redrive_upgrade_absent && !runtime_upgrade_kept {
-                                witness.state = UpgradePod::Absent;
-                            }
                             keep_live(live);
                             return Err(error);
                         }
@@ -2147,17 +2142,21 @@ impl KubernetesSubstrate {
         {
             if !claim.created {
                 if suspend_restore_source_node.is_some() || suspend_restore_storage_uri.is_some() {
-                    self.sweep_lingering_prior_generation_pods(sandbox.id, claim.row.generation)
-                        .await?;
-                }
-                if let Some(existing) = self
-                    .reusable_execution_pod(
-                        &sandbox,
-                        &claim,
-                        suspend_restore_storage_uri,
-                        (runtime_upgrade.as_ref(), runtime_upgrade_kept),
+                    Box::pin(
+                        self.sweep_lingering_prior_generation_pods(
+                            sandbox.id,
+                            claim.row.generation,
+                        ),
                     )
-                    .await?
+                    .await?;
+                }
+                if let Some(existing) = Box::pin(self.reusable_execution_pod(
+                    &sandbox,
+                    &claim,
+                    suspend_restore_storage_uri,
+                    (runtime_upgrade.as_ref(), runtime_upgrade_kept),
+                ))
+                .await?
                 {
                     let mut live = live;
                     mark_pod_materialization();
@@ -2169,13 +2168,13 @@ impl KubernetesSubstrate {
                         } else {
                             UpgradePod::Absent
                         };
-                    self.hydrate_execution_pod(
+                    Box::pin(self.hydrate_execution_pod(
                         sandbox.id,
                         &claim,
                         restore_lease_token,
                         runtime_upgrade.as_ref(),
                         &existing,
-                    )
+                    ))
                     .await?;
                     return Ok(());
                 }
@@ -2646,14 +2645,13 @@ impl KubernetesSubstrate {
                             &claim,
                             claim_lifecycle,
                             src,
-                            who,
-                            Some(&mut redrive_upgrade_absent),
+                            (who, Some(&mut redrive_upgrade_absent)),
                         ))
                         .await;
                     let redrive_outcome = match redrive_outcome {
                         Ok(outcome) => outcome,
                         Err(error) => {
-                            if redrive_upgrade_absent && !runtime_upgrade_kept {
+                            if redrive_upgrade_absent && claim.created && !runtime_upgrade_kept {
                                 witness.state = UpgradePod::Absent;
                             }
                             return Err(error);
