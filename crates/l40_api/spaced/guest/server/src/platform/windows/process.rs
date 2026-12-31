@@ -461,6 +461,13 @@ impl Processes {
 }
 #[tonic::async_trait]
 impl process_server::Process for Processes {
+    async fn close_dispatch(
+        &self,
+        _request: Request<ProcessDispatch>,
+    ) -> Result<tonic::Response<DispatchClosure>, Status> {
+        Err(super::unsupported("Windows dispatch is not qualified"))
+    }
+
     type StartStream = Stream;
     type ConnectProcessStream = Stream;
     type ListProcessesStream =
@@ -711,6 +718,9 @@ impl process_server::Process for Processes {
     ) -> Result<Response<Stream>, Status> {
         let _admission = self.admission.admit()?;
         let r = r.into_inner();
+        if r.dispatch_id.is_some() {
+            return Err(super::unsupported("Windows dispatch is not qualified"));
+        }
         validate_optional_duration("timeout", r.timeout)?;
         Ok(Response::new(super::execution::retain_stream(
             self.get(&r.process_id)?
@@ -725,6 +735,9 @@ impl process_server::Process for Processes {
     ) -> Result<Response<Self::ListProcessesStream>, Status> {
         let _admission = self.admission.admit()?;
         let r = r.into_inner();
+        if r.dispatch_id.is_some() {
+            return Err(super::unsupported("Windows dispatch is not qualified"));
+        }
         let records = self
             .records
             .lock()

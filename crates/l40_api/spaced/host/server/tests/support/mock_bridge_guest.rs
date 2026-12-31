@@ -387,6 +387,16 @@ impl Filesystem for MockBridgeGuest {
 
 #[tonic::async_trait]
 impl Process for MockBridgeGuest {
+    async fn close_dispatch(
+        &self,
+        _request: Request<pplx_space_spaced_guest_protocol::proto::operations::ProcessDispatch>,
+    ) -> Result<
+        tonic::Response<pplx_space_spaced_guest_protocol::proto::operations::DispatchClosure>,
+        Status,
+    > {
+        Err(Status::unimplemented("unused"))
+    }
+
     type StartStream =
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
     type ConnectProcessStream =
@@ -472,7 +482,10 @@ impl Process for MockBridgeGuest {
         &self,
         request: Request<ConnectProcessRequest>,
     ) -> Result<Response<Self::ConnectProcessStream>, Status> {
-        assert_eq!(request.into_inner().process_id, "proc-1");
+        let request = request.into_inner();
+        assert_eq!(request.process_id, "proc-1");
+        assert_eq!(request.output_cursor, Some(7));
+        assert!(request.resume_from_oldest_retained);
         let events = vec![Ok(ProcessEvent {
             process_id: "proc-1".into(),
             pid: Some(123),

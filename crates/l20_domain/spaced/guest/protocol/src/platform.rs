@@ -4,6 +4,39 @@ use tonic::Status;
 
 use crate::proto::operations::{ConfinementAck, ConfinementLevel, ConfinementProfile};
 
+impl crate::proto::operations::StartRequest {
+    /// A spent dispatch cannot be interpreted as an ordinary start, even if
+    /// a forwarding layer accidentally strips confinement.
+    pub fn dispatch(&self) -> Result<Option<&crate::proto::operations::ProcessDispatch>, Status> {
+        let Some(policy) = &self.confinement else {
+            return Ok(None);
+        };
+        let Some(dispatch) = &policy.dispatch else {
+            return Ok(None);
+        };
+        if policy.limits.is_some()
+            || policy.expected.is_none()
+            || !self.command.is_empty()
+            || self.cwd.is_some()
+            || !self.env.is_empty()
+            || self.user.is_some()
+            || self.timeout.is_some()
+            || self.background
+            || self.idempotency_key.is_some()
+            || self.tag.is_some()
+            || self.stdin
+            || self.pty.is_some()
+            || self.clean_env
+            || self.process_id.is_some()
+        {
+            return Err(Status::invalid_argument(
+                "dispatch cannot carry ordinary start options",
+            ));
+        }
+        Ok(Some(dispatch))
+    }
+}
+
 impl ConfinementProfile {
     pub fn validate(&self) -> Result<(), Status> {
         use prost::Message;

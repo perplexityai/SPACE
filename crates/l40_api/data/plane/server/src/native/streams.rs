@@ -558,6 +558,7 @@ pub(crate) async fn connect_process_stream(
         SpacedConnectProcessRequest {
             sandbox_id: sandbox_id.to_string(),
             operation: Some(ConnectProcessRequest {
+                dispatch_id: None,
                 process_id: process_id.to_string(),
                 timeout: None,
                 output_cursor,

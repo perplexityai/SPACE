@@ -180,7 +180,10 @@ impl ExecutionService {
         &self,
         request: &mut Request<StartRequest>,
     ) -> Result<Option<LaunchPolicy>, Status> {
-        let native = request.extensions_mut().remove::<LaunchPolicy>();
+        let native = request
+            .extensions_mut()
+            .remove::<LaunchLimits>()
+            .map(LaunchPolicy::Prepared);
         let Some(policy) = request.get_mut().confinement.take() else {
             return Ok(native);
         };
@@ -189,6 +192,38 @@ impl ExecutionService {
             .ok_or_else(|| Status::failed_precondition("no applied sandbox profile"))?;
         if policy.expected.as_ref() != Some(&ack) {
             return Err(Status::failed_precondition("sandbox confinement changed"));
+        }
+        if let Some(dispatch) = policy.dispatch {
+            if dispatch.daemon_id != ack.service_generation || ack.level() != WireLevel::Landlock {
+                return Err(Status::failed_precondition(
+                    "dispatch requires the bound Linux guest",
+                ));
+            }
+            let verified = request
+                .extensions_mut()
+                .remove::<VerifiedLaunch>()
+                .ok_or_else(|| Status::permission_denied("dispatch has no verified launch"))?;
+            if native.is_some() || verified.binding != dispatch {
+                return Err(Status::permission_denied(
+                    "dispatch does not match the verified launch",
+                ));
+            }
+            *request.get_mut() = StartRequest {
+                command: verified.command,
+                cwd: Some("/".into()),
+                clean_env: true,
+                process_id: Some(dispatch.process_id),
+                idempotency_key: Some(
+                    uuid::Uuid::from_slice(&dispatch.dispatch_id)
+                        .map_err(|_| Status::invalid_argument("invalid dispatch id"))?
+                        .to_string(),
+                ),
+                ..Default::default()
+            };
+            return Ok(Some(LaunchPolicy::Selected(LaunchLimits {
+                id: Sha256::digest(verified.binding.encode_to_vec()).into(),
+                rules: verified.rules,
+            })));
         }
         let Some(limits) = policy.limits else {
             return Ok(native);
@@ -220,9 +255,14 @@ impl ExecutionService {
 }
 
 #[derive(Clone)]
+struct VerifiedLaunch {
+    binding: crate::process::ProcessDispatch,
+    command: Vec<String>,
+    rules: Arc<Ruleset>,
+}
+
 pub(crate) enum LaunchPolicy {
     Prepared(LaunchLimits),
-    #[cfg(all(test, target_env = "musl"))]
     Selected(LaunchLimits),
     Pending {
         limits: ConfinementProfile,
@@ -233,9 +273,7 @@ pub(crate) enum LaunchPolicy {
 impl LaunchPolicy {
     pub(crate) fn id(&self) -> [u8; 32] {
         match self {
-            Self::Prepared(limits) => limits.id,
-            #[cfg(all(test, target_env = "musl"))]
-            Self::Selected(selected) => selected.id,
+            Self::Prepared(limits) | Self::Selected(limits) => limits.id,
             Self::Pending { id, .. } => *id,
         }
     }
@@ -250,7 +288,6 @@ impl LaunchPolicy {
     ) -> Result<(), Status> {
         let (limits, id) = match self {
             Self::Prepared(limits) => return base.configure(command, Some(&limits.rules)),
-            #[cfg(all(test, target_env = "musl"))]
             Self::Selected(selected) => return selected.rules.configure(command, None),
             Self::Pending { limits, id } => (limits, id),
         };
@@ -423,9 +460,7 @@ impl ExecutionService {
                 "restricted launches use service-assigned process IDs",
             ));
         }
-        request
-            .extensions_mut()
-            .insert(LaunchPolicy::Prepared(restriction.limits.clone()));
+        request.extensions_mut().insert(restriction.limits.clone());
         Process::start(self, request).await
     }
 }

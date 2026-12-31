@@ -50,12 +50,23 @@ impl SpawnProgress {
 
     /// Register the hook that records the child reached `exec`. Register it
     /// after every other `pre_exec` hook: hooks run in registration order.
-    pub(crate) fn record_exec(&self, command: &mut Command) {
+    pub(crate) fn record_exec(
+        &self,
+        command: &mut Command,
+        deadline: Option<(std::time::SystemTime, std::time::Instant)>,
+    ) {
         let progress = self.clone();
         // SAFETY: the hook runs in the forked child before `exec` and only
-        // stores to an atomic in memory mapped before the fork.
+        // reads the Linux clocks (clock_gettime) and stores to an atomic
+        // in memory mapped before the fork. No formatting or allocation.
         unsafe {
             command.pre_exec(move || {
+                if let Some((wall, monotonic)) = deadline
+                    && (std::time::Instant::now() >= monotonic
+                        || std::time::SystemTime::now() >= wall)
+                {
+                    return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                }
                 progress.0.stage().store(EXEC, Ordering::Release);
                 Ok(())
             });

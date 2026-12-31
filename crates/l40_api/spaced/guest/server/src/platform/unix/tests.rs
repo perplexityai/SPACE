@@ -87,6 +87,7 @@ async fn managed_guest_publishes_only_after_access_settings_succeed() {
     );
     let request = Request::new(StartRequest {
         confinement: Some(LaunchConfinement {
+            dispatch: None,
             expected: result.confinement,
             limits: None,
         }),

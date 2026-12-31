@@ -160,6 +160,7 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
             ConfinementAck::default()
         };
         options.confinement = Some(LaunchConfinement {
+            dispatch: None,
             expected: Some(ack),
             limits,
         });
@@ -372,7 +373,14 @@ async fn process_connect_and_kill_relay_to_guest_bridge() {
     let client = fixture.client().await;
 
     let mut events = client
-        .connect_process_stream_with_cursor("proc-1".into(), None, None, false)
+        .connect_process(
+            pplx_space_spaced_host_client::proto::ConnectProcessRequest {
+                process_id: "proc-1".into(),
+                output_cursor: Some(7),
+                resume_from_oldest_retained: true,
+                ..Default::default()
+            },
+        )
         .await
         .expect("connect response");
     assert_eq!(

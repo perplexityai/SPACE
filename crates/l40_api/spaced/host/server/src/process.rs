@@ -53,6 +53,24 @@ impl Process for SpacedHostService {
     type ListProcessesStream =
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessInfo, Status>> + Send>>;
 
+    async fn close_dispatch(
+        &self,
+        request: Request<proto::ProcessDispatch>,
+    ) -> Result<Response<proto::DispatchClosure>, Status> {
+        let dispatch = request.into_inner();
+        self.call_bridge_guest_process_once(
+            "bridge_guest_process_close_dispatch",
+            Requirement::Operations(&[GuestOperation::ProcessConfinement]),
+            BridgeGuestOperationBudget::ProcessControl,
+            move |mut client| {
+                let dispatch = dispatch.clone();
+                async move { client.close_dispatch(dispatch).await }
+            },
+        )
+        .await
+        .map(Response::new)
+    }
+
     async fn start(
         &self,
         request: Request<StartRequest>,
@@ -70,22 +88,28 @@ impl Process for SpacedHostService {
         } else {
             Requirement::Operations(&[GuestOperation::Process])
         };
-        let guest_stream = self
-            .call_bridge_guest_process(
+        let once = request.dispatch()?.is_some();
+        let send = move |mut client: pplx_space_spaced_guest_protocol::proto::bridge_guest::process_client::ProcessClient<tonic::transport::Channel>| {
+            let request = request.clone();
+            async move { client.start(request).await.map_err(pplx_space_rpc_status_protocol::mark_guest_process_error) }
+        };
+        let guest_stream = if once {
+            self.call_bridge_guest_process_once(
                 "bridge_guest_process_start",
                 required,
                 BridgeGuestOperationBudget::ProcessStreamOpen,
-                move |mut client| {
-                    let request = request.clone();
-                    async move {
-                        client
-                            .start(request)
-                            .await
-                            .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)
-                    }
-                },
+                send,
             )
-            .await?;
+            .await?
+        } else {
+            self.call_bridge_guest_process(
+                "bridge_guest_process_start",
+                required,
+                BridgeGuestOperationBudget::ProcessStreamOpen,
+                send,
+            )
+            .await?
+        };
         Ok(Response::new(relay_stream(guest_stream, map_process_event)))
     }
 
@@ -118,27 +142,15 @@ impl Process for SpacedHostService {
         &self,
         request: Request<ListProcessesRequest>,
     ) -> Result<Response<Self::ListProcessesStream>, Status> {
-        let ListProcessesRequest {
-            include_exited,
-            process_id,
-        } = request.into_inner();
+        let request = request.into_inner();
         let guest_stream = self
             .call_bridge_guest_process(
                 "bridge_guest_process_list",
-            Requirement::Operations(&[GuestOperation::Process]),
+                Requirement::Operations(&[GuestOperation::Process]),
                 BridgeGuestOperationBudget::ProcessMetadata,
                 |mut client| {
-                    let process_id = process_id.clone();
-                    async move {
-                        client
-                            .list_processes(
-                                pplx_space_spaced_guest_protocol::proto::bridge_guest::ListProcessesRequest {
-                                    include_exited,
-                                    process_id,
-                                },
-                            )
-                            .await
-                    }
+                    let request = request.clone();
+                    async move { client.list_processes(request).await }
                 },
             )
             .await?;
