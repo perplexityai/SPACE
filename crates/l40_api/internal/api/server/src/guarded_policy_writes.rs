@@ -1,10 +1,12 @@
-//! The policy references the cluster API sends with the sandbox policies it
-//! gives node-controller, behind `SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES`.
+//! The policy references the cluster API sends with the sandbox policies and
+//! template defaults it gives node-controller, behind
+//! `SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES`.
 //!
 //! A reference names the policy a sandbox's gateway is expected to install:
 //! its owner, the owner's generation and the policy's digest
 //! ([`EffectiveNetworkPolicyRef`]). node-controller passes it to Sandbox
-//! Manager, which checks the policy against it before the write.
+//! Manager, which checks the policy against it before the write. A template
+//! default's reference goes to Template Manager the same way.
 
 use pplx_space_net_common::proto::NetworkPolicySource;
 use pplx_space_net_common::{
@@ -18,8 +20,9 @@ use crate::metadata::SandboxPolicyRow;
 pub(crate) const EMIT_GUARDED_CLUSTER_POLICY_WRITES_ENV: &str =
     "SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES";
 
-/// Whether sandbox policies go out with the reference they are expected to
-/// install. A policy with forward rules gets one either way.
+/// Whether sandbox policies and template defaults go out with the reference
+/// they are expected to be installed or stored under. A policy with forward
+/// rules gets one either way.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GuardedClusterPolicyWrites {
     Off,
@@ -73,6 +76,36 @@ pub(crate) fn expected_sandbox_policy_ref(
             row.template_network_policy_json.as_ref()?,
         ),
     };
+    cluster_policy_ref(scope, owner, generation, policy, writes)
+}
+
+/// The reference Template Manager is expected to store `template`'s default
+/// under. There is none at generation zero, where the policy is the deny-all
+/// a template without one of its own is answered with, or for a name the
+/// reference format can't carry: node-controller then sends the default
+/// without one.
+pub(crate) fn expected_template_policy_ref(
+    template: &str,
+    policy: &NetworkPolicyV1,
+    generation: i64,
+    writes: GuardedClusterPolicyWrites,
+) -> Option<EffectiveNetworkPolicyRef> {
+    cluster_policy_ref(
+        EffectiveNetworkPolicyRefScope::Template,
+        template.to_owned(),
+        generation,
+        policy,
+        writes,
+    )
+}
+
+fn cluster_policy_ref(
+    scope: EffectiveNetworkPolicyRefScope,
+    owner: String,
+    generation: i64,
+    policy: &NetworkPolicyV1,
+    writes: GuardedClusterPolicyWrites,
+) -> Option<EffectiveNetworkPolicyRef> {
     let generation = u64::try_from(generation).ok().filter(|&g| g > 0)?;
     if !writes.references(policy) {
         return None;

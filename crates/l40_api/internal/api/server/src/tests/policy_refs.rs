@@ -1,7 +1,7 @@
 //! The policy reference `GetNodeNetworkPolicyState` sends with each sandbox's
 //! policy: what the sandbox's gateway is expected to install, named by the
-//! owner whose generation it carries. A node's published applied reference is
-//! compared with it.
+//! owner whose generation it carries, and with each template's default. A
+//! node's published applied reference is compared with a sandbox's.
 
 use super::*;
 use crate::guarded_policy_writes::GuardedClusterPolicyWrites;
@@ -106,6 +106,68 @@ async fn each_sandbox_policy_names_the_reference_it_installs_while_emitting() ->
             .all(|state| state.expected_policy_ref.is_empty()),
         "with the setting off, no policy names a reference: {states:?}"
     );
+    Ok(())
+}
+
+/// While the cluster emits guarded writes, a template's default carries its
+/// reference at its generation, the one its inheritors carry. With the
+/// setting off, or at generation zero, it carries none.
+#[tokio::test(flavor = "current_thread")]
+async fn each_template_default_names_its_reference_while_emitting() -> TestResult {
+    let Some(mut fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = fixture.db.pool.clone();
+    register_template(&fixture.service, "refs-base").await?;
+    let policy = NetworkPolicyV1::allow_all();
+    let generation = pplx_space_template_store::templates::replace_network_policy_if_present(
+        &pool,
+        &TemplateName::parse("refs-base")?,
+        &policy,
+        None,
+    )
+    .await?
+    .expect("registered template is present");
+    let host = NodeId::from_uuid(insert_k8s_node(&pool, HOST_IP, "worker").await?);
+    let expected = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Template,
+        "refs-base",
+        u64::try_from(generation)?,
+        network_policy_hash(&policy),
+    )?
+    .to_string();
+
+    for (writes, zeroed, reference) in [
+        (GuardedClusterPolicyWrites::Emit, false, expected.as_str()),
+        (GuardedClusterPolicyWrites::Off, false, ""),
+        (GuardedClusterPolicyWrites::Emit, true, ""),
+    ] {
+        if zeroed {
+            sqlx::query("UPDATE templates SET network_policy_generation = 0 WHERE name = $1")
+                .bind("refs-base")
+                .execute(&pool)
+                .await?;
+        }
+        fixture.service.guarded_cluster_policy_writes = writes;
+        let response = fixture
+            .service
+            .get_node_network_policy_state(request_from_node(
+                GetNodeNetworkPolicyStateRequest {
+                    node_id: host.to_string(),
+                    templates: vec!["refs-base".to_owned()],
+                    sandbox_ids: Vec::new(),
+                    role: Some(ProtoNodeRole::Worker as i32),
+                    guarded_read: true,
+                },
+                std::net::IpAddr::V4(HOST_IP),
+            ))
+            .await?
+            .into_inner();
+        let [state] = response.templates.as_slice() else {
+            return Err(format!("one template is answered: {response:?}").into());
+        };
+        assert_eq!(state.expected_policy_ref, reference, "{writes:?} {zeroed}");
+    }
     Ok(())
 }
 

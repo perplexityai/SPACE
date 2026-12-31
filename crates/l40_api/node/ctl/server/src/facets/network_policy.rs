@@ -1,6 +1,10 @@
 //! The network-policy facet: inbound refresh and apply, and outbound publish.
 
 use super::*;
+use pplx_space_net_common::{
+    EffectiveNetworkPolicyRef, NetworkPolicyV1, effective_network_policy_refs_match,
+    network_policy_hash,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -453,6 +457,28 @@ pub(super) async fn refresh_network_policy(
     }
 }
 
+/// Template Manager's answer to a template default.
+#[derive(Clone, Debug)]
+pub(super) struct TemplatePolicyAnswer {
+    pub(super) decision: NetworkPolicyApplyDecision,
+    /// The reference of the default it stores after the call; empty from one
+    /// that predates references, or for a default without one.
+    pub(super) stored_policy_ref: String,
+}
+
+impl From<pplx_space_template_mgr_client::proto::UpdateTemplateSettingsResponse>
+    for TemplatePolicyAnswer
+{
+    fn from(
+        response: pplx_space_template_mgr_client::proto::UpdateTemplateSettingsResponse,
+    ) -> Self {
+        Self {
+            decision: apply_decision_from_proto(response.network_policy_apply_decision),
+            stored_policy_ref: response.network_policy_ref,
+        }
+    }
+}
+
 /// The calls a pass makes to this node's Managers, so tests can stand in
 /// for them.
 pub(super) trait PolicyManagers {
@@ -461,7 +487,8 @@ pub(super) trait PolicyManagers {
         template: &str,
         policy: ProtoNetworkPolicyV1,
         generation: u64,
-    ) -> Result<NetworkPolicyApplyDecision, String>;
+        expected_policy_ref: &str,
+    ) -> Result<TemplatePolicyAnswer, String>;
 
     async fn local_sandbox_policies(
         &mut self,
@@ -525,12 +552,13 @@ impl PolicyManagers for LocalManagers {
         template: &str,
         policy: ProtoNetworkPolicyV1,
         generation: u64,
-    ) -> Result<NetworkPolicyApplyDecision, String> {
+        expected_policy_ref: &str,
+    ) -> Result<TemplatePolicyAnswer, String> {
         let client = self
             .template_manager
             .get(connect_template_manager())
             .await?;
-        apply_template_policy(client, template, policy, generation).await
+        apply_template_policy(client, template, policy, generation, expected_policy_ref).await
     }
 
     async fn local_sandbox_policies(
@@ -859,7 +887,12 @@ where
             let started = tokio::time::Instant::now();
             let applied = tokio::time::timeout(
                 wait,
-                managers.apply_template(&template.template, policy.clone(), template.generation),
+                managers.apply_template(
+                    &template.template,
+                    policy.clone(),
+                    template.generation,
+                    &template.expected_policy_ref,
+                ),
             )
             .await;
             pass.template_manager_spent += started.elapsed();
@@ -885,24 +918,24 @@ where
             }
         };
         match applied {
-            Ok(decision) => {
-                let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;
+            Ok(answer) => {
+                let unsupported = answer.decision == NetworkPolicyApplyDecision::Unsupported;
                 let reason = "template-manager answered unsupported";
                 note_forward_rules(&item, unsupported, node_id, template.generation, reason);
-                match template_decision_error(decision) {
-                    Some(error) => record_element_error(element_errors, &item, error),
-                    None => {
-                        pass.template_defaults.insert(
-                            template.template.clone(),
-                            AppliedTemplateDefault {
-                                policy,
-                                generation: template.generation,
-                            },
-                        );
-                    }
-                }
-                if apply_decision_counts_as_applied(decision) {
+                let error = template_answer_error(&answer, &template.expected_policy_ref);
+                if let Some(error) = &error {
+                    record_element_error(element_errors, &item, &error.message);
+                } else if apply_decision_counts_as_applied(answer.decision) {
                     stats.templates_applied = stats.templates_applied.saturating_add(1);
+                }
+                if error.is_none_or(|error| !error.holds_inheritors) {
+                    pass.template_defaults.insert(
+                        template.template.clone(),
+                        AppliedTemplateDefault {
+                            policy,
+                            generation: template.generation,
+                        },
+                    );
                 }
             }
             Err(error) => {
@@ -1319,6 +1352,65 @@ fn template_decision_error(decision: NetworkPolicyApplyDecision) -> Option<&'sta
     }
 }
 
+/// Why Template Manager's answer is a template's item error.
+struct TemplateAnswerError {
+    message: String,
+    /// Whether the template's inheritors wait. They don't when
+    /// [`inheritors_can_take`] the stored default: one whose override the
+    /// cluster cleared would keep that override by waiting.
+    holds_inheritors: bool,
+}
+
+/// Whether a template's inheritors can take the `stored` default while the
+/// cluster expects another: it is the template's own and either has the
+/// expected content, under another authority or generation, or is deny-all,
+/// which admits no egress the expected default doesn't. Only
+/// [`NetworkPolicyV1::deny_all`] counts as deny-all. A policy that adds
+/// fields to it, such as deny rules, has another digest and is other content.
+fn inheritors_can_take(
+    stored: &EffectiveNetworkPolicyRef,
+    expected: &EffectiveNetworkPolicyRef,
+) -> bool {
+    stored.names_same_content(expected)
+        || (stored.names_same_owner(expected)
+            && stored.sha256() == Some(network_policy_hash(&NetworkPolicyV1::deny_all()).as_str()))
+}
+
+/// The item error in `answer`, if any: its decision, or a stored default
+/// other than the one the cluster expects. Unlike an unreferenced skip, a
+/// skip that names another stored default is an error. Sandbox Manager
+/// accepts a local or newer default whatever its content, so inheritors are
+/// held here from one they can't take. A Template Manager that predates
+/// references names none, and its decision stands alone.
+fn template_answer_error(
+    answer: &TemplatePolicyAnswer,
+    expected_policy_ref: &str,
+) -> Option<TemplateAnswerError> {
+    if let Some(error) = template_decision_error(answer.decision) {
+        return Some(TemplateAnswerError {
+            message: error.to_owned(),
+            holds_inheritors: true,
+        });
+    }
+    let stored = answer.stored_policy_ref.as_str();
+    if stored.is_empty() || effective_network_policy_refs_match(stored, expected_policy_ref) {
+        return None;
+    }
+    let can_take = match (
+        stored.parse::<EffectiveNetworkPolicyRef>(),
+        expected_policy_ref.parse::<EffectiveNetworkPolicyRef>(),
+    ) {
+        (Ok(stored), Ok(expected)) => inheritors_can_take(&stored, &expected),
+        _ => false,
+    };
+    Some(TemplateAnswerError {
+        message: format!(
+            "template-manager stores {stored}, not the expected {expected_policy_ref}"
+        ),
+        holds_inheritors: !can_take,
+    })
+}
+
 pub(super) fn apply_decision_counts_as_applied(decision: NetworkPolicyApplyDecision) -> bool {
     matches!(
         decision,
@@ -1391,31 +1483,41 @@ async fn connect_template_manager()
         })
 }
 
+/// The update that stores a cluster-owned template default, guarded by
+/// `expected_policy_ref` when the cluster sent one.
+pub(super) fn template_policy_request(
+    template: &str,
+    policy: ProtoNetworkPolicyV1,
+    generation: u64,
+    expected_policy_ref: &str,
+) -> UpdateTemplateSettingsRequest {
+    UpdateTemplateSettingsRequest {
+        template: template.to_string(),
+        default_auto_lifecycle: None,
+        network_policy: Some(policy),
+        network_policy_generation: generation,
+        network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+        auto_lifecycle_authority: PolicyAuthority::Cluster.as_proto_i32(),
+        default_guest_config_json: None,
+        expected_policy_ref: expected_policy_ref.to_owned(),
+    }
+}
+
 async fn apply_template_policy(
     client: &mut pplx_space_template_mgr_client::TemplateManagerGrpcClient,
     template: &str,
     policy: ProtoNetworkPolicyV1,
     generation: u64,
-) -> Result<NetworkPolicyApplyDecision, String> {
+    expected_policy_ref: &str,
+) -> Result<TemplatePolicyAnswer, String> {
     match client
         .update_template_settings(local_manager_request(
-            UpdateTemplateSettingsRequest {
-                template: template.to_string(),
-                default_auto_lifecycle: None,
-                network_policy: Some(policy),
-                network_policy_generation: generation,
-                network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
-                auto_lifecycle_authority: PolicyAuthority::Cluster.as_proto_i32(),
-                default_guest_config_json: None,
-                expected_policy_ref: String::new(),
-            },
+            template_policy_request(template, policy, generation, expected_policy_ref),
             false,
         ))
         .await
     {
-        Ok(response) => Ok(apply_decision_from_proto(
-            response.into_inner().network_policy_apply_decision,
-        )),
+        Ok(response) => Ok(response.into_inner().into()),
         Err(error) => {
             tracing::warn!(
                 template,
