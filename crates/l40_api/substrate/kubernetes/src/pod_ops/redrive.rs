@@ -548,19 +548,18 @@ impl KubernetesSubstrate {
             path,
             outcome: None,
         };
-        let result = self
-            .redrive_unschedulable_restore_cross_node(
-                sandbox,
-                claim,
-                claim_lifecycle,
-                (caller_source_node, predecessor_uid),
-                suspend_restore_storage_uri,
-                restore_lease_token,
-                client_id,
-                runtime_upgrade,
-                upgrade_absent,
-            )
-            .await;
+        let result = Box::pin(self.redrive_unschedulable_restore_cross_node(
+            sandbox,
+            claim,
+            claim_lifecycle,
+            (caller_source_node, predecessor_uid),
+            suspend_restore_storage_uri,
+            restore_lease_token,
+            client_id,
+            runtime_upgrade,
+            upgrade_absent,
+        ))
+        .await;
         metric.outcome = Some(redrive_metric_outcome(&result));
         result
     }

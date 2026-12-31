@@ -702,16 +702,15 @@ impl KubernetesSubstrate {
             state: UpgradePod::MayRun,
             unsent_fresh_pod: None,
         };
-        let materialized = self
-            .materialize_pod(
-                sandbox,
-                restore,
-                suspend_restore_source_node,
-                suspend_restore_storage_uri,
-                ownership,
-                &mut witness,
-            )
-            .await;
+        let materialized = Box::pin(self.materialize_pod(
+            sandbox,
+            restore,
+            suspend_restore_source_node,
+            suspend_restore_storage_uri,
+            ownership,
+            &mut witness,
+        ))
+        .await;
         let Err(error) = materialized else {
             return Ok(());
         };
@@ -754,17 +753,16 @@ impl KubernetesSubstrate {
                 charge.pin_live_pod_may_exist();
             }
         };
-        let result = self
-            .ensure_pod_inner(
-                sandbox,
-                restore,
-                suspend_restore_source_node,
-                suspend_restore_storage_uri,
-                ownership,
-                witness,
-                &mark_pod_materialization,
-            )
-            .await;
+        let result = Box::pin(self.ensure_pod_inner(
+            sandbox,
+            restore,
+            suspend_restore_source_node,
+            suspend_restore_storage_uri,
+            ownership,
+            witness,
+            &mark_pod_materialization,
+        ))
+        .await;
         if matches!(
             result,
             Err(SubstrateError::ActivationInFlight {
