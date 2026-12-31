@@ -90,6 +90,26 @@ fn error_messages_never_repeat_the_value() {
     }
 }
 
+/// The reserved resolver addresses take the reserved DNS path, while every
+/// guest flow to the proxy address is refused, so one address cannot be both.
+#[test]
+fn refuses_each_reserved_dns_resolver_address() {
+    for value in ["http://1.1.1.1:3128", "http://8.8.8.8:3128"] {
+        let error = value.parse::<UpstreamProxy>().unwrap_err();
+        assert_eq!(error, UpstreamProxyError::ReservedDnsResolver, "{value}");
+        let message = error.to_string();
+        for part in ["1.1.1.1", "8.8.8.8", "3128"] {
+            assert!(!message.contains(part), "{value}: {message}");
+        }
+    }
+    let mut source = pplx_space_test_env::TestEnv::default();
+    source.set(UPSTREAM_PROXY_ENV, "http://8.8.8.8:3128");
+    assert_eq!(
+        UpstreamProxy::from_environment(&source),
+        Err(UpstreamProxyError::ReservedDnsResolver)
+    );
+}
+
 #[test]
 fn environment_unset_or_blank_means_no_proxy() {
     let mut source = pplx_space_test_env::TestEnv::default();
