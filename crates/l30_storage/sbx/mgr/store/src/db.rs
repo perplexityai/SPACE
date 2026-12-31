@@ -385,6 +385,26 @@ pub(crate) fn sql_placeholders(n: usize) -> String {
     std::iter::repeat_n("?", n).collect::<Vec<_>>().join(", ")
 }
 
+pub fn usage_owner(conn: &Connection, id: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT usage_owner_json FROM sandboxes WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )
+}
+
+pub fn set_usage_owner<'a>(
+    conn: &Connection,
+    id: &str,
+    owner: impl Into<Option<&'a str>>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE sandboxes SET usage_owner_json = ?2 WHERE id = ?1 AND usage_owner_json IS NOT ?2",
+        params![id, owner.into()],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn immediate_transaction(conn: &Connection) -> Result<Transaction<'_>> {
     Transaction::immediate(conn)
 }

@@ -475,6 +475,12 @@ impl NodeApiAuthenticatedCaller {
         }
     }
 
+    /// The control plane's authorities, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn control_plane_for_test() -> Self {
+        Self::static_token(KubernetesAuthenticationMode::Disabled)
+    }
+
     /// An admitted workload holding none of the narrow authorities, for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub const fn unprivileged_workload_for_test() -> Self {

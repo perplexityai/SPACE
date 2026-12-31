@@ -123,6 +123,7 @@ pub struct Sandbox {
     pub disk_io_max_operations_per_sec: i64,
     pub disk_io_max_bandwidth_mib_per_sec: i64,
     pub env: BTreeMap<String, String>,
+    pub tenant_id: Option<uuid::Uuid>,
     pub metadata: SandboxMetadata,
     pub auto_lifecycle: AutoLifecyclePolicy,
     pub auto_lifecycle_state: AutoLifecycleRuntimeState,
@@ -189,6 +190,7 @@ struct SandboxRow {
     disk_io_max_operations_per_sec: i64,
     disk_io_max_bandwidth_mib_per_sec: i64,
     env: Json<BTreeMap<String, String>>,
+    tenant_id: Option<uuid::Uuid>,
     metadata: Json<SandboxMetadata>,
     auto_lifecycle: Json<AutoLifecyclePolicy>,
     auto_lifecycle_state: Json<AutoLifecycleRuntimeState>,
@@ -205,6 +207,27 @@ struct SandboxRow {
     last_command_at: Option<OffsetDateTime>,
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
+}
+
+/// Send an empty document for oversized attribution rather than growing
+/// lifecycle RPCs without bound. Unlike no document, it replaces the owner a
+/// node already saved, and the receiver then loads the sandbox row instead.
+pub fn usage_owner_json(
+    tenant_id: Option<uuid::Uuid>,
+    metadata: &SandboxMetadata,
+) -> Option<String> {
+    let json = serde_json::json!({"tenant_id": tenant_id, "metadata": metadata}).to_string();
+    Some(if json.len() <= 60 * 1024 {
+        json
+    } else {
+        "{}".to_owned()
+    })
+}
+
+impl Sandbox {
+    pub fn usage_owner_json(&self) -> Option<String> {
+        usage_owner_json(self.tenant_id, &self.metadata)
+    }
 }
 
 impl From<SandboxRow> for Sandbox {
@@ -243,6 +266,7 @@ impl From<SandboxRow> for Sandbox {
             disk_io_max_operations_per_sec: row.disk_io_max_operations_per_sec,
             disk_io_max_bandwidth_mib_per_sec: row.disk_io_max_bandwidth_mib_per_sec,
             env: row.env.0,
+            tenant_id: row.tenant_id,
             metadata: row.metadata.0,
             auto_lifecycle: row.auto_lifecycle.0,
             auto_lifecycle_state: row.auto_lifecycle_state.0,
@@ -337,6 +361,7 @@ const SANDBOX_COLUMNS: &str = "
     s.disk_io_max_operations_per_sec,
     s.disk_io_max_bandwidth_mib_per_sec,
     s.env,
+    s.tenant_id,
     s.metadata,
     s.auto_lifecycle_json AS auto_lifecycle,
     s.auto_lifecycle_state_json AS auto_lifecycle_state,

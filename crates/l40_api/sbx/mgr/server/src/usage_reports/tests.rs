@@ -18,12 +18,29 @@ fn insert(conn: &crate::db::Connection, state: SandboxState) -> String {
     id
 }
 
+#[test]
+fn an_owner_that_cannot_be_saved_is_cleared() {
+    let conn = crate::db::test_conn();
+    let id = insert(&conn, SandboxState::Started);
+    save_owner(&conn, &id, "previous");
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_owner BEFORE UPDATE OF usage_owner_json ON sandboxes
+         WHEN NEW.usage_owner_json IS NOT NULL
+         BEGIN SELECT RAISE(ROLLBACK, 'full'); END;",
+    )
+    .unwrap();
+    save_owner(&conn, &id, "next");
+    assert_eq!(crate::db::usage_owner(&conn, &id).unwrap(), None);
+}
+
 /// Only a sandbox that runs for a user is reported, by the first resync or as
 /// soon as it becomes started.
 #[tokio::test]
 async fn running_user_sandboxes_are_reported_at_startup_and_when_they_start() {
     let conn = crate::db::test_conn();
     let started = insert(&conn, SandboxState::Started);
+    let owner = r#"{"tenant_id":null,"metadata":{"tag":"fixture"}}"#;
+    crate::db::set_usage_owner(&conn, &started, owner).unwrap();
     let resuming = insert(&conn, SandboxState::Resuming);
     let pooled = insert(&conn, SandboxState::Started);
     crate::db::set_pool_template(&conn, &pooled, Some("template")).unwrap();
@@ -37,7 +54,9 @@ async fn running_user_sandboxes_are_reported_at_startup_and_when_they_start() {
                 // The empty request only asks whether the node meters.
                 if !request.sandbox_id.is_empty() {
                     assert!(request.execution_fence.is_some());
-                    sender.send(request.sandbox_id).unwrap();
+                    sender
+                        .send((request.sandbox_id, request.usage_owner_json))
+                        .unwrap();
                 }
                 Ok(ReportSandboxRunningResponse {
                     accounting_enabled: true,
@@ -53,7 +72,7 @@ async fn running_user_sandboxes_are_reported_at_startup_and_when_they_start() {
             .await
             .unwrap()
     };
-    assert_eq!(next().await, Some(started));
+    assert_eq!(next().await, Some((started, Some(owner.to_owned()))));
 
     sandbox_started(&pooled);
     crate::service::auth_lookup::finish_resident_resume_after_guest_setup(
@@ -61,9 +80,10 @@ async fn running_user_sandboxes_are_reported_at_startup_and_when_they_start() {
         &resuming,
         Ok(()),
         None,
+        Some(owner),
     )
     .unwrap();
-    assert_eq!(next().await, Some(resuming));
+    assert_eq!(next().await, Some((resuming, Some(owner.to_owned()))));
 
     shutdown.cancel();
     worker.await.unwrap();
@@ -134,6 +154,7 @@ async fn a_new_sandbox_does_not_wait_for_a_resync() {
 #[tokio::test]
 async fn a_node_without_accounting_is_not_sent_the_rest() {
     let running = || RunningExecution {
+        usage_owner_json: None,
         sandbox_id: SandboxId::new().to_string(),
         execution: SandboxActivationAttemptId::new(),
     };

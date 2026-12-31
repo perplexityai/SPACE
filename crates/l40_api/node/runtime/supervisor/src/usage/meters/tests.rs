@@ -555,7 +555,15 @@ fn a_restarted_supervisor_never_counts_twice() {
             node.meters.ended_all();
         }
         node.restart_supervisor();
-        node.report(420, VERIFIED);
+        let owner = r#"{"tenant_id":null,"metadata":{"test":42}}"#;
+        node.meters
+            .record_with_owner(
+                node.sandbox,
+                node.execution,
+                node.fact(420, VERIFIED),
+                Some(owner.to_owned()),
+            )
+            .unwrap();
         node.cpu(5_000 + 450_000);
         node.report(450, Transition::HaltRequested);
         node.meters.ended(node.sandbox);
@@ -567,8 +575,28 @@ fn a_restarted_supervisor_never_counts_twice() {
         let seen = node.sink.0.lock().unwrap();
         let last = seen.last().unwrap();
         assert_ne!(last.counters.counter_epoch, seen[0].counters.counter_epoch);
+        assert_eq!(last.usage_owner_json.as_deref(), Some(owner));
+        assert_eq!(seen[0].usage_owner_json, None);
         assert_eq!(last.counters.cpu_usage_usec, Some(50_000));
     }
+}
+
+/// Unknown is looked up later. A stale owner would be believed.
+#[test]
+fn an_owner_the_store_cleared_is_not_kept() {
+    let node = Node::new();
+    node.meters
+        .record_with_owner(
+            node.sandbox,
+            node.execution,
+            node.fact(0, VERIFIED),
+            Some("previous".to_owned()),
+        )
+        .unwrap();
+    node.report(60, VERIFIED);
+    node.meters.ended(node.sandbox);
+    assert_eq!(node.observed(), [(60, true)]);
+    assert_eq!(node.sink.0.lock().unwrap()[0].usage_owner_json, None);
 }
 
 /// A restored VM is a new execution with a new cgroup.

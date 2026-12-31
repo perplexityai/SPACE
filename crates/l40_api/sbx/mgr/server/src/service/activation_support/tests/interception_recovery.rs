@@ -293,6 +293,7 @@ async fn exercise_recovery(restore: bool) {
                     &id,
                     SandboxState::Started,
                     RestoreCompletion {
+                        usage_owner_json: None,
                         cleanup_id: Some(episode.id),
                         ..Default::default()
                     },

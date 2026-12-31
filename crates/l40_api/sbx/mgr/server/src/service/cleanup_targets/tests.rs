@@ -129,6 +129,7 @@ async fn selected_cleanup_rechecks_template_and_owner_after_acquiring_admission_
                             Some(&template_manager),
                             &pplx_space_accounts::SandboxOwner::parse("root@local").unwrap(),
                             &std::collections::BTreeMap::new(),
+                            None,
                         )
                         .unwrap()
                         .expect("the pool member is claimed");

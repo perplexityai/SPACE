@@ -459,8 +459,14 @@ impl SandboxManagerService {
 
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         self.authorize_template_manager_sandbox(&peer, &sandbox, "Resume")?;
-        self.resume_after_wake_lock(&sandbox.id, resume_policy, blocking, ready_timeout_secs)
-            .await?;
+        self.resume_after_wake_lock(
+            &sandbox.id,
+            resume_policy,
+            blocking,
+            ready_timeout_secs,
+            None,
+        )
+        .await?;
         if publish_node_state {
             mark_sandbox_dirty(&self.db, &sandbox_id);
         }
@@ -550,6 +556,7 @@ impl SandboxManagerService {
                 )?,
                 vcpu: start_context.vcpu,
                 memory_mib: start_context.memory_mib,
+                usage_owner_json: start_context.usage_owner_json.clone(),
                 memory_declared: start_context.memory_declared,
                 network_context: WakeNetworkContext::for_wake_start_context(start_context),
                 target_state,
@@ -688,6 +695,7 @@ impl SandboxManagerService {
                 }
             };
             let staging_start = StartRequest {
+                usage_owner_json: start.usage_owner_json.clone(),
                 activation_auto_lifecycle: start.activation_auto_lifecycle.clone().map(Into::into),
                 sandbox_id: sandbox_id.clone(),
                 vcpu: start.vcpu,

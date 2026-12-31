@@ -821,6 +821,7 @@ async fn every_pod_build_path_renders_the_environment() {
             &sandbox,
             &execution,
             crate::pod_ops::SandboxPodRequestInputs {
+                usage_owner_json: None,
                 sandbox_owner: &owner,
                 auto_lifecycle_json: "{}",
                 network_policy_json: "{}",
@@ -1415,6 +1416,7 @@ async fn restore_shortlist_drops_fallbacks_without_the_required_environment() {
         &sandbox,
         &execution,
         crate::pod_ops::SandboxPodRequestInputs {
+            usage_owner_json: None,
             sandbox_owner: &owner,
             auto_lifecycle_json: "{}",
             network_policy_json: "{}",

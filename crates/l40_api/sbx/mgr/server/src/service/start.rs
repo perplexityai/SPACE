@@ -1654,6 +1654,7 @@ impl SandboxManagerService {
         );
         let result = self
             .start_from_checkpoint(StartFromCheckpointLaunch {
+                usage_owner_json: req.usage_owner_json.as_deref(),
                 vcpu: ctx.req_vcpu,
                 activation_auto_lifecycle: ctx.activation_auto_lifecycle.as_ref(),
                 operation_activation_attempt_id: ctx.operation_activation_attempt_id,
@@ -1716,6 +1717,7 @@ impl SandboxManagerService {
 
     async fn try_start_from_warm_snapshot(
         &self,
+        usage_owner_json: Option<&str>,
         ctx: &mut StartSandboxContext,
         sandbox: &crate::db::SandboxRow,
     ) -> Result<Option<Response<StartResponse>>, Status> {
@@ -1853,6 +1855,7 @@ impl SandboxManagerService {
         let space_api_route_identity = ctx.space_api_route_identity.clone();
         let response = self
             .start_from_checkpoint(StartFromCheckpointLaunch {
+                usage_owner_json,
                 vcpu: ctx.req_vcpu,
                 activation_auto_lifecycle: ctx.activation_auto_lifecycle.as_ref(),
                 operation_activation_attempt_id: ctx.operation_activation_attempt_id,
@@ -2147,7 +2150,7 @@ impl SandboxManagerService {
         )?;
 
         if let Some(response) = self
-            .try_start_from_warm_snapshot(&mut start_ctx, &sandbox)
+            .try_start_from_warm_snapshot(req.usage_owner_json.as_deref(), &mut start_ctx, &sandbox)
             .await?
         {
             return Ok(response);
@@ -2292,6 +2295,11 @@ impl SandboxManagerService {
                 sandbox.state,
             )));
         };
+        if let Some(owner) = &req.usage_owner_json
+            && let Ok(db) = self.db_conn()
+        {
+            crate::usage_reports::save_owner(&db, id, owner);
+        }
         let cleanup_id = cleanup_episode.id;
         let cleanup_completion = cleanup_episode.completion;
         let mut uuid8 = sandbox.uuid8.clone();

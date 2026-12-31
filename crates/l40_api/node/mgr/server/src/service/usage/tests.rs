@@ -65,6 +65,7 @@ async fn metering_service(refuse: Option<UsageTransition>) -> (NodeManagerServic
 
 fn running(fence: crate::proto::ExecutionFence) -> ReportSandboxRunningRequest {
     ReportSandboxRunningRequest {
+        usage_owner_json: None,
         sandbox_id: SANDBOX.to_owned(),
         execution_fence: Some(fence),
     }

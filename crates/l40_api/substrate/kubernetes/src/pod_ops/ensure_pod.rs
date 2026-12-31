@@ -2082,6 +2082,7 @@ impl KubernetesSubstrate {
                 &sandbox,
                 &claim.row,
                 SandboxPodRequestInputs {
+                    usage_owner_json: sandbox.usage_owner_json().as_deref(),
                     sandbox_owner: &sandbox_owner,
                     auto_lifecycle_json: &auto_lifecycle_json,
                     network_policy_json: &network_policy_json,

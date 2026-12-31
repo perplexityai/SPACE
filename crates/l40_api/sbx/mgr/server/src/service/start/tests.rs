@@ -1870,6 +1870,7 @@ async fn a_checkpoint_launch_refuses_a_stopped_target() {
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             service.start_from_checkpoint(StartFromCheckpointLaunch {
+                usage_owner_json: None,
                 vcpu: None,
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,

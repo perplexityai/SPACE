@@ -1006,6 +1006,10 @@ impl KubernetesSubstrate {
         if !wait_until_ready {
             let mut internal_client = RetryingWorkerApiInternalClient::new(&mut node_api);
             let mut wake_request = pooled_route_identity_adoption_request(claim)?;
+            wake_request
+                .start_context
+                .get_or_insert_default()
+                .usage_owner_json = request.usage_owner_json.clone();
             let expected_route_identity = wake_request
                 .start_context
                 .as_ref()
@@ -1115,6 +1119,7 @@ impl KubernetesSubstrate {
                         ),
                         pplx_space_sbx_mgr_client::proto::WakeTargetState::Unspecified,
                     )?;
+                    wake_request.start_context.get_or_insert_default().usage_owner_json = request.usage_owner_json.clone();
                     wake_request
                         .start_context
                         .as_mut()

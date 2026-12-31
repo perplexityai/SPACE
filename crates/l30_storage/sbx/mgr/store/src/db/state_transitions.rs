@@ -103,10 +103,31 @@ pub fn begin_resident_resume_with_policy(
     Ok(true)
 }
 
+/// Write a waking caller's usage owner with Started, so no report can carry
+/// the previous one. None keeps the owner this execution already has.
+pub fn complete_resident_resume(conn: &Connection, id: &str, owner: Option<&str>) -> Result<bool> {
+    let started = |owner| finish_resident_resume(conn, id, SandboxState::Started, owner);
+    // The VM already runs, so accounting must not fail the resume. Clear an
+    // owner that cannot be replaced: unknown is better than the previous one.
+    match owner {
+        Some(owner) => started(Some(Some(owner))).or_else(|_| started(Some(None))),
+        None => started(None),
+    }
+}
+
 pub fn restore_resident_resume_state(
     conn: &Connection,
     id: &str,
     stable_state: SandboxState,
+) -> Result<bool> {
+    finish_resident_resume(conn, id, stable_state, None)
+}
+
+fn finish_resident_resume(
+    conn: &Connection,
+    id: &str,
+    stable_state: SandboxState,
+    owner: Option<Option<&str>>,
 ) -> Result<bool> {
     if !matches!(stable_state, SandboxState::Started | SandboxState::Paused) {
         return Err(Error::invalid_query());
@@ -115,6 +136,9 @@ pub fn restore_resident_resume_state(
     let changed = rollback_activation_state(&tx, id, SandboxState::Resuming, stable_state)?;
     if changed && stable_state == SandboxState::Started {
         arm_auto_lifecycle_after_activation(&tx, id)?;
+        if let Some(owner) = owner {
+            super::set_usage_owner(&tx, id, owner)?;
+        }
     }
     tx.commit()?;
     Ok(changed)
@@ -828,6 +852,16 @@ pub fn mark_restore_succeeded(
     final_state: SandboxState,
     cleanup_id: Option<SandboxCleanupEpisodeId>,
 ) -> Result<bool> {
+    mark_restore_succeeded_with_owner(conn, id, final_state, cleanup_id, None)
+}
+
+pub fn mark_restore_succeeded_with_owner(
+    conn: &Connection,
+    id: &str,
+    final_state: SandboxState,
+    cleanup_id: Option<SandboxCleanupEpisodeId>,
+    owner: Option<&str>,
+) -> Result<bool> {
     if !matches!(final_state, SandboxState::Started | SandboxState::Paused) {
         return Err(Error::invalid_query());
     }
@@ -835,6 +869,7 @@ pub fn mark_restore_succeeded(
     let changed = tx.execute(
         "UPDATE sandboxes
          SET state = ?1,
+             usage_owner_json = ?5,
              failure_reason = NULL,
              cleanup_completion = NULL,
              cleanup_keep_filesystem = NULL,
@@ -855,7 +890,8 @@ pub fn mark_restore_succeeded(
             final_state.as_str(),
             now()?,
             id,
-            cleanup_id.map(|id| id.to_string())
+            cleanup_id.map(|id| id.to_string()),
+            owner
         ],
     )?;
     if changed == 1

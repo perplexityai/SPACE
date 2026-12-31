@@ -666,6 +666,7 @@ async fn resident_resume_refusal_status_for_every_state() {
             Some((&activation_policy, Some(replaced_execution))),
             false,
             1,
+            None,
         )
         .await
         .expect_err("an unknown sandbox cannot resume");
@@ -717,6 +718,7 @@ async fn resident_resume_refusal_status_for_every_state() {
                 Some((&activation_policy, Some(replaced_execution))),
                 false,
                 1,
+                None,
             )
             .await
             .expect_err("a resume for another execution never thaws this row");

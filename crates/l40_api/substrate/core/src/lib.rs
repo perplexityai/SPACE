@@ -497,6 +497,7 @@ impl GpuExecutionSpec {
 }
 
 pub struct CreateExecutionRequest<'a> {
+    pub usage_owner_json: Option<String>,
     pub metric_identity: SandboxApiMetricIdentity,
     pub sandbox_id: SandboxId,
     pub actor: &'a ActorRef,
