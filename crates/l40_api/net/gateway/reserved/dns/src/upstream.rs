@@ -1,12 +1,12 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::mem::DropGuard;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -44,7 +44,6 @@ pub(super) struct LoggingConnectionProvider {
     /// would leave no time for the next.
     server_timeout: Duration,
     upstreams: Arc<Mutex<HashMap<UpstreamKey, Arc<Upstream>>>>,
-    deadlines: Arc<ServerDeadlines>,
 }
 
 // A plain-DNS server has a UDP and a TCP connection config on one port, and a
@@ -62,7 +61,6 @@ impl LoggingConnectionProvider {
             resolver,
             server_timeout,
             upstreams: Arc::default(),
-            deadlines: Arc::default(),
         }
     }
 }
@@ -101,7 +99,6 @@ impl ConnectionProvider for LoggingConnectionProvider {
                         ),
                     },
                     resolver: self.resolver,
-                    deadlines: self.deadlines.clone(),
                     state: Mutex::default(),
                 })
             })
@@ -128,7 +125,7 @@ impl ConnectionProvider for LoggingConnectionProvider {
                 return Err(NetError::Timeout);
             }
             return Ok(Box::pin(async move {
-                let exchange = match deadline {
+                let result = match deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline, upstream.usable_exchange())
                         .await
                         .map_err(|_| {
@@ -141,10 +138,18 @@ impl ConnectionProvider for LoggingConnectionProvider {
                         })
                         .and_then(|(result, _)| result),
                     None => upstream.usable_exchange().await.0,
-                }?;
+                };
+                // Restore this task's active query before returning on both
+                // success and error: if a different waiter polled this connect
+                // and it failed, Hickory immediately fails over to the next
+                // server's TCP connect on this task.
                 if let Some(guard) = &mut deadline_guard {
-                    guard.keep();
+                    set_active_plain_dns_query(Some(guard.query.clone()));
+                    if result.is_ok() {
+                        guard.keep();
+                    }
                 }
+                let exchange = result?;
                 Ok(LoggingDnsHandle(Arc::new(PooledConnection {
                     upstream,
                     exchange: Mutex::new(exchange),
@@ -355,38 +360,84 @@ impl Report {
     }
 }
 
+struct PlainDnsLookupScope {
+    id: u64,
+    deadlines: Arc<ServerDeadlines>,
+    active_query: Option<Query>,
+}
+
 tokio::task_local! {
     static REUSED_CLOSES: RefCell<Vec<ReusedClose>>;
     /// Marks a plain-DNS lookup that shares one deadline per server across
-    /// stages, and remembers the wire query currently executing on this task so
+    /// stages, carries its resolver's deadline table and lookup ID, and
+    /// remembers the wire query currently executing on this task so
     /// `ConnectionProvider::new_connection` (which receives no `Query`) can
     /// join that query's shared server deadline.
-    static ACTIVE_PLAIN_DNS_QUERY: RefCell<Option<Query>>;
+    static ACTIVE_PLAIN_DNS_LOOKUP: RefCell<PlainDnsLookupScope>;
 }
 
 /// Run one resolver lookup with one deadline per server across all stages
 /// (UDP answer, TCP connect, and TCP answer).
-pub(super) async fn with_server_deadlines<F: Future>(lookup: F) -> F::Output {
-    ACTIVE_PLAIN_DNS_QUERY
-        .scope(RefCell::new(None), lookup)
+pub(super) async fn with_server_deadlines<F: Future>(
+    deadlines: Arc<ServerDeadlines>,
+    lookup: F,
+) -> F::Output {
+    let id = deadlines.next_lookup_id();
+    // Declared before `lookup` so `lookup` (and any stage guard it owns) drops
+    // before releasing this waiter from `deadlines`.
+    let _release = DropGuard::new(deadlines.clone(), move |deadlines| {
+        deadlines.release_lookup(id);
+    });
+    ACTIVE_PLAIN_DNS_LOOKUP
+        .scope(
+            RefCell::new(PlainDnsLookupScope {
+                id,
+                deadlines,
+                active_query: None,
+            }),
+            lookup,
+        )
         .await
 }
 
-fn plain_dns_deadlines_enabled() -> bool {
-    ACTIVE_PLAIN_DNS_QUERY.try_with(|_| ()).is_ok()
+fn current_plain_dns_lookup() -> Option<(u64, Arc<ServerDeadlines>)> {
+    ACTIVE_PLAIN_DNS_LOOKUP
+        .try_with(|scope| {
+            let scope = scope.borrow();
+            (scope.id, scope.deadlines.clone())
+        })
+        .ok()
+}
+
+fn current_plain_dns_lookup_id() -> Option<u64> {
+    ACTIVE_PLAIN_DNS_LOOKUP
+        .try_with(|scope| scope.borrow().id)
+        .ok()
 }
 
 fn active_plain_dns_query() -> Option<Query> {
-    ACTIVE_PLAIN_DNS_QUERY
-        .try_with(|query| query.borrow().clone())
+    ACTIVE_PLAIN_DNS_LOOKUP
+        .try_with(|scope| scope.borrow().active_query.clone())
         .ok()
         .flatten()
 }
 
 fn set_active_plain_dns_query(query: Option<Query>) {
-    let _ = ACTIVE_PLAIN_DNS_QUERY.try_with(|slot| {
-        *slot.borrow_mut() = query;
+    let _ = ACTIVE_PLAIN_DNS_LOOKUP.try_with(|scope| {
+        scope.borrow_mut().active_query = query;
     });
+}
+
+#[derive(Default)]
+struct QueryDeadlines {
+    servers: HashMap<SocketAddr, tokio::time::Instant>,
+    /// Lookup scopes that have polled a stage of this wire query and have not
+    /// exited yet.
+    waiters: HashSet<u64>,
+    /// Live `new_connection` / `send` stage guards for this wire query, keeping
+    /// the entry alive if its creating lookup is cancelled while another waiter
+    /// still holds Hickory's shared lookup.
+    active_stages: usize,
 }
 
 /// Per-server deadlines for in-flight plain-DNS wire queries on one resolver,
@@ -394,13 +445,19 @@ fn set_active_plain_dns_query(query: Option<Query>) {
 /// in-flight wire query across concurrent waiters that may poll different
 /// stages on different tasks.
 #[derive(Default)]
-struct ServerDeadlines {
-    queries: Mutex<HashMap<Query, HashMap<SocketAddr, tokio::time::Instant>>>,
+pub(super) struct ServerDeadlines {
+    next_id: AtomicU64,
+    queries: Mutex<HashMap<Query, QueryDeadlines>>,
 }
 
 impl ServerDeadlines {
-    fn get_or_insert(
+    fn next_lookup_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn acquire_stage(
         &self,
+        lookup_id: u64,
         query: &Query,
         server: SocketAddr,
         timeout: Duration,
@@ -409,22 +466,34 @@ impl ServerDeadlines {
         let mut queries = self.queries.lock();
         // Keep recently expired entries long enough for an immediate follow-up
         // stage to observe the timeout, while pruning abandoned entries.
-        queries.retain(|_, servers| {
-            servers.retain(|_, deadline| *deadline + timeout > now);
-            !servers.is_empty()
+        queries.retain(|_, entry| {
+            entry
+                .servers
+                .retain(|_, deadline| *deadline + timeout > now);
+            !entry.servers.is_empty() || entry.active_stages > 0
         });
-        *queries
-            .entry(query.clone())
-            .or_default()
-            .entry(server)
-            .or_insert_with(|| now + timeout)
+        let entry = queries.entry(query.clone()).or_default();
+        entry.waiters.insert(lookup_id);
+        entry.active_stages += 1;
+        *entry.servers.entry(server).or_insert_with(|| now + timeout)
+    }
+
+    fn keep_stage(&self, query: &Query, lookup_id: Option<u64>) {
+        let mut queries = self.queries.lock();
+        if let Some(entry) = queries.get_mut(query) {
+            entry.active_stages = entry.active_stages.saturating_sub(1);
+            if let Some(id) = lookup_id {
+                entry.waiters.insert(id);
+            }
+        }
     }
 
     fn clear_server(&self, query: &Query, server: SocketAddr) {
         let mut queries = self.queries.lock();
-        if let Some(servers) = queries.get_mut(query) {
-            servers.remove(&server);
-            if servers.is_empty() {
+        if let Some(entry) = queries.get_mut(query) {
+            entry.active_stages = entry.active_stages.saturating_sub(1);
+            entry.servers.remove(&server);
+            if entry.servers.is_empty() && entry.active_stages == 0 {
                 queries.remove(query);
             }
         }
@@ -432,6 +501,14 @@ impl ServerDeadlines {
 
     fn clear_query(&self, query: &Query) {
         self.queries.lock().remove(query);
+    }
+
+    fn release_lookup(&self, lookup_id: u64) {
+        let mut queries = self.queries.lock();
+        queries.retain(|_, entry| {
+            entry.waiters.remove(&lookup_id);
+            !entry.waiters.is_empty() || entry.active_stages > 0
+        });
     }
 }
 
@@ -455,7 +532,10 @@ impl ServerDeadlineGuard {
     }
 
     fn keep(&mut self) {
-        self.armed = false;
+        if std::mem::replace(&mut self.armed, false) {
+            self.deadlines
+                .keep_stage(&self.query, current_plain_dns_lookup_id());
+        }
     }
 
     fn clear_server(&mut self) {
@@ -465,16 +545,15 @@ impl ServerDeadlineGuard {
     }
 
     fn clear_query(&mut self) {
-        self.armed = false;
-        self.deadlines.clear_query(&self.query);
+        if std::mem::replace(&mut self.armed, false) {
+            self.deadlines.clear_query(&self.query);
+        }
     }
 }
 
 impl Drop for ServerDeadlineGuard {
     fn drop(&mut self) {
-        if self.armed {
-            self.deadlines.clear_server(&self.query, self.server);
-        }
+        self.clear_server();
     }
 }
 
@@ -513,7 +592,6 @@ pub(super) async fn collect_reused_closes<F: Future>(lookup: F) -> (F::Output, V
 struct Upstream {
     connector: Connector,
     resolver: ReservedResolver,
-    deadlines: Arc<ServerDeadlines>,
     state: Mutex<UpstreamState>,
 }
 
@@ -547,15 +625,15 @@ impl Upstream {
         &self,
         query: Option<Query>,
     ) -> (Option<tokio::time::Instant>, Option<ServerDeadlineGuard>) {
-        if !plain_dns_deadlines_enabled() {
+        let Some((lookup_id, deadlines)) = current_plain_dns_lookup() else {
             return (None, None);
-        }
+        };
         let timeout = self.connector.cx.options.timeout;
         let server = self.connector.upstream_addr;
         match query {
             Some(query) => {
-                let deadline = self.deadlines.get_or_insert(&query, server, timeout);
-                let guard = ServerDeadlineGuard::new(self.deadlines.clone(), query, server);
+                let deadline = deadlines.acquire_stage(lookup_id, &query, server, timeout);
+                let guard = ServerDeadlineGuard::new(deadlines, query, server);
                 (Some(deadline), Some(guard))
             }
             None => (Some(tokio::time::Instant::now() + timeout), None),

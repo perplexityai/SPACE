@@ -7,7 +7,7 @@ use hickory_resolver::proto::op::Query;
 use hickory_resolver::{Resolver, ResolverBuilder, config::ResolverConfig, lookup::Lookup};
 use parking_lot::Mutex;
 
-use super::upstream::{LoggingConnectionProvider, with_server_deadlines};
+use super::upstream::{LoggingConnectionProvider, ServerDeadlines, with_server_deadlines};
 use super::{
     BuildReservedDnsCoreError, GatewayRuntimeProvider, ReservedResolver, TOTAL_LOOKUP_TIMEOUT,
 };
@@ -21,6 +21,7 @@ pub(super) struct RecoveringResolver {
 
 struct ResolverState {
     resolver: Arc<Resolver<LoggingConnectionProvider>>,
+    deadlines: Arc<ServerDeadlines>,
     last_reset: Option<Instant>,
 }
 
@@ -75,6 +76,7 @@ impl RecoveringResolver {
             plain_dns,
             state: Mutex::new(ResolverState {
                 resolver: Arc::new(resolver),
+                deadlines: Arc::default(),
                 last_reset: None,
             }),
         })
@@ -83,11 +85,12 @@ impl RecoveringResolver {
     async fn run_lookup(
         &self,
         resolver: &Resolver<LoggingConnectionProvider>,
+        deadlines: &Arc<ServerDeadlines>,
         question: &Query,
     ) -> Result<Lookup, NetError> {
         let lookup = resolver.lookup(question.name.clone(), question.query_type);
         if self.plain_dns {
-            with_server_deadlines(lookup).await
+            with_server_deadlines(deadlines.clone(), lookup).await
         } else {
             lookup.await
         }
@@ -99,13 +102,18 @@ impl RecoveringResolver {
         provider: ReservedResolver,
         question: &Query,
     ) -> Result<Lookup, NetError> {
-        let original = self.state.lock().resolver.clone();
-        let result = self.run_lookup(&original, question).await;
+        let (original, original_deadlines) = {
+            let state = self.state.lock();
+            (state.resolver.clone(), state.deadlines.clone())
+        };
+        let result = self
+            .run_lookup(&original, &original_deadlines, question)
+            .await;
         if !matches!(result, Err(NetError::NoConnections)) {
             return result;
         }
 
-        let replacement = {
+        let (replacement, replacement_deadlines) = {
             let mut state = self.state.lock();
             if Arc::ptr_eq(&state.resolver, &original) {
                 // NoConnections can hide Busy from closed exchange queues.
@@ -121,7 +129,10 @@ impl RecoveringResolver {
                     Resolver::builder_with_config(self.config.clone(), self.provider.clone())
                         .with_options(original.options().clone());
                 match crate::metrics::with_reserved_dns_hickory_metrics(|| builder.build()) {
-                    Ok(resolver) => state.resolver = Arc::new(resolver),
+                    Ok(resolver) => {
+                        state.resolver = Arc::new(resolver);
+                        state.deadlines = Arc::default();
+                    }
                     Err(error) => {
                         tracing::warn!(
                             resolver = provider.as_str(),
@@ -139,9 +150,11 @@ impl RecoveringResolver {
             }
             // Concurrent failures reuse the replacement; existing lookups keep
             // their original resolver alive. Never hold the lock across I/O.
-            state.resolver.clone()
+            (state.resolver.clone(), state.deadlines.clone())
         };
-        let result = self.run_lookup(&replacement, question).await;
+        let result = self
+            .run_lookup(&replacement, &replacement_deadlines, question)
+            .await;
         tracing::info!(
             resolver = provider.as_str(),
             query_type = ?question.query_type,

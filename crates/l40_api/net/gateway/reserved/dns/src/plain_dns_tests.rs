@@ -340,12 +340,14 @@ async fn shared_cname_query_keeps_one_server_deadline_across_waiters() {
             .expect("backup must be queried over TCP")
             .saturating_duration_since(shared_started);
         assert!(
-            backup_queried_at <= server_share + Duration::from_millis(50),
+            backup_queried_at >= server_share - Duration::from_millis(10)
+                && backup_queried_at <= server_share + Duration::from_millis(50),
             "backup first queried after {backup_queried_at:?} (share {server_share:?})"
         );
         assert_eq!(server1.truncated_replies.load(Ordering::SeqCst), 1);
         if waiter_a_starts_connect {
             assert_eq!(server1.tcp_connections.load(Ordering::SeqCst), 1);
+            assert_eq!(server1.tcp_queries.load(Ordering::SeqCst), 1);
         }
     }
 
@@ -372,6 +374,83 @@ async fn shared_cname_query_keeps_one_server_deadline_across_waiters() {
     .await;
 }
 
+// When waiter A starts a shared CNAME query's TCP connect on server 1 and
+// waiter B polls that connect's timeout, failover to a cold backup server's TCP
+// connect must still carry the active query so the cold backup shares one
+// server deadline across its TCP connect and TCP answer stages.
+#[tokio::test(start_paused = true)]
+async fn shared_cname_query_connect_failure_keeps_cold_backup_within_one_share() {
+    let attempt_timeout = Duration::from_millis(1_000);
+    let udp_delay = Duration::from_millis(200);
+    // Hold TCP permits from t=200ms to t=800ms: server 1's connect times out at
+    // t=500ms, then cold server 2 waits 300ms (t=500..800ms) for a permit.
+    let permit_hold = Duration::from_millis(600);
+    // Server 2 answers TCP after 350ms: fits in a fresh 500ms share on its own,
+    // but exceeds server 2's 500ms share once the 300ms connect wait is counted.
+    let backup_tcp_delay = Duration::from_millis(350);
+
+    let limits = Arc::new(PlainDnsLimits::new());
+    let server1 = SharedTruncatingCnameUpstream::start(
+        udp_delay,
+        permit_hold,
+        limits.tcp_connections.clone(),
+    )
+    .await;
+    let server2 = PlainDnsUpstream::start_with_tcp_delay(backup_tcp_delay).await;
+    let resolver =
+        plain_dns_resolver_with_timeout(&[server1.addr, server2.addr], limits, attempt_timeout);
+    // Leave server 2 cold so failover dials TCP via `new_connection`.
+    server1.arm();
+
+    let query_a = Query::query(Name::from_ascii("a.example.").unwrap(), RecordType::A);
+    let query_b = Query::query(Name::from_ascii("b.example.").unwrap(), RecordType::A);
+    let mut waiter_a = Box::pin(resolver.lookup(ReservedResolver::Cloudflare, &query_a));
+    let mut waiter_b = Box::pin(resolver.lookup(ReservedResolver::Cloudflare, &query_b));
+
+    poll_until(&mut waiter_a, || {
+        server1.udp_mid_queries.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    poll_until(&mut waiter_b, || {
+        server1.udp_b_queries.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+        assert!(poll_once(&mut waiter_b).await.is_none());
+    }
+
+    let shared_started = tokio::time::Instant::now();
+    tokio::time::advance(udp_delay).await;
+    poll_until(&mut waiter_a, || {
+        server1.truncated_replies.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // Let waiter A start server 1's TCP connect while permits are held.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+        assert!(poll_once(&mut waiter_a).await.is_none());
+    }
+
+    // Drive only waiter B from here: it polls server 1's TCP connect timeout at
+    // t=500ms, dials cold server 2 (300ms permit wait), then sends TCP (350ms
+    // server delay). With one shared deadline for server 2, it must time out at
+    // t=1000ms instead of getting a second 500ms budget and answering at 1150ms.
+    let result_b = waiter_b.await;
+    let elapsed = tokio::time::Instant::now().saturating_duration_since(shared_started);
+    assert!(
+        result_b.is_err(),
+        "cold backup must time out within one server share, got {result_b:?} after {elapsed:?}"
+    );
+    waiter_a.await.unwrap_err();
+    assert_eq!(server2.tcp_connections.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed >= attempt_timeout - Duration::from_millis(10)
+            && elapsed <= attempt_timeout + Duration::from_millis(50),
+        "cold backup must time out at its single share boundary, got {elapsed:?}"
+    );
+}
+
 // Sharing one deadline across stages must not shrink a single stage below the
 // server's full share of the attempt timeout.
 #[tokio::test]
@@ -386,6 +465,71 @@ async fn a_slow_single_stage_answer_gets_the_servers_full_share() {
         vec![UDP_ANSWER]
     );
     assert_eq!(backup.udp_queries.load(Ordering::SeqCst), 0);
+}
+
+// A lookup that fails on a closed upstream connection (or Busy / case mismatch)
+// keeps its server deadline while Hickory may still retry within that lookup,
+// but must release it once the lookup ends so a later lookup for the same query
+// neither fails immediately with Timeout nor receives a shortened server share.
+#[tokio::test(start_paused = true)]
+async fn failed_connection_closed_lookup_releases_server_deadline_for_later_retries() {
+    let server_share = Duration::from_millis(500);
+    let upstream = ClosingThenAnsweringTcpUpstream::start().await;
+    let resolver = plain_dns_resolver_with_timeout(
+        &[upstream.addr],
+        Arc::new(PlainDnsLimits::new()),
+        server_share,
+    );
+
+    // Case 1: retry after the failed lookup's server deadline has expired (but
+    // before the 2 * server_share prune horizon) must still query the server.
+    upstream.set_mode(ClosingTcpMode::Close);
+    let expired_query = Query::query(
+        Name::from_ascii("closed-expired.example.").unwrap(),
+        RecordType::A,
+    );
+    let _ = resolver
+        .lookup(ReservedResolver::Cloudflare, &expired_query)
+        .await
+        .expect_err("first lookup must fail when fresh TCP closes");
+    assert_eq!(upstream.udp_queries.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream.tcp_queries.load(Ordering::SeqCst), 1);
+
+    // Advance past server_share (500ms) while staying before the 2 * server_share
+    // (1000ms) prune horizon.
+    tokio::time::advance(Duration::from_millis(600)).await;
+    upstream.set_mode(ClosingTcpMode::AnswerAfter(Duration::ZERO));
+    assert_eq!(
+        resolver_a_answers(&resolver, "closed-expired.example.").await,
+        vec![TCP_ANSWER]
+    );
+    assert_eq!(upstream.udp_queries.load(Ordering::SeqCst), 2);
+    assert_eq!(upstream.tcp_queries.load(Ordering::SeqCst), 2);
+
+    // Case 2: retry before the failed lookup's server deadline expires must get
+    // a full server share rather than only the remaining fraction.
+    upstream.set_mode(ClosingTcpMode::Close);
+    let shortened_query = Query::query(
+        Name::from_ascii("closed-shortened.example.").unwrap(),
+        RecordType::A,
+    );
+    let _ = resolver
+        .lookup(ReservedResolver::Cloudflare, &shortened_query)
+        .await
+        .expect_err("lookup must fail when fresh TCP closes");
+    assert_eq!(upstream.udp_queries.load(Ordering::SeqCst), 3);
+    // Hickory retries a closed reused TCP connection once on a fresh socket
+    // before failing the lookup (1 reused + 1 fresh = 2 TCP sends here).
+    assert_eq!(upstream.tcp_queries.load(Ordering::SeqCst), 4);
+
+    // Advance 300ms (< 500ms share), leaving only 200ms if the old deadline were
+    // retained, then answer after 350ms (> 200ms remaining, < 500ms full share).
+    tokio::time::advance(Duration::from_millis(300)).await;
+    upstream.set_mode(ClosingTcpMode::AnswerAfter(Duration::from_millis(350)));
+    assert_eq!(
+        resolver_a_answers(&resolver, "closed-shortened.example.").await,
+        vec![TCP_ANSWER]
+    );
 }
 
 // A cold burst of truncated lookups leaves Hickory holding one pooled handle
@@ -597,37 +741,53 @@ async fn truncated_bursts_with_rate_refusals_keep_tcp_fallback_working() {
     assert_eq!(upstream.tcp_connections.load(Ordering::SeqCst), 2);
 }
 
-// A query refused by the plain-DNS query rate reports `upstream_rate_limited`
-// deterministically without reaching the upstream server.
+// A query refused by the plain-DNS query rate fails as RateLimited and returns
+// SERVFAIL without reaching the upstream server.
 #[tokio::test]
-async fn rate_refused_lookup_reports_upstream_rate_limited_reason() {
+async fn rate_refused_lookup_fails_as_rate_limited_without_querying_upstream() {
     let limits = Arc::new(PlainDnsLimits {
         queries: QueryRate::new(0, Instant::now()),
         ..PlainDnsLimits::new()
     });
     let upstream = PlainDnsUpstream::start().await;
-    let core = plain_dns_core_with_limits(&[upstream.addr], limits);
+    let resolver_set = Arc::new(
+        HickoryResolverSet::new(
+            &ResolverSlots::new(MAX_CONCURRENT_LOOKUPS),
+            |_| plain_dns_servers([upstream.addr].into_iter()),
+            |lookup_slots| GatewayRuntimeProvider {
+                handle: TokioHandle::default(),
+                outbound_mark: None,
+                lookup_slots,
+                plain_dns: Some(limits.clone()),
+            },
+            ATTEMPT_TIMEOUT,
+        )
+        .unwrap(),
+    );
+    let question = Query::query(
+        Name::from_ascii("rate-limited.example.").unwrap(),
+        RecordType::A,
+    );
+    let failure = resolver_set
+        .lookup(ReservedResolver::Cloudflare, question)
+        .await;
+    assert!(
+        matches!(failure, Err(ResolverFailure::RateLimited)),
+        "expected ResolverFailure::RateLimited, got {:?}",
+        failure.err()
+    );
 
-    // `#[tokio::test]` runs on a single thread, so thread-local capture sees
-    // only this lookup's outcome.
-    let capture = pplx_space_metrics_emit::test_capture::capture_values_guard();
+    let core = ReservedDnsCore::with_resolver(resolver_set, MAX_CONCURRENT_LOOKUPS, |_, _| true);
     let code = response_code(
         &core,
         ReservedResolver::Cloudflare,
         "rate-limited.example.".to_owned(),
     )
     .await;
-    let samples = capture.finish();
 
     assert_eq!(code, ResponseCode::ServFail);
     assert_eq!(upstream.udp_queries.load(Ordering::SeqCst), 0);
     assert!(upstream.tcp_queries.lock().is_empty());
-    assert!(samples.iter().any(|sample| {
-        sample.name == "gateway.reserved_dns.request.duration_ms"
-            && sample
-                .tags
-                .contains(&"reason:upstream_rate_limited".to_owned())
-    }));
 }
 
 #[test]
@@ -827,6 +987,21 @@ impl SilentUpstream {
     }
 }
 
+/// Bind a UDP socket and TCP listener on the same localhost port, retrying if
+/// another parallel test already holds the matching TCP port.
+async fn bind_udp_and_tcp() -> (UdpSocket, TcpListener, SocketAddr) {
+    for _ in 0..32 {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        match TcpListener::bind(addr).await {
+            Ok(tcp) => return (udp, tcp, addr),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("failed to bind test TCP listener on {addr}: {error}"),
+        }
+    }
+    panic!("failed to bind matching localhost UDP and TCP ports after 32 attempts");
+}
+
 /// A resolver that truncates every UDP answer, and accepts TCP connections
 /// but never answers on them.
 struct StallingTcpUpstream {
@@ -836,9 +1011,7 @@ struct StallingTcpUpstream {
 
 impl StallingTcpUpstream {
     async fn start() -> Self {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).await.unwrap();
+        let (udp, tcp, addr) = bind_udp_and_tcp().await;
         tokio::spawn(async move {
             let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
             loop {
@@ -887,9 +1060,7 @@ impl DelayedStallingTcpUpstream {
         connect_delay: Duration,
         tcp_permits: Arc<Semaphore>,
     ) -> Self {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).await.unwrap();
+        let (udp, tcp, addr) = bind_udp_and_tcp().await;
         let armed = Arc::new(AtomicBool::new(false));
         let udp_armed = armed.clone();
         let truncated_replies = Arc::<AtomicUsize>::default();
@@ -997,9 +1168,7 @@ struct ToggleableTcpUpstream {
 
 impl ToggleableTcpUpstream {
     async fn start() -> Self {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).await.unwrap();
+        let (udp, tcp, addr) = bind_udp_and_tcp().await;
         tokio::spawn(async move {
             let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
             loop {
@@ -1086,9 +1255,7 @@ impl PlainDnsUpstream {
     }
 
     async fn start_with_tcp_delay(tcp_delay: Duration) -> Self {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).await.unwrap();
+        let (udp, tcp, addr) = bind_udp_and_tcp().await;
         let tcp_queries: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
         let tcp_query_times: Arc<parking_lot::Mutex<Vec<(String, tokio::time::Instant)>>> =
             Arc::default();
@@ -1254,6 +1421,7 @@ struct SharedTruncatingCnameUpstream {
     udp_mid_queries: Arc<AtomicUsize>,
     truncated_replies: Arc<AtomicUsize>,
     tcp_connections: Arc<AtomicUsize>,
+    tcp_queries: Arc<AtomicUsize>,
 }
 
 impl SharedTruncatingCnameUpstream {
@@ -1262,9 +1430,8 @@ impl SharedTruncatingCnameUpstream {
         connect_delay: Duration,
         tcp_permits: Arc<Semaphore>,
     ) -> Self {
-        let udp = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).await.unwrap();
+        let (udp, tcp, addr) = bind_udp_and_tcp().await;
+        let udp = Arc::new(udp);
         let armed = Arc::new(AtomicBool::new(false));
         let udp_armed = armed.clone();
         let udp_b_queries = Arc::<AtomicUsize>::default();
@@ -1325,11 +1492,24 @@ impl SharedTruncatingCnameUpstream {
         });
         let tcp_connections = Arc::<AtomicUsize>::default();
         let count = tcp_connections.clone();
+        let tcp_queries = Arc::<AtomicUsize>::default();
+        let query_count = tcp_queries.clone();
         tokio::spawn(async move {
-            let mut open = Vec::new();
             loop {
-                open.push(tcp.accept().await.unwrap().0);
+                let mut stream = tcp.accept().await.unwrap().0;
                 count.fetch_add(1, Ordering::SeqCst);
+                let query_count = query_count.clone();
+                tokio::spawn(async move {
+                    if let Ok(length) = stream.read_u16().await {
+                        let mut wire = vec![0; usize::from(length)];
+                        if stream.read_exact(&mut wire).await.is_ok() {
+                            query_count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    // Keep the socket open so the client times out instead of
+                    // observing an immediate EOF.
+                    std::future::pending::<()>().await;
+                });
             }
         });
         Self {
@@ -1339,10 +1519,97 @@ impl SharedTruncatingCnameUpstream {
             udp_mid_queries,
             truncated_replies,
             tcp_connections,
+            tcp_queries,
         }
     }
 
     fn arm(&self) {
         self.armed.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ClosingTcpMode {
+    Close,
+    AnswerAfter(Duration),
+}
+
+/// A resolver that truncates every UDP query and either closes each TCP
+/// connection right after reading the query or answers after a configured delay.
+struct ClosingThenAnsweringTcpUpstream {
+    addr: SocketAddr,
+    mode: Arc<parking_lot::Mutex<ClosingTcpMode>>,
+    udp_queries: Arc<AtomicUsize>,
+    tcp_queries: Arc<AtomicUsize>,
+}
+
+impl ClosingThenAnsweringTcpUpstream {
+    async fn start() -> Self {
+        let (udp, tcp, addr) = bind_udp_and_tcp().await;
+        let udp_queries = Arc::<AtomicUsize>::default();
+        let udp_count = udp_queries.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                udp_count.fetch_add(1, Ordering::SeqCst);
+                let mut response = Message::from_vec(&buffer[..length])
+                    .unwrap()
+                    .into_response();
+                response.metadata.truncation = true;
+                udp.send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let mode = Arc::new(parking_lot::Mutex::new(ClosingTcpMode::Close));
+        let tcp_mode = mode.clone();
+        let tcp_queries = Arc::<AtomicUsize>::default();
+        let tcp_count = tcp_queries.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut stream = tcp.accept().await.unwrap().0;
+                let mode = tcp_mode.clone();
+                let count = tcp_count.clone();
+                tokio::spawn(async move {
+                    while let Ok(length) = stream.read_u16().await {
+                        let mut wire = vec![0; usize::from(length)];
+                        if stream.read_exact(&mut wire).await.is_err() {
+                            break;
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let current_mode = *mode.lock();
+                        match current_mode {
+                            ClosingTcpMode::Close => break,
+                            ClosingTcpMode::AnswerAfter(delay) => {
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                let mut response =
+                                    Message::from_vec(&wire).unwrap().into_response();
+                                answer(&mut response, TCP_ANSWER);
+                                let wire = response.to_vec().unwrap();
+                                let mut frame =
+                                    u16::try_from(wire.len()).unwrap().to_be_bytes().to_vec();
+                                frame.extend_from_slice(&wire);
+                                if stream.write_all(&frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            mode,
+            udp_queries,
+            tcp_queries,
+        }
+    }
+
+    fn set_mode(&self, mode: ClosingTcpMode) {
+        *self.mode.lock() = mode;
     }
 }
