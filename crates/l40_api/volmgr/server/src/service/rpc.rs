@@ -41,6 +41,18 @@ impl VolumeManager for VolumeManagerService {
         let spec = req
             .volume
             .ok_or_else(|| Status::invalid_argument("volume spec required"))?;
+        // Volumes cannot use a customer key yet. Dropping the key would store
+        // the data without it, so refuse before anything is recorded.
+        if self.byok_volume_encryption
+            || spec
+                .byok_key_id
+                .as_deref()
+                .is_some_and(|key| !key.is_empty())
+        {
+            return Err(Status::unimplemented(
+                "volumes cannot be encrypted with a customer-managed key yet",
+            ));
+        }
         let attachment = proto_to_attachment(spec);
         record_sandbox_id(&tracing::Span::current(), &req.sandbox_id);
         let sandbox_id = req

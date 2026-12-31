@@ -60,6 +60,7 @@ pplx-space-service-mutex = { workspace = true }
 pplx-space-sandbox-grpc = { workspace = true }
 pplx-space-snapshot-model = { workspace = true, features = ["serde"] }
 pplx-space-credmgr-client = { workspace = true }
+pplx-space-env-vars = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
 pplx-space-object-store = { workspace = true }
 pplx-space-uds-peer-auth = { workspace = true }
@@ -67,6 +68,7 @@ pplx-space-unix-socket-bind = { workspace = true }
 pplx-space-volmgr-client = { workspace = true }
 pplx-space-volmgr-store = { workspace = true }
 pplx-space-node-mgr-client = { workspace = true }
+pplx-space-volume-settings = { workspace = true }
 pplx-space-zstd-stream = { workspace = true }
 tempfile = { workspace = true }
 
