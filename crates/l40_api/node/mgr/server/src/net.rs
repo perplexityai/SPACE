@@ -148,6 +148,9 @@ fn classify_firewall_setup_error(error: crate::firewall::FirewallError) -> Netwo
         error @ crate::firewall::FirewallError::GuestL2IngressMissing => {
             NetworkOpError::permanent(error.to_string())
         }
+        error @ crate::firewall::FirewallError::GuestEgressPolicy(_) => {
+            NetworkOpError::permanent(error.to_string())
+        }
         crate::firewall::FirewallError::Apply { stderr, .. }
             if is_transient_firewall_stderr(&stderr) =>
         {
@@ -572,7 +575,7 @@ pub fn reset_network_slot(ns: &str, net: &NetId, pod_netns: Option<&str>) -> Res
     .map_err(|e| e.to_string())?;
     crate::firewall::scrub_namespace_tables(ns).map_err(|e| e.to_string())?;
     clear_tproxy_policy_routing(ns);
-    flush_namespace_transient_state(ns);
+    flush_namespace_transient_state(ns)?;
     native::reset_namespace_links(ns, net)?;
     crate::firewall::setup_namespace_rules(ns, &net.vpeer(), &net.vpeer_ip_bare(), GUEST_IP)
         .map_err(|e| e.to_string())?;
@@ -615,8 +618,13 @@ fn clear_tproxy_policy_routing(ns: &str) {
     );
 }
 
-fn flush_namespace_transient_state(ns: &str) {
+/// Neighbours are best effort. Connection tracking is not: a successor lease
+/// must not inherit the connections of the lease before it. A failed flush
+/// fails the reset, and the caller rebuilds the namespace, whose new table
+/// starts empty.
+pub(crate) fn flush_namespace_transient_state(ns: &str) -> Result<(), String> {
     log_cleanup_result("flush namespace neighbours", native::flush_neighbours(ns));
+    native::flush_conntrack(ns)
 }
 
 /// Get the default outgoing interface from the root namespace.

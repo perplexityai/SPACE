@@ -248,6 +248,34 @@ spec:
             - name: SPACE_NODEMGR_DISK_IO_MAX_OPERATIONS_PER_SEC
               value: {{ .Values.diskIoMaxOperationsPerSec | quote }}
             {{- end }}
+            {{- with .Values.guestEgress }}
+            {{- if not (kindIs "map" .) }}
+            {{- fail "guestEgress must be a map" }}
+            {{- end }}
+            {{- range $key := list "allowDestinations" "denyCidrs" }}
+            {{- if and (hasKey $.Values.guestEgress $key) (not (kindIs "slice" (get $.Values.guestEgress $key))) }}
+            {{- fail (printf "guestEgress.%s must be a list" $key) }}
+            {{- end }}
+            {{- end }}
+            {{- range .allowDestinations }}
+            {{- if not (regexMatch "^[0-9]{1,3}([.][0-9]{1,3}){3}:[0-9]{1,5}$" (toString .)) }}
+            {{- fail (printf "guestEgress.allowDestinations entries must be IPv4:port, got %q" (toString .)) }}
+            {{- end }}
+            {{- end }}
+            {{- range .denyCidrs }}
+            {{- if not (regexMatch "^[0-9]{1,3}([.][0-9]{1,3}){3}/[0-9]{1,2}$" (toString .)) }}
+            {{- fail (printf "guestEgress.denyCidrs entries must be IPv4 CIDRs, got %q" (toString .)) }}
+            {{- end }}
+            {{- end }}
+            {{- if .allowDestinations }}
+            - name: SPACE_NODEMGR_GUEST_EGRESS_ALLOW_DESTINATIONS
+              value: {{ join "," .allowDestinations | quote }}
+            {{- end }}
+            {{- if .denyCidrs }}
+            - name: SPACE_NODEMGR_GUEST_EGRESS_DENY_CIDRS
+              value: {{ join "," .denyCidrs | quote }}
+            {{- end }}
+            {{- end }}
             {{- /* Workers only, and only when set (values.yaml). */}}
             {{- if and (eq (include "space-node-service.role" .) "worker") (ne (toString .Values.firewallRulesSyncEnabled) "") }}
             - name: SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED

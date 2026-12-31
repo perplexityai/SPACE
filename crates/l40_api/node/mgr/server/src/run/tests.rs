@@ -201,6 +201,7 @@ fn configuration_precedence_and_owned_sections() {
         "sandbox_cgroup",
         "memory_admission",
         "disk_io_reservation",
+        "guest_egress",
     ] {
         toml::from_str::<NodeConfig>(&format!("[{section}]\nmisspelled = 1")).unwrap_err();
     }
@@ -212,6 +213,12 @@ fn configuration_precedence_and_owned_sections() {
     assert_eq!(config.network_pool.retained_ready_slots, Some(2));
     assert_eq!(config.network_pool.min_ready_slots, Some(1));
     assert_eq!(config.sandbox_cgroup.parent_memory_reserve_mib, Some(4096));
+    let config: NodeConfig = toml::from_str(
+        "[guest_egress]\nallow_destinations = [\"10.0.0.5:443\"]\ndeny_cidrs = [\"100.64.0.0/10\"]",
+    )
+    .unwrap();
+    assert_eq!(config.guest_egress.allow_destinations, ["10.0.0.5:443"]);
+    assert_eq!(config.guest_egress.deny_cidrs, ["100.64.0.0/10"]);
     toml::from_str::<NodeConfig>("[network_pool]\nmax_slots = -1").unwrap_err();
     toml::from_str::<NodeConfig>("[network_pool]\ntarget = 1\ntarget_ready_slots = 2").unwrap_err();
 }
@@ -511,4 +518,131 @@ fn sandbox_cgroup_cpu_weight_rejects_out_of_range_settings(#[case] cpu_weight_pe
         Err(RunNodeMgrError::SandboxCgroupCpuWeightOutOfRange(value))
             if value == cpu_weight_per_vcpu
     ));
+}
+
+// Catches startup, namespace setup or validation no longer sharing one set
+// of exceptions: built namespaces would lack them, or validation would
+// rebuild every namespace built with them.
+#[test]
+fn startup_installs_the_guest_egress_exceptions_namespaces_are_built_and_checked_with() {
+    use crate::firewall::guest_egress::{ALLOW_ENV, DENY_ENV, listed_pre_tproxy_chain};
+    if !pplx_space_test_env::enter_test_process(&[
+        (ALLOW_ENV, Some(std::ffi::OsStr::new("10.0.0.5:443"))),
+        (DENY_ENV, None),
+    ]) {
+        return;
+    }
+    let file: NodeConfig =
+        toml::from_str("[guest_egress]\ndeny_cidrs = [\"100.64.0.0/10\"]").unwrap();
+    let policy = crate::firewall::packaged_pre_tproxy_guardrails_policy_for_test();
+    install_guest_egress(&file.guest_egress, || Ok(policy.to_string())).unwrap();
+
+    let built = crate::firewall::namespace_rules_with_installed_exceptions(
+        "vpeer-000001",
+        "10.12.0.1",
+        crate::net::GUEST_IP,
+        policy,
+    )
+    .unwrap();
+    let chain = listed_pre_tproxy_chain(&built);
+    let comments: Vec<_> = chain["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["rule"]["comment"].as_str())
+        .filter(|comment| comment.starts_with("operator-egress-"))
+        .collect();
+    assert_eq!(
+        comments,
+        [
+            "operator-egress-allow-10.0.0.5-tcp-443",
+            "operator-egress-deny-100.64.0.0-10"
+        ]
+    );
+    crate::firewall::validate_pre_tproxy_chain(&chain, crate::net::GUEST_IP, policy).unwrap();
+
+    let mut without = chain.clone();
+    without["nftables"].as_array_mut().unwrap().retain(|entry| {
+        !entry["rule"]["comment"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("operator-egress-"))
+    });
+    crate::firewall::validate_pre_tproxy_chain(&without, crate::net::GUEST_IP, policy).unwrap_err();
+}
+
+// Read as unset, a value that is not UTF-8 would silently fall back to the
+// TOML list.
+#[test]
+fn guest_egress_variable_that_is_not_utf8_fails_startup() {
+    use crate::firewall::guest_egress::{DENY_ENV, GuestEgressConfigError};
+    use std::os::unix::ffi::OsStrExt;
+    if !pplx_space_test_env::enter_test_process(&[(
+        DENY_ENV,
+        Some(std::ffi::OsStr::from_bytes(b"100.64.0.0/10\xff")),
+    )]) {
+        return;
+    }
+    let file: NodeConfig =
+        toml::from_str("[guest_egress]\ndeny_cidrs = [\"100.64.0.0/10\"]").unwrap();
+    let error = resolve_guest_egress(&file.guest_egress).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RunNodeMgrError::GuestEgress(GuestEgressConfigError::Invalid { setting, .. })
+                if *setting == DENY_ENV
+        ),
+        "{error}"
+    );
+}
+
+// Catches exceptions checked only when a slot is built: every build would
+// fail, after startup reported the node healthy.
+#[test]
+fn guest_egress_exceptions_the_packaged_policy_cannot_take_fail_startup() {
+    use crate::firewall::guest_egress::{ALLOW_ENV, DENY_ENV, GuestEgressPolicyError};
+    if !pplx_space_test_env::enter_test_process(&[(ALLOW_ENV, None), (DENY_ENV, None)]) {
+        return;
+    }
+    let file: NodeConfig =
+        toml::from_str("[guest_egress]\nallow_destinations = [\"10.0.0.5:443\"]").unwrap();
+    let packaged: Vec<serde_json::Value> = serde_json::from_str(&format!(
+        "[{}]",
+        crate::firewall::packaged_pre_tproxy_guardrails_policy_for_test()
+    ))
+    .unwrap();
+    let without_rfc1918 = packaged
+        .iter()
+        .filter(|command| {
+            !command["add"]["rule"]["comment"]
+                .as_str()
+                .is_some_and(|comment| comment.contains("-rfc1918-"))
+        })
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let error = install_guest_egress(&file.guest_egress, || Ok(without_rfc1918)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RunNodeMgrError::GuestEgressPolicy(GuestEgressPolicyError::NoRfc1918Drop)
+        ),
+        "{error}"
+    );
+    let error = install_guest_egress(&file.guest_egress, || {
+        Err(crate::firewall::FirewallError::ReadPreTproxyPolicy {
+            path: "absent",
+            source: std::io::ErrorKind::NotFound.into(),
+        })
+    })
+    .unwrap_err();
+    assert!(
+        matches!(error, RunNodeMgrError::GuestEgressPackagedPolicy(_)),
+        "{error}"
+    );
+    // Without exceptions the policy is not read.
+    install_guest_egress(&NodeConfig::default().guest_egress, || {
+        panic!("read the packaged policy without exceptions")
+    })
+    .unwrap();
 }
