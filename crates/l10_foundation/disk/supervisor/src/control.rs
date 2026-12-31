@@ -28,7 +28,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pplx_space_disk_record::WriteFile;
+use pplx_space_disk_record::{WriteFile, may_name_file};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -941,7 +941,31 @@ pub(crate) fn encode_request(request: Request) -> io::Result<Vec<u8>> {
     })
 }
 
+/// The request of a line. The names of files in it go to the file system, so
+/// each is one that a record can give the file, see [`may_name_file`].
 pub(crate) fn decode_request(line: &[u8]) -> Result<Request, Refusal> {
+    let request = read_request(line)?;
+    let may_be = match &request {
+        Request::SealHold(ask) => ask
+            .merged
+            .as_ref()
+            .is_none_or(|merged| may_name_file(&merged.file, Some(merged.id))),
+        Request::SealSwitch(ask) => {
+            let WriteFile { data, index, .. } = &ask.coming;
+            may_name_file(data, None)
+                && may_name_file(index, None)
+                && !data.eq_ignore_ascii_case(index)
+                && ask
+                    .merged
+                    .as_ref()
+                    .is_none_or(|merged| may_name_file(&merged.file, Some(merged.id)))
+        }
+        _ => true,
+    };
+    may_be.then_some(request).ok_or(Refusal::Malformed)
+}
+
+fn read_request(line: &[u8]) -> Result<Request, Refusal> {
     let line: RequestLine = serde_json::from_slice(line).map_err(|_| Refusal::Malformed)?;
     if line.version != u64::from(PROTOCOL_VERSION) {
         return Err(Refusal::Version);

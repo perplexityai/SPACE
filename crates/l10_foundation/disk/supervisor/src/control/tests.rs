@@ -1468,3 +1468,36 @@ async fn an_answer_to_a_seal_is_taken_only_for_what_was_asked() {
         }
     }
 }
+
+/// The names of files in a request go to the file system: each one must be a
+/// plain name that a record can give such a file.
+#[test]
+fn a_request_with_a_file_name_that_leaves_the_folder_is_malformed() {
+    let id = "00000000-0000-0000-0000-000000000001";
+    let switch = |data: &str, index: &str, merged: &str| {
+        line(&format!(
+            r#"{{"version":1,"verb":"seal_switch","seal":"{id}","write":"{id}","coming":{{"id":"{id}","data":"{data}","index":"{index}"}},"merged":{{"id":"{id}","file":"{merged}"}}}}"#
+        ))
+    };
+    let hold = |file: &str| {
+        line(&format!(
+            r#"{{"version":1,"verb":"seal_hold","seal":"{id}","write":"{id}","merged":{{"id":"{id}","file":"{file}","run":[]}}}}"#
+        ))
+    };
+    decode_request(&switch("data", "index", "merged")).unwrap();
+    decode_request(&hold("merged")).unwrap();
+    for name in ["../outside", "/etc/passwd", "a/b", "..", "", "server.json"] {
+        for request in [
+            switch(name, "index", "merged"),
+            switch("data", name, "merged"),
+            switch("data", "index", name),
+            hold(name),
+        ] {
+            let read = decode_request(&request);
+            assert_eq!(read, Err(Refusal::Malformed), "{name}");
+        }
+    }
+    // One file cannot be both.
+    let same = decode_request(&switch("data", "DATA", "merged"));
+    assert_eq!(same, Err(Refusal::Malformed));
+}
