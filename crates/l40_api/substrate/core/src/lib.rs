@@ -37,6 +37,118 @@ use pplx_space_template_model::TemplateName;
 pub fn override_request_policy(policy: Option<&NetworkPolicyV1>) -> Option<NetworkPolicyProto> {
     policy.map(NetworkPolicyProto::from)
 }
+
+/// Check the same generation the worker will apply before thaw. A changed
+/// source is owned by the ordinary network reconciler, not the wake caller.
+pub async fn activation_policy(
+    db: &Db,
+    id: SandboxId,
+    client: &RuntimeClient,
+    observed: Option<u64>,
+) -> Result<AutoLifecyclePolicy, SubstrateError> {
+    let (policy, required) = activation_snapshot(db, id).await?;
+    if let Some(required) = required {
+        verify_projection(id, client, required, observed).await?;
+    }
+    Ok(policy)
+}
+
+fn pending_projection() -> SubstrateError {
+    SubstrateError::Unavailable {
+        message: "network source reconciliation pending".into(),
+    }
+}
+
+pub async fn activation_snapshot(
+    db: &Db,
+    id: SandboxId,
+) -> Result<(AutoLifecyclePolicy, Option<u64>), SubstrateError> {
+    let missing = || SubstrateError::NotFound {
+        message: format!("sandbox not found: {id}"),
+    };
+    if !pplx_space_env_vars::env_flag_var("SPACE_LIVE_NETWORK_POLICY", false) {
+        return pplx_space_sandbox_store::auto_lifecycle_policy(db, id)
+            .await
+            .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
+            .db_context("failed to reload activation auto lifecycle policy")?
+            .map(|policy| (policy, None))
+            .ok_or_else(missing);
+    }
+    use pplx_space_net_egress_profiles::{ENV_VAR, EgressProfiles};
+    static REVISIONS: std::sync::OnceLock<Option<std::collections::BTreeMap<String, String>>> =
+        std::sync::OnceLock::new();
+    let revisions = REVISIONS
+        .get_or_init(|| {
+            EgressProfiles::from_environment(std::env::var(ENV_VAR))
+                .ok()?
+                .revisions()
+                .ok()
+        })
+        .as_ref()
+        .ok_or_else(pending_projection)?;
+    let policy = pplx_space_sandbox_store::intent::activation_policy(db, id, revisions)
+        .await
+        .db_context("read activation policy and source revisions")?
+        .ok_or_else(missing)?;
+    if !policy.current {
+        return Err(pending_projection());
+    }
+    let required = policy
+        .required_generation
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|_| pending_projection())?;
+    Ok((policy.lifecycle.0, required))
+}
+
+/// A missing identity on a reported row is not a missing sandbox. Require
+/// positive evidence before an activation may switch restore destinations.
+pub async fn activation_resident(
+    id: SandboxId,
+    client: &RuntimeClient,
+) -> Result<Option<pplx_space_sbx_mgr_client::proto::SandboxInfo>, SubstrateError> {
+    let key = id.to_string();
+    let response = match client
+        .clone()
+        .sandbox_state(pplx_space_sbx_mgr_client::proto::StateRequest {
+            sandbox_ids: vec![key.clone()],
+        })
+        .await
+    {
+        Ok(response) => response.into_inner(),
+        Err(status) if status.code() == tonic::Code::NotFound => return Ok(None),
+        Err(_) => return Err(pending_projection()),
+    };
+    match (
+        response.sandboxes.as_slice(),
+        response.missing_ids.as_slice(),
+    ) {
+        ([row], []) if row.sandbox_id == key => Ok(response.sandboxes.into_iter().next()),
+        ([], [missing]) if *missing == key => Ok(None),
+        _ => Err(pending_projection()),
+    }
+}
+
+pub async fn verify_projection(
+    id: SandboxId,
+    client: &RuntimeClient,
+    required: u64,
+    observed: Option<u64>,
+) -> Result<(), SubstrateError> {
+    let generation = match observed {
+        Some(generation) => generation,
+        None => {
+            activation_resident(id, client)
+                .await?
+                .ok_or_else(pending_projection)?
+                .network_policy_generation
+        }
+    };
+    if generation != required {
+        return Err(pending_projection());
+    }
+    Ok(())
+}
 use pplx_space_node_api_client::{NodeApiClient, WorkerApiClient as RetryingWorkerApiClient};
 use pplx_space_public_api::OperationId;
 use time::OffsetDateTime;

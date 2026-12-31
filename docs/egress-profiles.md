@@ -20,7 +20,7 @@ For example:
 }
 ```
 
-Names contain lowercase letters, digits, and hyphens. `default` defaults to false;
+Names contain 1–255 lowercase letters, digits, or hyphens. `default` defaults to false;
 `tls_interception_exemptions` defaults to an empty list. Every profile needs a
 declared `allow` list. To withdraw a contribution, keep its name and set
 `"allow": []` with no TLS exemptions. It then contributes no destinations,

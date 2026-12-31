@@ -706,6 +706,19 @@ impl FilesystemHandle {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn retire_for_profile(&self, narrowing: bool) -> Result<(), Status> {
+        let busy = || Status::unavailable("filesystem effects still draining");
+        let mut evidence = self.ledger_evidence.try_lock().map_err(|_| busy())?;
+        self.worker_pool()?.retire_for_profile(narrowing, |user| {
+            evidence.insert(user.clone(), LedgerEvidence::Lost);
+        })?;
+        if !self.tasks.is_empty() {
+            return Err(busy());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn worker_pool(&self) -> Result<&super::worker::WorkerPool, Status> {
         let Backend::Workers(pool) = &self.backend else {
             return Err(Status::internal("filesystem worker backend is not enabled"));
@@ -810,6 +823,7 @@ impl FilesystemHandle {
                 let message = tokio::select! {
                     biased;
                     _ = stream_end.cancelled() => break Some(Status::unavailable("filesystem stream cancelled")),
+                    _ = worker.stop_token.cancelled() => break Some(Status::unavailable("filesystem worker retired")),
                     _ = tx.closed() => break None,
                     message = incoming.next() => message,
                 };
@@ -827,6 +841,7 @@ impl FilesystemHandle {
                 tokio::select! {
                     biased;
                     _ = stream_end.cancelled() => break Some(Status::unavailable("filesystem stream cancelled")),
+                    _ = worker.stop_token.cancelled() => break Some(Status::unavailable("filesystem worker retired")),
                     sent = tx.send(message) => if sent.is_err() { break None; },
                 }
                 if failed {
@@ -880,7 +895,12 @@ impl FilesystemHandle {
         let leased = worker.clone();
         let worker_ended = async move {
             let ended = loop {
-                match lease.message().await {
+                let message = tokio::select! {
+                    biased;
+                    _ = leased.stop_token.cancelled() => break None,
+                    message = lease.message() => message,
+                };
+                match message {
                     Ok(Some(_)) => {}
                     Ok(None) => break None,
                     Err(status) => break Some(status),

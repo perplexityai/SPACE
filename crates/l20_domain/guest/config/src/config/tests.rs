@@ -1,5 +1,34 @@
 use super::*;
 
+#[test]
+fn launch_approval_fills_one_exact_gap_only() {
+    let normal = SandboxConfinement {
+        minimum_level: crate::registry::ConfinementLevel::ProcessTree,
+        execute: vec!["/bin/ordinary".into()],
+        ..Default::default()
+    };
+    let mut maximum = normal.clone();
+    maximum.execute.push("/bin/report".into());
+    let mut config = GuestConfigV1 {
+        confinement: Some(normal),
+        maximum_confinement: Some(maximum),
+        ..Default::default()
+    };
+    assert!(config.eligible_launch("/bin/report"));
+    assert!(!config.eligible_launch("/bin/ordinary"));
+    assert!(!config.eligible_launch("/bin/other"));
+    config
+        .maximum_confinement
+        .as_mut()
+        .unwrap()
+        .execute
+        .push("/bin/other".into());
+    assert!(config.eligible_launch("/bin/report"));
+    assert!(config.eligible_launch("/bin/other"));
+    assert!(!config.eligible_launch("/bin/ordinary"));
+    assert!(!config.eligible_launch("/bin/not-approved"));
+}
+
 fn doc(elevation: PrivilegeElevation) -> GuestConfigV1 {
     GuestConfigV1 {
         access: Some(GuestAccessConfigV1 {

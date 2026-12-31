@@ -68,6 +68,7 @@ async fn cutoff_is_durable_and_cannot_be_extended_or_transferred() {
         .report_withdrawal(
             pplx_space_node_runtime_core::proto::ReportExecutionWithdrawalRequest {
                 target: Some(early.clone()),
+                settlement_committed: false,
                 admission_closed: true,
                 tree_drained: true,
             },
@@ -82,6 +83,12 @@ async fn cutoff_is_durable_and_cannot_be_extended_or_transferred() {
         .unwrap_err();
     let first = service.arm_cutoff(request.clone(), caller()).await.unwrap();
     assert!(first.armed);
+    let capture = ExecutionCutoffTarget {
+        sandbox_id: target.sandbox_id.clone(),
+        execution_id: target.execution_id.clone(),
+        ..Default::default()
+    };
+    service.inspect_cutoff(capture.clone()).await.unwrap_err();
     assert_eq!(
         service.arm_cutoff(request.clone(), caller()).await.unwrap(),
         first
@@ -117,6 +124,7 @@ async fn cutoff_is_durable_and_cannot_be_extended_or_transferred() {
     use pplx_space_node_runtime_core::proto::ReportExecutionWithdrawalRequest;
     let mut report = ReportExecutionWithdrawalRequest {
         target: Some(target.clone()),
+        settlement_committed: false,
         admission_closed: false,
         tree_drained: true,
     };
@@ -152,6 +160,7 @@ async fn cutoff_is_durable_and_cannot_be_extended_or_transferred() {
         done
     );
     service.require_unfenced(sandbox, execution).unwrap();
+    service.inspect_cutoff(capture).await.unwrap();
     service
         .arm_cutoff(request.clone(), caller())
         .await
@@ -172,7 +181,20 @@ async fn cutoff_is_durable_and_cannot_be_extended_or_transferred() {
         .arm_cutoff(request.clone(), caller())
         .await
         .unwrap_err();
+    store.mark_stopped(sandbox, execution).unwrap();
+    recovered
+        .check_parsed_execution(sandbox, execution, None, true)
+        .await
+        .unwrap();
+    recovered
+        .check_parsed_execution(sandbox, execution, None, false)
+        .await
+        .unwrap_err();
     store.write(sandbox, successor).unwrap();
+    recovered
+        .check_parsed_execution(sandbox, execution, None, true)
+        .await
+        .unwrap_err();
     assert_eq!(recovered.inspect_cutoff(early).await.unwrap(), closed);
     assert!(store.cutoffs().unwrap().is_empty());
     let mut failed = RuntimeSupervisorService {
@@ -207,8 +229,34 @@ async fn cutoff_is_durable_and_cannot_be_extended_or_transferred() {
         .await
         .unwrap();
     assert!(store.read(sandbox).unwrap().is_none());
-    let stopped = recovered.inspect_cutoff(target).await.unwrap();
+    let stopped = recovered.inspect_cutoff(target.clone()).await.unwrap();
     assert!(stopped.stopped_at.is_some() && !stopped.armed);
+    let operation = *uuid::Uuid::parse_str(&target.operation_id)
+        .unwrap()
+        .as_bytes();
+    assert!(
+        store
+            .cutoff(sandbox, successor, operation)
+            .unwrap()
+            .is_some()
+    );
+    let ack = ReportExecutionWithdrawalRequest {
+        target: Some(target.clone()),
+        settlement_committed: true,
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        recovered
+            .report_withdrawal(ack.clone(), caller())
+            .await
+            .unwrap();
+    }
+    assert!(
+        store
+            .cutoff(sandbox, successor, operation)
+            .unwrap()
+            .is_none()
+    );
     let fresh = RuntimeSupervisorService {
         execution_store: store,
         ..Default::default()
@@ -240,6 +288,43 @@ async fn cutoff_is_durable_and_cannot_be_extended_or_transferred() {
             assert!(fresh.execution_store.read(sandbox).unwrap().is_none());
         } else {
             result.unwrap();
+            fresh
+                .retire_execution_owned(
+                    pplx_space_node_runtime_core::proto::RetireExecutionRequest {
+                        sandbox_id: sandbox.to_string(),
+                        execution_id: id.to_string(),
+                    },
+                    caller(),
+                )
+                .await
+                .unwrap();
+            let restarted = RuntimeSupervisorService {
+                execution_store: fresh.execution_store.clone(),
+                ..Default::default()
+            };
+            let mut delayed = target.clone();
+            delayed.execution_id = id.to_string();
+            assert!(
+                restarted
+                    .inspect_cutoff(delayed)
+                    .await
+                    .unwrap()
+                    .stopped_at
+                    .is_some()
+            );
+            let error = restarted
+                .bind_execution_owned(
+                    pplx_space_node_runtime_core::proto::BindExecutionRequest {
+                        sandbox_id: sandbox.to_string(),
+                        execution_id: id.to_string(),
+                        previous_id: None,
+                    },
+                    caller(),
+                    restarted.runtime_lock(sandbox).write_owned().await,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         }
     }
 }

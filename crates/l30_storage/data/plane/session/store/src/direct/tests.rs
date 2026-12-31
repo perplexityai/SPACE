@@ -379,6 +379,20 @@ async fn exercise_claim(
     assert!(observe(Evidence::TreeDrained).await?);
     assert!(pending(pool, node_id, None).await?.is_empty());
     assert!(!crate::close_exited_process_session(pool, "dps_next", None, "dps_next").await?);
+    let closed = live_session_route(pool, "dps_next", None).await?.unwrap();
+    assert!(closed.guarded && closed.backend_process_id.as_deref() == Some("dps_next"));
+    assert!(grants::subject(pool, "dps_next").await?.is_none());
+    assert!(
+        !crate::refresh_live_attach_token(
+            pool,
+            "dps_next",
+            "replacement",
+            grant.expires_at,
+            grant.start_by,
+            Some(actor_id)
+        )
+        .await?
+    );
     let output = |epoch| {
         grants::retained(
             pool,

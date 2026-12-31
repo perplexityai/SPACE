@@ -323,7 +323,7 @@ impl KubernetesSubstrate {
             let mut setup = PerSandboxSetup::from_create_request(&request);
             setup.auto_lifecycle = self
                 .store
-                .auto_lifecycle_policy_after_claim(sandbox_id)
+                .auto_lifecycle_policy_after_claim(sandbox_id, request.network_policy_generation)
                 .await?;
             let cold_metadata = setup.into_cold_pod_metadata(cold_network_policy_generation)?;
             let fork_restore = request

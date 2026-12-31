@@ -42,7 +42,7 @@ use crate::{
     routes::{
         AppState,
         mirror::{
-            RouteIdempotency, RouteSessionCreate, create_command_session, create_session,
+            RouteIdempotency, RouteSessionCreate, command_with_approval, create_session,
             create_terminal_session_for_sandbox, idempotency_key, validate_process_request,
             validate_terminal_size,
         },
@@ -151,6 +151,10 @@ pub async fn create_process_session(
     Ok((StatusCode::CREATED, Json(session)))
 }
 
+fn unapproved() -> PublicApiError {
+    PublicApiError::forbidden("command lacks a current bound approval")
+}
+
 pub async fn create_command(
     State(state): State<AppState>,
     Extension(AuthOrg(org)): Extension<AuthOrg>,
@@ -169,17 +173,76 @@ pub async fn create_command(
     }
     let lifecycle = sandbox_lifecycle(&sandbox)?;
     let admission = command_admission(lifecycle, &sandbox.auto_lifecycle);
-    let command = create_command_session(
-        &state.public_session_store(),
-        org.id,
-        actor.id,
+    let store = state.public_session_store();
+    let approval = if let Some(reference) = headers.get("x-space-launch-approval") {
+        if !state
+            .command_stream
+            .as_ref()
+            .is_some_and(|proxy| proxy.supports_guarded())
+            || lifecycle != SandboxLifecycle::Started
+            || std::env::var("SPACE_POLICY_DISPATCH").as_deref() != Ok("1")
+            || headers.get_all("x-space-launch-approval").iter().count() != 1
+        {
+            return Err(unapproved());
+        }
+        let grant = state
+            .sandbox_controller
+            .approved_command(
+                &state.pool,
+                &sandbox,
+                actor.id,
+                &request,
+                reference.to_str().map_err(|_| unapproved())?,
+            )
+            .await
+            .map_err(|()| unapproved())?;
+        // Only a negotiated guarded stream may reserve the use. A JSON
+        // preview has no session, attach token or idempotency record.
+        if !event_stream {
+            if grant.start_by <= OffsetDateTime::now_utc() {
+                return Err(unapproved());
+            }
+            return Ok((
+                [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+                Json(serde_json::json!({
+                    "operation": grant.specification.name,
+                    "executable": grant.specification.executable,
+                    "sandbox": sandbox_id,
+                    "revision": grant.revision,
+                    "expires_at": grant.expires_at.unix_timestamp(),
+                    "scope": "single_process_tree",
+                    "emergency_stop": "whole_sandbox",
+                    "additional_filesystem_access": false,
+                    "additional_network_access": false
+                })),
+            )
+                .into_response());
+        }
+        Some(grant)
+    } else {
+        None
+    };
+    let command = command_with_approval(
+        &store,
+        (org.id, actor.id),
         sandbox_id,
         request,
         RouteIdempotency {
             key: idempotency_key,
             path_template: OperationPathTemplate::new(COMMAND_PATH_TEMPLATE),
         },
-        || admit(admission, sandbox_id, lifecycle),
+        approval.as_ref(),
+        || {
+            // Only a new session needs launch time. A matching replay refreshes
+            // its attach token without authorizing another start.
+            if approval
+                .as_ref()
+                .is_some_and(|g| g.start_by <= OffsetDateTime::now_utc())
+            {
+                return Err(unapproved());
+            }
+            admit(admission, sandbox_id, lifecycle)
+        },
     )
     .await?;
     if admission == CommandAdmission::AdmitAndWake {
@@ -197,11 +260,44 @@ pub async fn create_command(
     // Streaming is negotiated after the create, so validation, owner scope,
     // idempotency replay, and their errors are identical in both modes, apart
     // from the pty check above.
+    let assertion = if approval.is_some() {
+        let subject = store
+            .guarded_subject(command.session_id)
+            .await
+            .map_err(|_| PublicApiError::internal())?
+            .filter(|s| s.actor_id == actor.id && s.org_id == org.id && s.sandbox_id == sandbox.id)
+            .ok_or_else(unapproved)?;
+        Some(
+            state
+                .sandbox_controller
+                .route_ed25519_authority
+                .as_ref()
+                .ok_or_else(unapproved)?
+                .attest_attach(&pplx_space_api_route::ed25519::GuardedAttach {
+                    actor: &actor.id.to_string(),
+                    org: &org.id.to_string(),
+                    sandbox: &sandbox.id.to_string(),
+                    session: &command.session_id.to_string(),
+                    epoch: subject.session_epoch,
+                    org_epoch: subject.org_epoch,
+                    scope: SessionKind::Process.connect_scope().as_str(),
+                    token_hash: &subject.token_hash,
+                })
+                .map_err(|_| PublicApiError::internal())?,
+        )
+    } else {
+        None
+    };
     if event_stream
         && let Some(proxy) = state.command_stream.as_ref()
-        && let Some(response) = proxy.stream(&command).await
+        && let Some(response) = proxy.stream(&command, assertion.as_deref()).await
     {
         return Ok(response);
+    }
+    if approval.is_some() {
+        return Err(PublicApiError::service_unavailable(
+            "guarded stream unavailable",
+        ));
     }
     Ok((StatusCode::CREATED, Json(command)).into_response())
 }
@@ -620,20 +716,213 @@ pub async fn create_protocol_session(
     Ok((StatusCode::CREATED, Json(session)))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadApproval {
+    request_id: uuid::Uuid,
+    operation_id: uuid::Uuid,
+    actor: String,
+    org: String,
+    sandbox: String,
+    session: String,
+    session_epoch: i64,
+    org_epoch: i64,
+    #[serde(with = "time::serde::rfc3339")]
+    expires_at: OffsetDateTime,
+    read: ReadScope,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum ReadScope {
+    Outcome,
+    Output { cursor: u64 },
+}
+
+// A bounded Connect-only read. Never reopen a session, mint a token or
+// fall back to Start when the guest no longer holds the requested cursor.
+async fn read_guarded(
+    state: &AppState,
+    sandbox: &Sandbox,
+    actor: pplx_space_accounts::UserId,
+    session: &str,
+    proof: &str,
+) -> Result<Response, PublicApiError> {
+    use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use pplx_space_public_api::DataPlaneServerFrame as Frame;
+    use pplx_space_sbx_mgr_client::{
+        operations::{ConnectProcessRequest, process_event::Event},
+        proto::SpacedConnectProcessRequest,
+    };
+    let denied = || PublicApiError::forbidden("guarded read not authorized");
+    let (reference, key, record) = state
+        .sandbox_controller
+        .resolver_record(proof)
+        .await
+        .ok_or_else(denied)?;
+    let payload = state
+        .sandbox_controller
+        .route_ed25519_authority
+        .as_ref()
+        .and_then(|authority| authority.approved_read(key, record.trim()))
+        .ok_or_else(denied)?;
+    let read: ReadApproval = serde_json::from_slice(&payload).map_err(|_| denied())?;
+    let remaining = read.expires_at - OffsetDateTime::now_utc();
+    if read.request_id != reference
+        || read.actor != actor.to_string()
+        || read.org != sandbox.org_id.to_string()
+        || read.sandbox != sandbox.id.to_string()
+        || read.session != session
+        || !remaining.is_positive()
+        || remaining > time::Duration::seconds(30)
+    {
+        return Err(denied());
+    }
+    let authorized = || {
+        crate::public_sessions::grants::retained(
+            &state.pool,
+            actor,
+            sandbox.org_id,
+            sandbox.id,
+            session,
+            read.operation_id,
+            (read.session_epoch, read.org_epoch),
+        )
+    };
+    let receipt = authorized()
+        .await
+        .map_err(|_| PublicApiError::internal())?
+        .filter(|_| OffsetDateTime::now_utc() < read.expires_at)
+        .ok_or_else(denied)?;
+    let no_store = [(axum::http::header::CACHE_CONTROL, "private, no-store")];
+    let ReadScope::Output { mut cursor } = read.read else {
+        return Ok((no_store, Json(serde_json::json!({
+            "started": receipt.started, "outcome": receipt.outcome, "withdrawn": receipt.withdrawn
+        }))).into_response());
+    };
+    let dispatch = receipt.output_dispatch.ok_or_else(denied)?;
+    let budget = remaining
+        .unsigned_abs()
+        .min(std::time::Duration::from_secs(5));
+    let unavailable = || PublicApiError::service_unavailable("retained output unavailable");
+    let page = async {
+        let mut stream = state
+            .sandbox_controller
+            .spaced_connect_process(
+                &state.pool,
+                sandbox,
+                SandboxApiMetricIdentity::native("process_connect"),
+                SpacedConnectProcessRequest {
+                    sandbox_id: sandbox.id.to_string(),
+                    operation: Some(ConnectProcessRequest {
+                        process_id: session.to_owned(),
+                        dispatch_id: Some(dispatch.as_bytes().to_vec()),
+                        output_cursor: Some(cursor),
+                        ..Default::default()
+                    }),
+                },
+                budget,
+            )
+            .await
+            .map_err(controller_error)?;
+        let mut frames = Vec::new();
+        let mut complete = false;
+        let mut remaining = 256 * 1024_usize;
+        while frames.len() < 64 && remaining != 0 {
+            let event = stream
+                .message()
+                .await
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?;
+            if event.process_id != session {
+                return Err(denied());
+            }
+            let (stdout, output) = match event.event {
+                Some(Event::Connected(c))
+                    if c.output_cursor == Some(cursor) && frames.is_empty() =>
+                {
+                    continue;
+                }
+                Some(Event::Stdout(o)) => (true, o),
+                Some(Event::Stderr(o)) => (false, o),
+                Some(Event::Exit(_)) => {
+                    complete = true;
+                    break;
+                }
+                _ => return Err(unavailable()),
+            };
+            let Some(left) = remaining.checked_sub(output.data.len()) else {
+                if frames.is_empty() {
+                    return Err(unavailable());
+                }
+                break;
+            };
+            remaining = left;
+            cursor = cursor.checked_add(1).ok_or_else(unavailable)?;
+            let data_base64 = STANDARD.encode(output.data);
+            frames.push(if stdout {
+                Frame::Stdout {
+                    seq: cursor,
+                    data_base64,
+                }
+            } else {
+                Frame::Stderr {
+                    seq: cursor,
+                    data_base64,
+                }
+            });
+        }
+        let fresh = authorized()
+            .await
+            .map_err(|_| PublicApiError::internal())?
+            .ok_or_else(denied)?;
+        if fresh.output_dispatch != Some(dispatch) || OffsetDateTime::now_utc() >= read.expires_at {
+            return Err(denied());
+        }
+        Ok((
+            no_store,
+            Json(serde_json::json!({"frames":frames,"cursor":cursor,"complete":complete})),
+        )
+            .into_response())
+    };
+    tokio::time::timeout(budget, page)
+        .await
+        .map_err(|_| unavailable())?
+}
+
 pub async fn get_session(
     State(state): State<AppState>,
     Extension(AuthOrg(org)): Extension<AuthOrg>,
     authorized: Option<Extension<AuthorizedSandbox>>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
     Path((sandbox_id, session_id)): Path<(String, String)>,
-) -> Result<Json<PublicSession>, PublicApiError> {
+) -> Result<Response, PublicApiError> {
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
-    let _sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
+    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, sandbox_id).await?;
     let session_id = parse_session_id(&session_id)?;
+    if let Some(proof) = headers.get("x-space-read-approval") {
+        let Some(Extension(AuthUser(actor))) = user else {
+            return Err(unapproved());
+        };
+        if headers.get_all("x-space-read-approval").iter().count() != 1 {
+            return Err(unapproved());
+        }
+        return read_guarded(
+            &state,
+            &sandbox,
+            actor.id,
+            &session_id.to_string(),
+            proof.to_str().map_err(|_| unapproved())?,
+        )
+        .await;
+    }
     let store = state.public_session_store();
     let Some(session) = store.fetch_session(org.id, sandbox_id, session_id).await? else {
         return Err(PublicApiError::not_found("session not found"));
     };
-    Ok(Json(session))
+    Ok(Json(session).into_response())
 }
 
 pub async fn list_sessions(

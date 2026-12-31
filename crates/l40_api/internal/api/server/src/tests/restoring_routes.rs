@@ -193,6 +193,7 @@ async fn session_route_to_a_restoring_sandbox_waits_for_its_restore() -> TestRes
             .service
             .resolve_data_plane_session_route(data_plane_request(
                 ResolveDataPlaneSessionRouteRequest {
+                    guarded_subject: None,
                     session_id: session_id.clone(),
                     protocol_session_id: None,
                     token_sha256: None,

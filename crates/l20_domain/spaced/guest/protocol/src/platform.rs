@@ -7,7 +7,7 @@ use crate::proto::operations::{ConfinementAck, ConfinementLevel, ConfinementProf
 impl crate::proto::operations::StartRequest {
     /// A spent dispatch cannot be interpreted as an ordinary start, even if
     /// a forwarding layer accidentally strips confinement.
-    pub fn dispatch(&self) -> Result<Option<&crate::proto::operations::ProcessDispatch>, Status> {
+    pub fn dispatch(&self) -> Result<Option<&crate::proto::operations::DispatchStart>, Status> {
         let Some(policy) = &self.confinement else {
             return Ok(None);
         };
@@ -15,7 +15,6 @@ impl crate::proto::operations::StartRequest {
             return Ok(None);
         };
         if policy.limits.is_some()
-            || policy.expected.is_none()
             || !self.command.is_empty()
             || self.cwd.is_some()
             || !self.env.is_empty()

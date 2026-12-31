@@ -872,9 +872,8 @@ pub(crate) async fn bridge_process_session(
                                         RETAINED_START_SEARCH_TIMEOUT,
                                         exited_process_retained_start(
                                             &mut client,
-                                            &attached.sandbox_id,
+                                            &attached,
                                             &current_process_id,
-                                            attached.space_api_route_token.as_ref(),
                                             output_seq,
                                             UNPOSITIONED_SEQ_BASE - 1,
                                         ),
@@ -904,10 +903,9 @@ pub(crate) async fn bridge_process_session(
                                 .map_err(|_| StreamBridgeError::ClientClosed)?;
                                 stream = connect_process_stream(
                                     &mut client,
-                                    &attached.sandbox_id,
+                                    &attached,
                                     &current_process_id,
                                     reopen_at,
-                                    attached.space_api_route_token.as_ref(),
                                 )
                                 .await
                                 .map_err(process_not_retained)?;
@@ -950,10 +948,9 @@ pub(crate) async fn bridge_process_session(
                                         WorkerApiClient::new(wrap_grpc_client_channel(channel));
                                     let stream = connect_process_stream(
                                         &mut reconnect_client,
-                                        &refreshed.sandbox_id,
+                                        &refreshed,
                                         &current_process_id,
                                         output_position(output_seq),
-                                        refreshed.space_api_route_token.as_ref(),
                                     )
                                     .await?;
                                     Ok((reconnect_client, stream))
@@ -1034,10 +1031,9 @@ pub(crate) async fn bridge_process_session(
                                         WorkerApiClient::new(wrap_grpc_client_channel(channel));
                                     stream = connect_process_stream(
                                         &mut client,
-                                        &refreshed.sandbox_id,
+                                        &refreshed,
                                         &current_process_id,
                                         output_position(output_seq),
-                                        refreshed.space_api_route_token.as_ref(),
                                     )
                                     .await?;
                                     send_server_frame(

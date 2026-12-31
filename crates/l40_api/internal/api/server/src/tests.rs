@@ -127,6 +127,77 @@ async fn serve_reviewed(
     })
 }
 
+#[cfg(feature = "kubernetes")]
+#[tokio::test]
+async fn dispatch_recovery_requires_a_reviewed_worker_and_its_own_grant() -> TestResult {
+    use pplx_space_rpc_auth::test_support::{
+        pod_bound_service_account_status, projected_token, service_account_status,
+    };
+    let fixture = cluster_fixture().await?.expect("Postgres required");
+    let pool = &fixture.db.pool;
+    let node = insert_k8s_node(pool, "127.0.0.1".parse()?, "worker").await?;
+    let uid = Uuid::now_v7().to_string();
+    substrate_scope::name_k8s_node(
+        pool,
+        NodeId::from_uuid(node),
+        pplx_space_node_model::NodeRole::Worker,
+        "dispatch-node",
+        &uid,
+        None,
+    )
+    .await?;
+    let tokens = ["worker", "stale", "missing", "other"].map(projected_token);
+    let reviewed = tokens.clone();
+    let mut server = serve_reviewed(
+        fixture.service,
+        "dispatch-worker,other",
+        None,
+        None,
+        move |spec| {
+            let index = reviewed
+                .iter()
+                .position(|token| Some(token) == spec.token.as_ref())
+                .unwrap();
+            let account = if index == 3 {
+                "system:serviceaccount:space:other"
+            } else {
+                "system:serviceaccount:space:dispatch-worker"
+            };
+            if index == 2 {
+                return service_account_status("space-cluster-api", account);
+            }
+            pod_bound_service_account_status(
+                "space-cluster-api",
+                account,
+                "dispatch-node",
+                if index == 1 { "stale" } else { &uid },
+            )
+        },
+    )
+    .await?;
+    for (index, token) in tokens
+        .iter()
+        .map(String::as_str)
+        .chain([REVIEWED_STATIC_TOKEN])
+        .enumerate()
+    {
+        let mut request = Request::new(crate::proto::GetNodeSandboxDesiredStateRequest {
+            dispatch_cursor: Some(Default::default()),
+            ..Default::default()
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse()?);
+        let result = server.client.get_node_sandbox_desired_state(request).await;
+        if index == 0 {
+            assert!(result?.into_inner().pending_dispatches.is_empty());
+        } else {
+            assert_eq!(result.unwrap_err().code(), Code::PermissionDenied);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn transfer_registry_covers_kubernetes_sources() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
@@ -2771,6 +2842,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
     }
 
     let mut request = Request::new(GetNodeSandboxDesiredStateRequest {
+        dispatch_cursor: None,
         node_id: node_id.to_string(),
         sandbox_ids: vec![
             sandbox_id.to_string(),
@@ -2811,6 +2883,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
     .await?;
 
     let mut request = Request::new(GetNodeSandboxDesiredStateRequest {
+        dispatch_cursor: None,
         node_id: node_id.to_string(),
         sandbox_ids: vec![
             sandbox_id.to_string(),
@@ -2861,6 +2934,7 @@ async fn data_plane_route_resolve_without_attach_token_requires_the_edge_identit
     insert_active_execution(&fixture.db.pool, sandbox_id, "10.80.0.42", 42).await?;
     insert_data_plane_session(&fixture.db.pool, &session_id, sandbox_id).await?;
     let tokenless = || ResolveDataPlaneSessionRouteRequest {
+        guarded_subject: None,
         session_id: session_id.clone(),
         protocol_session_id: None,
         token_sha256: None,
@@ -2915,6 +2989,7 @@ async fn data_plane_route_resolve_hydrates_backend_and_bumps_generation() -> Tes
     let response = fixture
         .service
         .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id: session_id.clone(),
             protocol_session_id: None,
             token_sha256: None,
@@ -2959,6 +3034,7 @@ async fn data_plane_route_resolve_hydrates_backend_and_bumps_generation() -> Tes
     let pending = fixture
         .service
         .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id: session_id.clone(),
             protocol_session_id: None,
             token_sha256: None,
@@ -2975,6 +3051,7 @@ async fn data_plane_route_resolve_hydrates_backend_and_bumps_generation() -> Tes
     let migrated = fixture
         .service
         .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id,
             protocol_session_id: None,
             token_sha256: None,
@@ -3050,6 +3127,7 @@ async fn data_plane_route_resolve_mints_service_port_route_token_for_port_sessio
     let response = fixture
         .service
         .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id: session_id.clone(),
             protocol_session_id: None,
             token_sha256: None,
@@ -3083,6 +3161,7 @@ async fn data_plane_route_resolve_mints_service_port_route_token_for_port_sessio
     let error = fixture
         .service
         .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id,
             protocol_session_id: None,
             token_sha256: None,
@@ -3117,6 +3196,7 @@ async fn data_plane_route_resolve_reports_missing_k8s_backend_endpoint() -> Test
     let err = fixture
         .service
         .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id,
             protocol_session_id: None,
             token_sha256: None,
@@ -3240,6 +3320,7 @@ async fn data_plane_process_binding_is_idempotent_and_conflict_checked() -> Test
     let route = fixture
         .service
         .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id: session_id.clone(),
             protocol_session_id: None,
             token_sha256: None,
@@ -3261,6 +3342,43 @@ async fn data_plane_process_binding_is_idempotent_and_conflict_checked() -> Test
         .await
         .expect_err("second process id should be rejected");
     assert_eq!(conflict.code(), Code::AlreadyExists);
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_claim_requires_an_authenticated_worker_not_an_edge() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let peer = std::net::Ipv4Addr::new(192, 0, 2, 43);
+    insert_data_plane_worker_node(&fixture.db.pool, NodeId::new(), &peer.to_string()).await?;
+    assert_eq!(
+        pplx_space_node_registration_store::lookup::live_nodes_at_address(
+            &fixture.db.pool,
+            peer.into()
+        )
+        .await?
+        .len(),
+        1
+    );
+    for caller in [
+        None,
+        Some(pplx_space_rpc_auth::NodeApiAuthenticatedCaller::data_plane_edge_for_test()),
+    ] {
+        let mut request = request_from_node(
+            crate::proto::ClaimProcessDispatchRequest::default(),
+            peer.into(),
+        );
+        if let Some(caller) = caller {
+            request.extensions_mut().insert(caller);
+        }
+        let error = fixture
+            .service
+            .claim_process_dispatch(request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::PermissionDenied);
+    }
     Ok(())
 }
 
@@ -3456,6 +3574,7 @@ async fn data_plane_route_resolve_validates_token_and_scope() -> TestResult {
 
     // Valid attach credentials work without tokenless refresh authority.
     let mut request = Request::new(ResolveDataPlaneSessionRouteRequest {
+        guarded_subject: None,
         session_id: session_id.clone(),
         protocol_session_id: None,
         token_sha256: Some("tokenhash".to_string()),
@@ -3478,6 +3597,7 @@ async fn data_plane_route_resolve_validates_token_and_scope() -> TestResult {
     let invalid_token = fixture
         .service
         .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id: session_id.clone(),
             protocol_session_id: None,
             token_sha256: Some("wrong".to_string()),
@@ -3491,6 +3611,7 @@ async fn data_plane_route_resolve_validates_token_and_scope() -> TestResult {
     let invalid_scope = fixture
         .service
         .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id,
             protocol_session_id: None,
             token_sha256: Some("tokenhash".to_string()),

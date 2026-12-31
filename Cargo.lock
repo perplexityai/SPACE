@@ -6283,6 +6283,7 @@ dependencies = [
  "rand 0.10.2",
  "rcgen",
  "regex",
+ "reqwest",
  "rstest",
  "schemars 1.2.2",
  "serde",
@@ -7762,10 +7763,12 @@ dependencies = [
 name = "pplx-space-net-egress-profiles"
 version = "0.8.4"
 dependencies = [
+ "hex",
  "pplx-space-net-common",
  "rstest",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "thiserror 2.0.20",
 ]
 
@@ -10876,6 +10879,7 @@ dependencies = [
  "pplx-space-metrics-emit",
  "pplx-space-native-files",
  "pplx-space-net-common",
+ "pplx-space-net-egress-profiles",
  "pplx-space-node-api-client",
  "pplx-space-node-model",
  "pplx-space-observability",

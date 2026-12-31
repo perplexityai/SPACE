@@ -1978,7 +1978,10 @@ impl KubernetesSubstrate {
 
         let auto_lifecycle = match self
             .store
-            .auto_lifecycle_policy_after_claim(sandbox.id)
+            .auto_lifecycle_policy_after_claim(
+                sandbox.id,
+                u64::try_from(sandbox.network_policy_generation).unwrap_or(0),
+            )
             .await
         {
             Ok(policy) => policy,

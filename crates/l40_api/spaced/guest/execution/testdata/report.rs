@@ -10,13 +10,15 @@ fn main() {
         std::fs::read("/etc/passwd").unwrap_err().kind(),
         ErrorKind::PermissionDenied
     );
-    assert_eq!(
-        std::process::Command::new("/bin/true")
-            .status()
-            .unwrap_err()
-            .kind(),
-        ErrorKind::PermissionDenied
-    );
+    for program in ["/bin/true", "/fixture/other"] {
+        assert_eq!(
+            std::process::Command::new(program)
+                .spawn()
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
     assert_eq!(
         std::fs::write("/tmp/report-export/result", "report")
             .unwrap_err()

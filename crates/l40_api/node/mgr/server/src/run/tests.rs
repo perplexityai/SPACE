@@ -319,9 +319,21 @@ async fn drain_deadline_retains_mutex_until_owned_child_exits() {
 
 #[test]
 fn runtime_supervisor_activation_is_opt_in() {
-    assert!(!runtime_supervisor_activation_enabled(None));
-    assert!(!runtime_supervisor_activation_enabled(Some("false")));
-    assert!(runtime_supervisor_activation_enabled(Some("true")));
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("restart-required");
+    for flag in [None, Some("false")] {
+        assert!(!runtime_supervisor_activation_enabled(flag, &marker, true).unwrap());
+    }
+    assert!(runtime_supervisor_activation_enabled(Some("true"), &marker, true).unwrap());
+    std::fs::write(&marker, "").unwrap();
+    for flag in [None, Some("false")] {
+        assert!(!runtime_supervisor_activation_enabled(flag, &marker, false).unwrap());
+        assert!(matches!(
+            runtime_supervisor_activation_enabled(flag, &marker, true),
+            Err(RunNodeMgrError::RuntimeSupervisorStaged)
+        ));
+    }
+    assert!(runtime_supervisor_activation_enabled(Some("true"), &marker, true).unwrap());
 }
 
 #[test]

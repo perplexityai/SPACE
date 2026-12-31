@@ -504,9 +504,16 @@ impl proto::runtime_supervisor_server::RuntimeSupervisor for StubRuntimeSupervis
     }
     async fn inspect_execution_cutoff(
         &self,
-        _: Request<proto::ExecutionCutoffTarget>,
+        request: Request<proto::ExecutionCutoffTarget>,
     ) -> Result<Response<proto::ExecutionCutoffStatus>, Status> {
-        Err(refused("InspectExecutionCutoff"))
+        let target = request.into_inner();
+        if !target.operation_id.is_empty() || !target.dispatch_id.is_empty() {
+            return Err(refused("InspectExecutionCutoff"));
+        }
+        Ok(Response::new(proto::ExecutionCutoffStatus {
+            target: Some(target),
+            ..Default::default()
+        }))
     }
     async fn bind_execution(
         &self,

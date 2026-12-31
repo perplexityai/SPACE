@@ -538,6 +538,30 @@ impl ProcessLaunch {
     /// the outcome, so a same-key retry replays it.
     async fn run(self, operation: IdempotencyOperation) -> Result<LaunchedProcess, Status> {
         let process_id = self.process_id.clone();
+        #[cfg(target_os = "linux")]
+        let handoff = match (&self.timeout, &self.process_reservation.tree) {
+            (Some(ProcessTimeout::Withdraw(at)), Some(tree)) => Some((*at, tree.clone())),
+            _ => None,
+        };
+        #[cfg(target_os = "linux")]
+        let launched = if let Some((at, tree)) = handoff {
+            let publish = self.publish();
+            tokio::pin!(publish);
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(at.into()) => {
+                    // Never drop adoption: the launcher still owns the child.
+                    if let Err(error) = tree.drain() {
+                        tracing::warn!(%error, "handoff withdrawal pending");
+                    }
+                    publish.await
+                }
+                result = &mut publish => result,
+            }
+        } else {
+            self.publish().await
+        };
+        #[cfg(not(target_os = "linux"))]
         let launched = self.publish().await;
         operation.complete(match &launched {
             Ok(launch) => Ok(IdempotencyRecord::ProcessStarted {
@@ -968,15 +992,15 @@ struct DispatchClaim {
     digest: [u8; 32],
     end: SystemTime,
     // None: closed before handoff. Otherwise only cgroup removal proves drainage.
-    removed: Option<Arc<std::sync::Mutex<bool>>>,
+    tree: Option<Arc<crate::placement::DispatchTree>>,
 }
 
 #[cfg(target_os = "linux")]
 impl DispatchClaim {
     fn drained(&self) -> bool {
-        self.removed
+        self.tree
             .as_ref()
-            .is_none_or(|removed| removed.try_lock().is_ok_and(|done| *done))
+            .is_none_or(|tree| tree.removed.try_lock().is_ok_and(|done| *done))
     }
 }
 
@@ -1001,9 +1025,9 @@ impl StartGate {
 
     fn deadline(
         dispatch: &ProcessDispatch,
+        start_by: Option<prost_types::Timestamp>,
     ) -> Result<((SystemTime, Instant), ProcessTimeout), Status> {
-        let start = dispatch
-            .start_by
+        let start = start_by
             .and_then(|t| SystemTime::try_from(t).ok())
             .ok_or_else(|| Status::invalid_argument("missing dispatch deadline"))?;
         let end = dispatch
@@ -1035,10 +1059,10 @@ impl StartGate {
         Ok(((start, monotonic), ProcessTimeout::Withdraw(withdraw)))
     }
 
-    fn settle(
+    pub(super) fn settle(
         &mut self,
         dispatch: &ProcessDispatch,
-        removed: Option<Arc<std::sync::Mutex<bool>>>,
+        tree: Option<Arc<crate::placement::DispatchTree>>,
     ) -> Result<DispatchClosure, Status> {
         use prost::Message;
         use sha2::{Digest, Sha256};
@@ -1051,23 +1075,25 @@ impl StartGate {
         if self.spent.len() >= EVICTED_PROCESS_ID_LIMIT {
             self.reclaim(SystemTime::now());
         }
-        if removed.is_some() && self.replay_floor.is_some_and(|floor| end <= floor) {
+        if tree.is_some() && self.replay_floor.is_some_and(|floor| end <= floor) {
             return Err(Status::deadline_exceeded("dispatch replay window closed"));
         }
-        // Inspection never returns the one-use send deadline.
-        let mut identity = dispatch.clone();
-        identity.start_by = None;
-        let digest: [u8; 32] = Sha256::digest(identity.encode_to_vec()).into();
+        let digest: [u8; 32] = Sha256::digest(dispatch.encode_to_vec()).into();
         let tree_drained = match self.spent.get(&operation) {
             Some(prior) if prior.digest != digest => {
                 return Err(Status::failed_precondition("dispatch binding changed"));
             }
-            Some(_) if removed.is_some() => {
+            Some(_) if tree.is_some() => {
                 return Err(Status::failed_precondition(
                     "dispatch already consumed or closed",
                 ));
             }
-            Some(claim) => claim.drained(),
+            Some(claim) => {
+                if let Some(tree) = &claim.tree {
+                    tree.progress.cancel();
+                }
+                claim.drained()
+            }
             None if self.replay_floor.is_some_and(|floor| end <= floor) => true,
             None => {
                 if self.spent.len() >= EVICTED_PROCESS_ID_LIMIT {
@@ -1075,15 +1101,9 @@ impl StartGate {
                         "dispatch replay capacity exhausted",
                     ));
                 }
-                let closed = removed.is_none();
-                self.spent.insert(
-                    operation,
-                    DispatchClaim {
-                        digest,
-                        end,
-                        removed,
-                    },
-                );
+                let closed = tree.is_none();
+                self.spent
+                    .insert(operation, DispatchClaim { digest, end, tree });
                 closed
             }
         };
@@ -1096,7 +1116,7 @@ impl StartGate {
 
 struct ProcessRecord {
     #[cfg(target_os = "linux")]
-    tree: Option<crate::placement::DispatchTree>,
+    tree: Option<Arc<crate::placement::DispatchTree>>,
     dispatch_id: Option<[u8; 16]>,
     scope: LaunchScope,
     // Start keys can outlive registry eviction and reuse of a caller's ID.
@@ -1210,7 +1230,7 @@ impl ProcessRegistry {
 
 struct ProcessRecordReservation {
     #[cfg(target_os = "linux")]
-    tree: Option<crate::placement::DispatchTree>,
+    tree: Option<Arc<crate::placement::DispatchTree>>,
     dispatch_id: Option<[u8; 16]>,
     scope: LaunchScope,
     record_slot: OwnedSemaphorePermit,
@@ -2751,7 +2771,7 @@ fn kill_spawned_child(child: &mut std::process::Child) {
 
 #[cfg(target_os = "linux")]
 async fn drain_dispatch_tree(
-    tree: Option<&crate::placement::DispatchTree>,
+    tree: Option<&Arc<crate::placement::DispatchTree>>,
     shutdown: &CancellationToken,
 ) {
     let Some(tree) = tree else { return };
@@ -2841,29 +2861,24 @@ impl Process for ExecutionService {
         #[cfg(target_os = "linux")]
         {
             let dispatch = request.into_inner();
-            if self
-                .confinement_ack()?
-                .is_none_or(|ack| ack.service_generation != dispatch.daemon_id)
-            {
+            if self.inner.dispatch_daemon.get() != Some(&dispatch.daemon_id) {
                 return Err(Status::failed_precondition("dispatch daemon mismatch"));
             }
-            let mut closure = self
-                .inner
-                .start_gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .settle(&dispatch, None)?;
-            if !closure.tree_drained {
-                let id = ProcessId::parse(&dispatch.process_id).map_err(invalid_argument_status)?;
-                if let Some(record) = self.inner.processes.get_record(&id)
-                    && record
-                        .dispatch_id
-                        .as_ref()
-                        .is_some_and(|id| id.as_slice() == dispatch.dispatch_id)
-                    && let Some(tree) = &record.tree
-                {
-                    closure.tree_drained = tree.drain().map_err(map_io_error)?;
-                }
+            let (mut closure, tree) = {
+                let mut gate = self
+                    .inner
+                    .start_gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let closure = gate.settle(&dispatch, None)?;
+                let tree = gate
+                    .spent
+                    .get(dispatch.operation_id.as_slice())
+                    .and_then(|claim| claim.tree.clone());
+                (closure, tree)
+            };
+            if let Some(tree) = tree {
+                closure.tree_drained = tree.drain().map_err(map_io_error)?;
             }
             Ok(Response::new(closure))
         }
@@ -2886,13 +2901,17 @@ impl Process for ExecutionService {
         )?;
         let received_at = Instant::now();
         #[cfg(target_os = "linux")]
-        let dispatch = request.get_ref().dispatch()?.cloned();
-        #[cfg(target_os = "linux")]
-        let (deadline, withdrawal) = dispatch
-            .as_ref()
-            .map(StartGate::deadline)
-            .transpose()?
-            .unzip();
+        let (dispatch, deadline, withdrawal) = match request.get_ref().dispatch()? {
+            Some(send) => {
+                use pplx_space_spaced_guest_protocol::proto::operations::dispatch_start::Target;
+                let Some(Target::Binding(binding)) = &send.target else {
+                    return Err(Status::permission_denied("missing dispatch binding"));
+                };
+                let (deadline, withdrawal) = StartGate::deadline(binding, send.start_by)?;
+                (Some(binding.clone()), Some(deadline), Some(withdrawal))
+            }
+            None => (None, None, None),
+        };
         #[cfg(not(target_os = "linux"))]
         let (deadline, withdrawal) = (None, None);
         #[cfg(target_os = "linux")]
@@ -3054,8 +3073,9 @@ impl Process for ExecutionService {
                 let id = uuid::Uuid::from_slice(&binding.dispatch_id)
                     .map_err(|_| Status::invalid_argument("invalid dispatch id"))?;
                 let (tree, placement) =
-                    crate::placement::DispatchTree::create(parent, id).map_err(map_io_error)?;
-                (Some(tree), Some(placement))
+                    crate::placement::DispatchTree::create(parent, id, spawn_progress.clone())
+                        .map_err(map_io_error)?;
+                (Some(Arc::new(tree)), Some(placement))
             }
             _ => (None, None),
         };
@@ -3194,7 +3214,7 @@ impl Process for ExecutionService {
                 );
                 let tree =
                     tree.ok_or_else(|| Status::failed_precondition("missing dispatch tree"))?;
-                gate.settle(binding, Some(tree.removed.clone()))?;
+                gate.settle(binding, Some(tree.clone()))?;
                 slot.tree = Some(tree);
             }
             (gate, slot)

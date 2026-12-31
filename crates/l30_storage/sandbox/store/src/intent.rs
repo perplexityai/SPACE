@@ -28,6 +28,37 @@ pub struct PolicyDependency {
     pub network_policy_generation: i64,
 }
 
+#[derive(sqlx::FromRow)]
+pub struct ActivationPolicy {
+    pub lifecycle: sqlx::types::Json<pplx_space_auto_lifecycle::AutoLifecyclePolicy>,
+    pub current: bool,
+    pub required_generation: Option<i64>,
+}
+
+/// Read the source fence and lifecycle in one snapshot. A missing definition
+/// matches only after refresh has removed its effective contribution.
+pub async fn activation_policy(
+    executor: impl Executor<'_>,
+    id: SandboxId,
+    revisions: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<ActivationPolicy>, DbError> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT s.auto_lifecycle_json AS lifecycle,
+            CASE WHEN s.network_policy_sources IS NULL THEN cardinality(s.egress_profiles) = 0
+                ELSE COALESCE((s.network_policy_sources->>'generation')::bigint = s.network_policy_generation
+                AND (s.network_policy_sources->'tenant' <> 'null'::jsonb
+                    OR s.network_policy_override_json IS NULL
+                    OR (s.network_policy_sources->>'template_revision')::bigint = t.network_policy_generation)
+                AND NOT EXISTS (SELECT 1 FROM unnest(s.egress_profiles) AS selected(name)
+                    WHERE s.network_policy_sources->'profile_revisions'->>selected.name
+                        IS DISTINCT FROM $2::jsonb->>selected.name), false) END AS current,
+            CASE WHEN cardinality(s.egress_profiles) > 0 OR
+                (s.network_policy_sources->'tenant' = 'null'::jsonb AND s.network_policy_override_json IS NOT NULL)
+                THEN s.network_policy_generation END AS required_generation
+         FROM sandboxes s LEFT JOIN templates t ON t.name = s.template_id WHERE s.id = $1"
+    )).bind(id).bind(sqlx::types::Json(revisions)).fetch_optional(executor.into_sqlx()).await?)
+}
+
 /// A fork freezes the same generation that supplied its other source fields.
 pub async fn fork_sources(
     executor: impl Executor<'_>,

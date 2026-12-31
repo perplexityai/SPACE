@@ -761,21 +761,21 @@ impl super::lifecycle_controller::LifecycleController {
             })
             .await?
             .into_inner();
-        let generation = response
+        let resident = response
             .sandboxes
             .into_iter()
             .find(|row| row.sandbox_id == id.to_string())
-            .ok_or_else(|| ControllerError::service_unavailable("resident execution is not known"))?
-            .execution_generation;
-        let policy = pplx_space_sandbox_store::auto_lifecycle_policy(db, id)
-            .await
-            .map_err(|error| {
-                db_contention_error(
-                    "failed to reload resume policy",
-                    &sandbox_store_db_error(error),
-                )
-            })?
-            .ok_or_else(|| ControllerError::not_found("sandbox"))?;
+            .ok_or_else(|| {
+                ControllerError::service_unavailable("resident execution is not known")
+            })?;
+        let generation = resident.execution_generation;
+        let policy = pplx_space_substrate::activation_policy(
+            db,
+            id,
+            client,
+            Some(resident.network_policy_generation),
+        )
+        .await?;
         Ok(ResumeRequest {
             sandbox_id: id.to_string(),
             blocking: activation.blocking,

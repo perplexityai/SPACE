@@ -47,6 +47,7 @@ pub(super) async fn refresh_sandbox_desired_state(
         .map_err(|error| error.to_string())?;
     let response = cluster
         .get_node_sandbox_desired_state(GetNodeSandboxDesiredStateRequest {
+            dispatch_cursor: None,
             node_id: node_id.to_string(),
             sandbox_ids,
             role: proto_node_role(node_role),

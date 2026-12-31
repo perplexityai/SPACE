@@ -1421,6 +1421,22 @@ impl WorkerApi for WorkerApiService {
         &self,
         r: Request<pplx_space_sbx_mgr_client::proto::SpacedStartProcessRequest>,
     ) -> Result<Response<Self::SpacedStartProcessStream>, Status> {
+        if r.get_ref()
+            .operation
+            .as_ref()
+            .and_then(|op| op.confinement.as_ref())
+            .is_some_and(|p| p.dispatch.is_some())
+        {
+            let permit = self
+                .acquire_sbx_permit("SpacedStartProcess", &r.get_ref().sandbox_id)
+                .await?;
+            let mut client = crate::restart_handoff::sbx_streams_for_write(&self.clients).await?;
+            let response = client.spaced_start_process(r).await?;
+            let drain = self.open_stream_drain_token.clone();
+            return Ok(
+                response.map(|stream| end_stream_on_drain(guard_stream(stream, permit), drain))
+            );
+        }
         fwd_sbx_open_stream!(self, "SpacedStartProcess", spaced_start_process, r)
     }
 

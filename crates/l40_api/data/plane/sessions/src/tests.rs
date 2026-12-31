@@ -1131,11 +1131,18 @@ async fn grant_replay_binds_actor_and_launch_without_storing_a_runnable_route() 
         .unwrap();
     let replay = seed
         .store
-        .create_with_reservation(input.clone(), Some(&grant), admit)
+        .create_with_reservation(input.clone(), Some(&grant), || Err("launch window closed"))
         .await?
         .unwrap();
     assert_eq!(session.id, replay.id);
     let route = session_route(&db.pool, session.id).await?;
+    assert!(route.guarded);
+    let subject = seed.store.guarded_subject(session.id).await?.unwrap();
+    assert_eq!(subject.actor_id, seed.actor_id);
+    assert_eq!(
+        subject.token_hash,
+        hash_token(&replay.attach.as_ref().unwrap().token)
+    );
     let stored = serde_json::from_str::<serde_json::Value>(&route.adapter_state_json)?;
     assert_eq!(stored["operation_id"], grant.operation_id.to_string());
     Uuid::parse_str(stored["dispatch_id"].as_str().unwrap())?;
@@ -1150,7 +1157,7 @@ async fn grant_replay_binds_actor_and_launch_without_storing_a_runnable_route() 
         (other.clone(), Some(&grant)),
         (other, Some(&other_grant)),
         (input.clone(), Some(&changed)),
-        (input, None),
+        (input.clone(), None),
     ] {
         assert!(matches!(
             seed.store
@@ -1159,6 +1166,36 @@ async fn grant_replay_binds_actor_and_launch_without_storing_a_runnable_route() 
             Err(PublicSessionStoreError::IdempotencyConflict)
         ));
     }
+    let mut tx = db.pool.begin().await?;
+    data_plane_session_store::advance_org_revocation_epoch(&mut *tx, seed.org_id).await?;
+    tx.commit().await?;
+    let fresh = seed.store.guarded_subject(session.id).await?.unwrap();
+    assert!(fresh.org_epoch > subject.org_epoch);
+    assert_eq!(fresh.session_epoch, subject.session_epoch);
+    assert_eq!(
+        seed.store
+            .create_with_reservation(input.clone(), Some(&grant), admit)
+            .await?
+            .unwrap()
+            .id,
+        session.id
+    );
+    seed.store
+        .revoke_session(RevokePublicSession {
+            org_id: seed.org_id,
+            sandbox_id: seed.sandbox_id,
+            session_id: session.id,
+            reason: "user_requested",
+        })
+        .await?
+        .unwrap();
+    assert!(seed.store.guarded_subject(session.id).await?.is_none());
+    assert!(matches!(
+        seed.store
+            .create_with_reservation(input, Some(&grant), admit)
+            .await,
+        Err(PublicSessionStoreError::SessionEnded)
+    ));
     Ok(())
 }
 
