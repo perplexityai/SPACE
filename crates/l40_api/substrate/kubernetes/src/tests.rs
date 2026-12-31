@@ -13020,7 +13020,10 @@ mod kubernetes_tests {
                         "SELECT EXISTS (
                             SELECT 1
                             FROM pg_locks
-                            WHERE relation = 'node_groups'::regclass
+                            WHERE database = (
+                                SELECT oid FROM pg_database WHERE datname = current_database()
+                            )
+                              AND relation = 'node_groups'::regclass
                               AND NOT granted
                         )"
                     ))
