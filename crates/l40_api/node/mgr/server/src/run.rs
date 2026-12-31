@@ -162,6 +162,8 @@ pub enum RunNodeMgrError {
     SelectionConfiguration(#[from] crate::config::SelectionConfigurationError),
     #[error(transparent)]
     DiskIoCeiling(#[from] crate::service::disk_io_ceiling::InvalidCeiling),
+    #[error("guest egress exceptions: {0}")]
+    GuestEgress(#[from] crate::firewall::guest_egress::GuestEgressConfigError),
     #[error("failed to read node config {path}: {source}")]
     ReadConfig {
         path: PathBuf,
@@ -267,6 +269,14 @@ struct NodeConfig {
     memory_admission: MemoryAdmissionFileConfig,
     vcpu_admission: VcpuAdmissionFileConfig,
     disk_io_reservation: DiskIoReservationFileConfig,
+    guest_egress: GuestEgressFileConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GuestEgressFileConfig {
+    allow_destinations: Vec<String>,
+    deny_cidrs: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -633,6 +643,32 @@ fn resolve_vcpu_admission_config(
     })
 }
 
+fn resolve_guest_egress(
+    file: &GuestEgressFileConfig,
+) -> Result<crate::firewall::guest_egress::GuestEgressExceptions, RunNodeMgrError> {
+    use crate::firewall::guest_egress::{ALLOW_ENV, DENY_ENV, GuestEgressExceptions, env_value};
+    let env = |name| env_value(name, std::env::var_os(name));
+    Ok(GuestEgressExceptions::resolve(
+        &file.allow_destinations,
+        &file.deny_cidrs,
+        env(ALLOW_ENV)?.as_deref(),
+        env(DENY_ENV)?.as_deref(),
+    )?)
+}
+
+/// Resolves the exceptions and fixes them for every namespace this process
+/// builds or validates.
+fn install_guest_egress(file: &GuestEgressFileConfig) -> Result<(), RunNodeMgrError> {
+    let guest_egress = resolve_guest_egress(file)?;
+    tracing::info!(
+        allow_destinations = ?guest_egress.allow_destinations().collect::<Vec<_>>(),
+        deny_cidrs = ?guest_egress.deny_cidrs().collect::<Vec<_>>(),
+        "operator guest egress exceptions resolved; namespaces built from now on carry them"
+    );
+    crate::firewall::guest_egress::install(guest_egress)?;
+    Ok(())
+}
+
 fn resolve_disk_io_reservation_config(
     file: DiskIoReservationFileConfig,
 ) -> Result<DiskIoReservationConfig, RunNodeMgrError> {
@@ -757,6 +793,7 @@ pub async fn run(
         resolve_disk_io_reservation_config(file.disk_io_reservation)?;
     let service_settings = crate::config::ServiceSettings::from_env()?;
     let disk_io_ceiling = crate::service::disk_io_ceiling::DiskIoCeiling::from_env()?;
+    install_guest_egress(&file.guest_egress)?;
     tracing::info!(
         maximum_iops = disk_io_ceiling.configured(),
         "operator rootfs disk IOPS ceiling resolved; unset leaves assignments unchanged"

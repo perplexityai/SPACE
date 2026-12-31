@@ -48,6 +48,17 @@ loopDeviceTarget: ""
 # Optional per-rootfs operations/s ceiling; empty retains saved assignments.
 diskIoMaxOperationsPerSec: ""
 
+# Operator exceptions to the guest's pre-TPROXY private-destination drops
+# (SPACE_NODEMGR_GUEST_EGRESS_* in docs/configuration.md). allowDestinations
+# lists exact IPv4:port TCP destinations, such as a cluster service IP, that new
+# guest connections can reach past the packaged RFC1918 drops; the sandbox's
+# egress policy still decides each connection. denyCidrs lists more IPv4 ranges
+# to drop, such as 100.64.0.0/10. Empty lists render nothing and keep the
+# packaged rules. node-manager fails startup on an entry it refuses.
+guestEgress:
+  allowDestinations: []
+  denyCidrs: []
+
 # SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED on worker node-managers
 # (docs/configuration.md). Empty renders nothing and null renders it with an
 # empty value; either leaves it off. On, a worker launches sandboxes unchecked

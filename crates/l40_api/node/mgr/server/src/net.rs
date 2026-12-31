@@ -148,6 +148,9 @@ fn classify_firewall_setup_error(error: crate::firewall::FirewallError) -> Netwo
         error @ crate::firewall::FirewallError::GuestL2IngressMissing => {
             NetworkOpError::permanent(error.to_string())
         }
+        error @ crate::firewall::FirewallError::GuestEgressPolicy(_) => {
+            NetworkOpError::permanent(error.to_string())
+        }
         crate::firewall::FirewallError::Apply { stderr, .. }
             if is_transient_firewall_stderr(&stderr) =>
         {
