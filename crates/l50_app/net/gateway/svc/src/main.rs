@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::Parser;
-use pplx_space_net_common::DomainName;
+use pplx_space_net_common::{DomainName, ReservedDnsUpstreamAddr, ReservedDnsUpstreams};
 use pplx_space_net_gateway::InitialPolicyState;
+use pplx_space_net_gateway::reserved_dns::ReservedDnsUpstream;
 use pplx_space_net_gateway::tcp_proxy::TcpDomainAuthorizationMode;
 use pplx_space_net_gateway::{NetGatewayRunConfig, SERVICE_NAME};
 use pplx_space_node_model::NodeManagedBy;
@@ -55,6 +56,13 @@ struct Cli {
     #[arg(long = "known-egress-domain", value_name = "DOMAIN")]
     known_egress_domains: Vec<DomainName>,
 
+    /// Send the guest questions that policy admits to this resolver over
+    /// plain DNS on port 53, in place of public DNS-over-TLS. Repeat for more
+    /// servers; they are tried in order. Guests still use only the reserved
+    /// resolver addresses, and answers are still filtered by policy.
+    #[arg(long = "reserved-dns-upstream", value_name = "IPV4")]
+    reserved_dns_upstreams: Vec<ReservedDnsUpstreamAddr>,
+
     /// Deprecated no-op: TLS ClientHello SNI sniffing is always on. Still
     /// accepted so a sandbox-manager predating the toggle's removal can launch
     /// this binary during the deploy window where the on-disk gateway binary
@@ -101,6 +109,14 @@ struct Cli {
 impl Cli {
     fn into_config(self) -> anyhow::Result<NetGatewayRunConfig> {
         let route_identity = self.route_identity()?;
+        let reserved_dns_upstream = if self.reserved_dns_upstreams.is_empty() {
+            ReservedDnsUpstream::PublicDnsOverTls
+        } else {
+            ReservedDnsUpstream::PlainDns(
+                ReservedDnsUpstreams::new(self.reserved_dns_upstreams)
+                    .context("invalid --reserved-dns-upstream list")?,
+            )
+        };
         Ok(NetGatewayRunConfig {
             socket_path: self.socket,
             sandbox_id: self.sandbox_id,
@@ -112,6 +128,7 @@ impl Cli {
                 InitialPolicyState::PendingPolicy
             },
             known_egress_domains: self.known_egress_domains,
+            reserved_dns_upstream,
             route_identity,
             // Set by sandbox-manager when a traced request launches the
             // gateway, as the OpenTelemetry environment carrier names it.

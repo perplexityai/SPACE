@@ -1958,7 +1958,12 @@ shows it.
 ## Reserved DNS upstream connections
 
 The net-gateway resolves guest queries to the reserved resolver addresses over
-DNS-over-TLS through Hickory. Upstreams close idle connections routinely.
+DNS-over-TLS through Hickory, or over plain UDP and TCP DNS on port 53 when
+`SPACE_NET_GATEWAY_RESERVED_DNS_UPSTREAMS` is set (see
+[configuration](configuration.md)). The gateway tracks each upstream address
+and protocol on its own, and the `resolver` tag always names the guest-facing
+address (`cloudflare` or `google`), not the upstream that answered.
+Upstreams close idle connections routinely.
 Hickory would report a send on a closed connection as `Busy`, treat it as
 backpressure, and after a few closed pooled connections fail the lookup with
 `NoConnections`, which makes the gateway rebuild the resolver and drop its

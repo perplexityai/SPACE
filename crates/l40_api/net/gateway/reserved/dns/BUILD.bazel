@@ -47,6 +47,7 @@ space_rust_test(
         "src/lib.rs",
         "src/metrics.rs",
         "src/metrics/tests.rs",
+        "src/plain_dns_tests.rs",
         "src/recovery.rs",
         "src/recovery_tests.rs",
         "src/test_support.rs",

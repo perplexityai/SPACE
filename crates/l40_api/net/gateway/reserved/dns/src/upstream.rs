@@ -18,7 +18,7 @@ use futures_util::{StreamExt, TryStreamExt};
 use hickory_resolver::config::ConnectionConfig;
 use hickory_resolver::net::NetError;
 use hickory_resolver::net::runtime::{RuntimeProvider, Spawn};
-use hickory_resolver::net::xfer::{DnsExchange, DnsHandle};
+use hickory_resolver::net::xfer::{DnsExchange, DnsHandle, Protocol};
 use hickory_resolver::proto::op::{DnsRequest, DnsResponse};
 use hickory_resolver::proto::rr::RecordType;
 use hickory_resolver::{ConnectionProvider, PoolContext, TlsConfig};
@@ -34,9 +34,12 @@ use super::{GatewayRuntimeProvider, MAX_CONCURRENT_LOOKUPS, ReservedResolver};
 pub(super) struct LoggingConnectionProvider {
     runtime: GatewayRuntimeProvider,
     resolver: ReservedResolver,
-    // Hickory dials one connection config per server, so the address names it.
-    upstreams: Arc<Mutex<HashMap<SocketAddr, Arc<Upstream>>>>,
+    upstreams: Arc<Mutex<HashMap<UpstreamKey, Arc<Upstream>>>>,
 }
+
+// A plain-DNS server has a UDP and a TCP connection config on one port, and a
+// reconnect must dial the protocol that failed, so both name the upstream.
+type UpstreamKey = (SocketAddr, Protocol);
 
 impl LoggingConnectionProvider {
     pub(super) fn new(runtime: GatewayRuntimeProvider, resolver: ReservedResolver) -> Self {
@@ -63,7 +66,7 @@ impl ConnectionProvider for LoggingConnectionProvider {
         let upstream = self
             .upstreams
             .lock()
-            .entry(upstream_addr)
+            .entry((upstream_addr, config.protocol.to_protocol()))
             .or_insert_with(|| {
                 // Hickory lends its pool context only for this call. Opportunistic
                 // encryption is off, so options and TLS are all a reconnect needs.
@@ -498,9 +501,9 @@ impl Drop for UpstreamTiming {
 /// the exit would fail with Busy, the error a saturated open connection also
 /// returns.
 ///
-/// This relies on Hickory 0.26's TCP and TLS exchanges spawning exactly that
-/// one task through the provider's handle. The TCP and TLS idle-close tests in
-/// `recovery_tests` guard it on upgrade. A send racing the exit can still meet
+/// This relies on Hickory 0.26's UDP, TCP and TLS exchanges spawning exactly
+/// that one task through the provider's handle. The TCP and TLS idle-close
+/// tests in `recovery_tests` guard it on upgrade. A send racing the exit can still meet
 /// the closed queue; Hickory then backs off and drops that connection, as it
 /// did for every idle close before.
 #[derive(Clone)]

@@ -1727,6 +1727,7 @@ impl SandboxManagerService {
         // gateway launch, so a rejected local list is an error in the startup
         // log instead of one line buried in an unrelated sandbox create.
         log_known_egress_configuration();
+        log_reserved_dns_upstream_configuration();
         let health_lifecycle = crate::watchdog::HealthLifecycleEpochs::default();
         let drain_state = Arc::new(DrainState::default());
         let checkpoint_ctx = Arc::new(crate::snapshot_scheduler::CheckpointContext {
@@ -2158,7 +2159,8 @@ mod grpc_state_snapshot;
 mod host_control;
 mod network_runtime;
 pub(crate) use network_runtime::{
-    log_known_egress_configuration, net_gateway_launch_config, netgtw_launch_args,
+    log_known_egress_configuration, log_reserved_dns_upstream_configuration,
+    net_gateway_launch_config, netgtw_launch_args,
 };
 pub(crate) mod gateway_identity;
 mod ingress_protection;

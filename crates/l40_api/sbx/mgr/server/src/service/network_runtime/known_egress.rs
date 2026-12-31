@@ -1,4 +1,4 @@
-use pplx_space_net_common::{DomainName, NetworkPolicyValidationError};
+use pplx_space_net_common::{DomainName, NetworkPolicyValidationError, ReservedDnsUpstreams};
 
 const MAX_KNOWN_EGRESS_DOMAINS: usize = 64;
 
@@ -266,13 +266,18 @@ fn known_egress_domains_from_assignment(
 #[derive(Debug, Default)]
 pub(crate) struct NetGatewayLaunchConfig {
     pub(super) known_egress_domains: Vec<DomainName>,
+    /// `None` keeps the gateway on public DNS-over-TLS.
+    pub(super) reserved_dns_upstreams: Option<ReservedDnsUpstreams>,
 }
 
 pub(crate) fn net_gateway_launch_config(
     feature_flags: &pplx_space_feature_flags::FeatureFlagClient,
     sandbox_id: &str,
 ) -> NetGatewayLaunchConfig {
-    net_gateway_launch_config_with(feature_flags, sandbox_id, KnownEgressConfig::current())
+    NetGatewayLaunchConfig {
+        reserved_dns_upstreams: super::reserved_dns_upstream::reserved_dns_upstreams().cloned(),
+        ..net_gateway_launch_config_with(feature_flags, sandbox_id, KnownEgressConfig::current())
+    }
 }
 
 /// [`net_gateway_launch_config`] against a supplied deploy-time configuration.
@@ -288,6 +293,7 @@ fn net_gateway_launch_config_with(
 ) -> NetGatewayLaunchConfig {
     NetGatewayLaunchConfig {
         known_egress_domains: known_egress_domains(feature_flags, sandbox_id, known_egress),
+        reserved_dns_upstreams: None,
     }
 }
 

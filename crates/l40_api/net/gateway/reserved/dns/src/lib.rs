@@ -9,7 +9,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hickory_resolver::config::{CLOUDFLARE, GOOGLE, ResolveHosts, ResolverConfig, ResolverOpts};
+use hickory_resolver::config::{
+    CLOUDFLARE, ConnectionConfig, GOOGLE, NameServerConfig, ResolveHosts, ResolverConfig,
+    ResolverOpts,
+};
 use hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd;
 use hickory_resolver::net::runtime::{RuntimeProvider, TokioHandle, TokioTime};
 use hickory_resolver::net::{DnsError, NetError};
@@ -17,6 +20,8 @@ use hickory_resolver::proto::op::{Header, Message, MessageType, OpCode, Query, R
 use hickory_resolver::proto::rr::rdata::CNAME;
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecodable, BinDecoder};
+use pplx_space_net_common::ReservedDnsUpstreams;
+use pplx_space_net_common::reserved_dns_upstream::RESERVED_DNS_UPSTREAM_PORT;
 use pplx_space_net_common::{DomainName, EgressAddressMatch, NetworkPolicyV1};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
@@ -55,6 +60,21 @@ const GOOGLE_DNS: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
 pub enum BuildReservedDnsCoreError {
     #[error("failed to build the Hickory reserved-DNS resolver")]
     Resolver(#[source] NetError),
+}
+
+/// Where both reserved resolvers send the guest questions that policy admits.
+/// Guests still see only the reserved addresses, and every answer still passes
+/// the policy filter.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ReservedDnsUpstream {
+    /// Each reserved resolver asks its own public operator over DNS-over-TLS
+    /// on port 853.
+    #[default]
+    PublicDnsOverTls,
+    /// Both reserved resolvers ask these servers, in order, over plain DNS on
+    /// port 53: UDP, then TCP for a truncated answer. For a resolver that the
+    /// sandbox uplink reaches but the public internet does not.
+    PlainDns(ReservedDnsUpstreams),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -133,10 +153,23 @@ impl ReservedDnsCore {
     /// query a domain. A query it refuses is answered REFUSED without a lookup.
     pub fn new(
         domain_is_allowed: fn(&NetworkPolicyV1, &DomainName) -> bool,
+        upstream: &ReservedDnsUpstream,
     ) -> Result<Self, BuildReservedDnsCoreError> {
         let lookup_slots = ResolverSlots::new(MAX_CONCURRENT_LOOKUPS);
+        let servers = |resolver| match upstream {
+            ReservedDnsUpstream::PublicDnsOverTls => vec![public_dns_over_tls_server(resolver)],
+            ReservedDnsUpstream::PlainDns(upstreams) => {
+                plain_dns_servers(upstreams.servers().iter().map(|server| {
+                    SocketAddr::new(IpAddr::V4(server.ip()), RESERVED_DNS_UPSTREAM_PORT)
+                }))
+            }
+        };
         Ok(Self {
-            resolver: Arc::new(HickoryResolverSet::new(&lookup_slots)?),
+            resolver: Arc::new(HickoryResolverSet::new(
+                &lookup_slots,
+                servers,
+                GatewayRuntimeProvider::marked,
+            )?),
             lookup_slots,
             inflight: Arc::default(),
             domain_is_allowed,
@@ -483,8 +516,18 @@ struct HickoryResolverSet {
 }
 
 impl HickoryResolverSet {
-    fn new(lookup_slots: &ResolverSlots) -> Result<Self, BuildReservedDnsCoreError> {
-        let build = |resolver| build_hickory_resolver(resolver, lookup_slots.get(resolver).clone());
+    fn new(
+        lookup_slots: &ResolverSlots,
+        servers: impl Fn(ReservedResolver) -> Vec<NameServerConfig>,
+        runtime: impl Fn(Arc<Semaphore>) -> GatewayRuntimeProvider,
+    ) -> Result<Self, BuildReservedDnsCoreError> {
+        let build = |resolver| {
+            build_hickory_resolver(
+                resolver,
+                servers(resolver),
+                runtime(lookup_slots.get(resolver).clone()),
+            )
+        };
         Ok(Self {
             cloudflare: build(ReservedResolver::Cloudflare)?,
             google: build(ReservedResolver::Google)?,
@@ -546,19 +589,43 @@ impl ResolverBackend for HickoryResolverSet {
     }
 }
 
-fn build_hickory_resolver(
-    resolver: ReservedResolver,
-    lookup_slots: Arc<Semaphore>,
-) -> Result<RecoveringResolver, BuildReservedDnsCoreError> {
+fn public_dns_over_tls_server(resolver: ReservedResolver) -> NameServerConfig {
     let (expected_ip, servers) = match resolver {
         ReservedResolver::Cloudflare => (CLOUDFLARE_DNS, &CLOUDFLARE),
         ReservedResolver::Google => (GOOGLE_DNS, &GOOGLE),
     };
-    let server = servers
+    servers
         .tls()
         .find(|server| server.ip == IpAddr::V4(expected_ip))
-        .expect("Hickory public resolver configuration contains the reviewed IPv4 endpoint");
-    let config = ResolverConfig::from_parts(None, Vec::new(), vec![server]);
+        .expect("Hickory public resolver configuration contains the reviewed IPv4 endpoint")
+}
+
+/// Hickory tries UDP first and moves to TCP when an answer is truncated.
+fn plain_dns_servers(servers: impl Iterator<Item = SocketAddr>) -> Vec<NameServerConfig> {
+    servers
+        .map(|server| {
+            let connection = |mut config: ConnectionConfig| {
+                config.port = server.port();
+                config
+            };
+            NameServerConfig::new(
+                server.ip(),
+                true,
+                vec![
+                    connection(ConnectionConfig::udp()),
+                    connection(ConnectionConfig::tcp()),
+                ],
+            )
+        })
+        .collect()
+}
+
+fn build_hickory_resolver(
+    resolver: ReservedResolver,
+    servers: Vec<NameServerConfig>,
+    runtime: GatewayRuntimeProvider,
+) -> Result<RecoveringResolver, BuildReservedDnsCoreError> {
+    let config = ResolverConfig::from_parts(None, Vec::new(), servers);
     let mut options = ResolverOpts::default();
     options.timeout = ATTEMPT_TIMEOUT;
     options.attempts = 1;
@@ -572,12 +639,7 @@ fn build_hickory_resolver(
     options.max_active_requests = MAX_CONCURRENT_LOOKUPS;
     options.preserve_intermediates = true;
 
-    RecoveringResolver::new(
-        config,
-        options,
-        GatewayRuntimeProvider::marked(lookup_slots),
-        resolver,
-    )
+    RecoveringResolver::new(config, options, runtime, resolver)
 }
 
 /// Hickory owns its sockets, so its runtime provider is the only point where
@@ -822,6 +884,8 @@ fn response_message(request: &GuestRequest, code: ResponseCode) -> Message {
     response
 }
 
+#[cfg(test)]
+mod plain_dns_tests;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(any(test, feature = "test-support"))]

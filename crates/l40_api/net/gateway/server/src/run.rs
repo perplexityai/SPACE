@@ -32,7 +32,7 @@ use crate::debug::GatewayDebugState;
 use crate::ingress::ServicePortIngressState;
 use crate::known_egress::KnownEgressState;
 use crate::proto::net_gateway_control_server::NetGatewayControlServer;
-use crate::reserved_dns::{BuildReservedDnsCoreError, ReservedDnsCore};
+use crate::reserved_dns::{BuildReservedDnsCoreError, ReservedDnsCore, ReservedDnsUpstream};
 use crate::resource_budget::MAX_CONTROL_CONNECTIONS;
 use crate::state::{GatewayNetworkState, NetworkStateReason, host_control_policy_loader};
 use crate::stats::ProxyStats;
@@ -70,6 +70,8 @@ pub struct NetGatewayRunConfig {
     /// Exact domains whose failed DNS or TCP flows are logged; see
     /// [`KnownEgressState`] for which failures are errors.
     pub known_egress_domains: Vec<DomainName>,
+    /// Where the reserved resolvers send the guest questions that policy admits.
+    pub reserved_dns_upstream: ReservedDnsUpstream,
     /// May be partial while execution identity is being enriched.
     pub route_identity: Option<SpaceApiRouteIdentity>,
     /// The W3C `traceparent` of the traced launch that started this gateway,
@@ -270,8 +272,11 @@ pub async fn run(
     );
 
     let stats = Arc::new(ProxyStats::new());
-    let reserved_dns = ReservedDnsCore::new(crate::egress::allows_dns_query)
-        .map_err(RunNetGatewayError::ReservedDns)?;
+    let reserved_dns = ReservedDnsCore::new(
+        crate::egress::allows_dns_query,
+        &config.reserved_dns_upstream,
+    )
+    .map_err(RunNetGatewayError::ReservedDns)?;
     let network_state = if config.initial_policy_state == InitialPolicyState::NoIdentity {
         in_startup(startup.as_ref(), || {
             emit_sandbox_event(
