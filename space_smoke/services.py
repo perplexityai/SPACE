@@ -243,6 +243,7 @@ class SmokeServices:
             fixture._campaign_control = cast(Any, kind)
             fixture._environment_placement_gate_control = cast(Any, kind)
             fixture._firewall_rules_control = cast(Any, kind)
+            fixture._guest_egress_exceptions_control = cast(Any, kind)
             if isinstance(ecw, EcwSdk):
                 fixture._ecw_creator = ecw
                 fixture._warm_pool_policy_ecw = ecw

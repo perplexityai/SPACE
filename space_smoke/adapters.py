@@ -1130,6 +1130,9 @@ UNANSWERED_TEMPLATE_EVICT_AFTER_BOUNDS = (10, 600)
 # execution-environment admission may set `ALLOWED_ENVIRONMENTS_ENV`
 # (`space_smoke/execution_environment.py`).
 NODE_MANAGER_DAEMONSETS = (f"space-{NODE_MANAGER}", f"space-builder-{NODE_MANAGER}")
+GUEST_EGRESS_ALLOW_ENV = "SPACE_NODEMGR_GUEST_EGRESS_ALLOW_DESTINATIONS"
+GUEST_EGRESS_DENY_ENV = "SPACE_NODEMGR_GUEST_EGRESS_DENY_CIDRS"
+GUEST_EGRESS_ENV_KEYS = (GUEST_EGRESS_ALLOW_ENV, GUEST_EGRESS_DENY_ENV)
 # Four hours: longer than the longest budget of a scenario that holds the
 # admission (230 minutes, its cleanup included).
 NODE_MANAGER_MUTATION_LEASE_DURATION_SECONDS = 4 * 3600
@@ -5877,6 +5880,41 @@ class KindHarness:
             f"look for the firewall assignment record on {node_name}",
         )
         return output.strip() == "yes"
+
+    def guest_egress_guardrails_readback(self, node_name: str, sandbox_id: str) -> FirewallRulesReadback | None:
+        """`nft -j list chain ip sandbox pre_tproxy_guardrails` in `sandbox_id`'s slot network namespace."""
+
+        uuid_text = str(uuid.UUID(sandbox_id.removeprefix("sbx_")))
+        script = "\n".join(
+            [
+                "set -u",
+                f"pid=$(pgrep -f '^/firecracker --id {uuid_text}( |$)' | head -n1)",
+                'name=""; [ -n "$pid" ] && name=$(ip netns identify "$pid")',
+                "err=$(mktemp)",
+                'if [ -n "$name" ]; then',
+                '  out=$(nsenter --net="/var/run/netns/$name" nft -j list chain ip sandbox pre_tproxy_guardrails 2>"$err")',
+                '  echo "READBACK $name $? $(printf %s "$out" | base64 -w0) $(head -c 400 "$err" | base64 -w0)"',
+                "fi",
+                'rm -f "$err"',
+            ]
+        )
+        output = _require_ok(
+            self._node_shell_exec(node_name, script + "\n", timeout=60),
+            f"read back guest egress guardrails on {node_name}",
+        )
+        for line in output.splitlines():
+            parts = line.split(" ")
+            if len(parts) < 3 or parts[0] != "READBACK":
+                continue
+            decoded = [base64.b64decode(part).decode(errors="replace") for part in parts[3:5]]
+            return FirewallRulesReadback(
+                node_name=node_name,
+                netns=parts[1],
+                exit_code=int(parts[2]),
+                stdout=decoded[0] if decoded else "",
+                stderr=decoded[1] if len(decoded) > 1 else "",
+            )
+        return None
 
     # --- node-ctl admission fence -------------------------------------------
 
@@ -10848,6 +10886,42 @@ console.log(JSON.stringify({
 
     def worker_network_pool_max_slots_env(self) -> str | None:
         return self._daemonset_env_literal(NODE_MANAGER_DAEMONSETS[0], NODE_MANAGER, NETWORK_POOL_MAX_SLOTS_ENV)
+
+    def worker_guest_egress_env(self) -> dict[str, str | None]:
+        return {
+            key: self._daemonset_env_literal(NODE_MANAGER_DAEMONSETS[0], NODE_MANAGER, key)
+            for key in GUEST_EGRESS_ENV_KEYS
+        }
+
+    def set_worker_guest_egress_env(
+        self,
+        values: Mapping[str, str | None],
+        *,
+        rollout_timeout: float = 300,
+    ) -> None:
+        """Set or unset guest egress exception env vars on worker node-manager under its mutation Lease."""
+
+        unknown = set(values) - set(GUEST_EGRESS_ENV_KEYS)
+        if unknown:
+            raise ValueError(f"refusing to write non-guest-egress env keys {sorted(unknown)}")
+        if not values:
+            raise ValueError("refusing empty guest egress env update")
+        for key, value in values.items():
+            if value is not None and (not value or "\n" in value):
+                raise ValueError(f"refusing guest egress env literal for {key}: {value!r}")
+        self._require_isolated_kind("worker guest egress env override")
+        if self._node_manager_lease_ownership is None:
+            raise SmokeConfigurationError(
+                "refusing a worker guest egress DaemonSet write without the caller's live mutation Lease"
+            )
+        self._renew_lease(self._node_manager_lease_ownership, "a worker guest egress DaemonSet write")
+        daemonset = NODE_MANAGER_DAEMONSETS[0]
+        args = [f"{key}-" if value is None else f"{key}={value}" for key, value in values.items()]
+        _require_ok(
+            self.kubectl("set", "env", f"daemonset/{daemonset}", "-c", NODE_MANAGER, *args, timeout=30),
+            f"set guest egress env on {daemonset}",
+        )
+        self._await_daemonset_rollout(daemonset, timeout=rollout_timeout)
 
     def set_worker_network_pool_max_slots_env(
         self,
