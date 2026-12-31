@@ -1624,3 +1624,47 @@ async fn the_service_state_has_no_volume_store() -> TestDbResult<()> {
     assert!(state.volume_store.is_none());
     Ok(())
 }
+
+/// An organization with BYOK, and a deployment with the switch on, are each
+/// refused with 501, and nothing is written.
+#[tokio::test]
+async fn create_volume_is_refused_where_byok_is_required() -> TestDbResult<()> {
+    for (org_byok, switch) in [(true, false), (false, true)] {
+        let db = pg_test_db().await?;
+        seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), "owner", false).await?;
+        sqlx::query(sql!("UPDATE organizations SET byok_enabled = $1"))
+            .bind(org_byok)
+            .execute(&db.pool)
+            .await?;
+        let mut store = store(&db);
+        store.byok_volume_encryption = switch;
+        let app = build_app(&db, EnabledOrgs::All, Some(Arc::new(store)), false).await?;
+        let (status, _, body) = send(
+            &app,
+            Method::POST,
+            "/v1/volumes",
+            Some("owner"),
+            Some("byok"),
+            &[],
+            Some(r#"{"limit_mib":1}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+        assert_eq!(counts(&db.pool).await, (0, 0));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_volume_fails_closed_when_the_byok_policy_cannot_be_read() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    sqlx::query(sql!(
+        "ALTER TABLE organizations RENAME COLUMN byok_enabled TO byok_enabled_moved"
+    ))
+    .execute(&db.pool)
+    .await?;
+    let refused = store(&db).create_volume(local_input("policy", 1)).await;
+    assert_eq!(refused, Err(VolumeStoreError::ServiceUnavailable));
+    assert_eq!(counts(&db.pool).await, (0, 0));
+    Ok(())
+}

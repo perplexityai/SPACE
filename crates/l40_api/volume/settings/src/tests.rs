@@ -5,9 +5,9 @@ use std::os::unix::ffi::OsStringExt;
 use pplx_space_env_vars::Environment;
 
 use super::{
-    BUCKET, KEY_PREFIX, REGION, ROLE_ARN, VolumeAuthoritySettings, VolumeManagerSettings,
-    VolumeSettings, VolumeSettingsError, volume_authority_settings, volume_manager_settings,
-    volume_settings,
+    BUCKET, BYOK_VOLUME_ENCRYPTION, ByokRefusal, KEY_PREFIX, REGION, ROLE_ARN, SNAPSHOT_BUCKET,
+    VolumeAuthoritySettings, VolumeManagerSettings, VolumeSettings, VolumeSettingsError,
+    byok_refusal, volume_authority_settings, volume_manager_settings, volume_settings,
 };
 
 struct Map(HashMap<&'static str, OsString>);
@@ -191,5 +191,20 @@ fn the_volume_settings_errors_read_as_they_did() {
         ),
     ] {
         assert_eq!(error.to_string(), text);
+    }
+}
+
+#[test]
+fn byok_refusal_over_volumes_and_byok() {
+    let volumes = [(BUCKET, "volumes"), (SNAPSHOT_BUCKET, "snapshots")];
+    for (on, byok, expected) in [
+        (false, false, None),
+        (false, true, Some(ByokRefusal::VolumesOff)),
+        (true, false, None),
+        (true, true, Some(ByokRefusal::VolumesOn)),
+    ] {
+        let mut pairs = if on { volumes.to_vec() } else { Vec::new() };
+        pairs.push((BYOK_VOLUME_ENCRYPTION, if byok { "true" } else { "false" }));
+        assert_eq!(byok_refusal(&map(&pairs)), expected, "{pairs:?}");
     }
 }

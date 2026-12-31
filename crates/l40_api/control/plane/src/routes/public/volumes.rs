@@ -275,6 +275,8 @@ pub struct CreateVolumeStoreInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VolumeStoreError {
     IdempotencyConflict,
+    /// The volume would need a customer key, which volumes cannot use yet.
+    ByokUnsupported,
     ServiceUnavailable,
 }
 
@@ -499,6 +501,9 @@ pub(super) async fn create_volume(
         )),
         Err(VolumeStoreError::IdempotencyConflict) => Err(PublicApiError::idempotency_conflict(
             "Idempotency-Key was already used with a different request payload",
+        )),
+        Err(VolumeStoreError::ByokUnsupported) => Err(PublicApiError::not_implemented(
+            "Volumes cannot be encrypted with a customer-managed key yet.",
         )),
         Err(VolumeStoreError::ServiceUnavailable) => Err(PublicApiError::service_unavailable(
             "volume service temporarily unavailable",

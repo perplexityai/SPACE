@@ -11,7 +11,9 @@ space_rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/env/vars:lib",
+        "@crates//:metrics-0.24.6",
         "@crates//:thiserror-2.0.20",
+        "@crates//:tracing-0.1.44",
     ],
 )
 
@@ -29,6 +31,8 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/env/vars:lib",
+        "@crates//:metrics-0.24.6",
         "@crates//:thiserror-2.0.20",
+        "@crates//:tracing-0.1.44",
     ],
 )

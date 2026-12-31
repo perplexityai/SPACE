@@ -4,9 +4,11 @@ space_rust_binary(
     name = "space-api-svc",
     srcs = ["src/main.rs"],
     aliases = {
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
         "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
         "//crates/l40_api/api:lib": "pplx_space_api",
         "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+        "//crates/l40_api/volume/settings:lib": "pplx_space_volume_settings",
     },
     crate_features = [
         "datadog",
@@ -21,9 +23,11 @@ space_rust_binary(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/env/vars:lib",
         "//crates/l10_foundation/service/lifecycle:lib",
         "//crates/l40_api/api:lib",
         "//crates/l40_api/service/host:lib",
+        "//crates/l40_api/volume/settings:lib",
         "@crates//:anyhow-1.0.104",
         "@crates//:clap-4.6.7",
         "@crates//:tokio-1.53.3",
@@ -37,9 +41,11 @@ space_rust_test(
     name = "space-api-svc_test",
     srcs = ["src/main.rs"],
     aliases = {
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
         "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
         "//crates/l40_api/api:lib": "pplx_space_api",
         "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+        "//crates/l40_api/volume/settings:lib": "pplx_space_volume_settings",
     },
     crate_features = [
         "datadog",
@@ -54,9 +60,11 @@ space_rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/env/vars:lib",
         "//crates/l10_foundation/service/lifecycle:lib",
         "//crates/l40_api/api:lib",
         "//crates/l40_api/service/host:lib",
+        "//crates/l40_api/volume/settings:lib",
         "@crates//:anyhow-1.0.104",
         "@crates//:clap-4.6.7",
         "@crates//:tokio-1.53.3",

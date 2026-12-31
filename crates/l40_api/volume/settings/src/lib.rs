@@ -9,6 +9,7 @@ pub const BUCKET: &str = "SPACE_VOLUME_BUCKET";
 pub const KEY_PREFIX: &str = "SPACE_VOLUME_KEY_PREFIX";
 pub const REGION: &str = "SPACE_VOLUME_REGION";
 pub const ROLE_ARN: &str = "SPACE_CREDMGR_VOLUME_ROLE_ARN";
+pub const BYOK_VOLUME_ENCRYPTION: &str = "SPACE_BYOK_VOLUME_ENCRYPTION";
 const SNAPSHOT_BUCKET: &str = "SPACE_SNAPSHOT_BUCKET";
 
 /// The volume settings of a process that has volumes on. Each value is trimmed,
@@ -19,6 +20,57 @@ pub struct VolumeSettings {
     pub key_prefix: Option<String>,
     pub region: Option<String>,
     pub role_arn: Option<String>,
+}
+
+/// Whether this deployment requires customer-key encryption of disks. Volumes
+/// cannot use a customer key yet, so every volume request is then refused.
+pub fn byok_volume_encryption(environment: &impl Environment) -> bool {
+    pplx_space_env_vars::env_flag(
+        environment.var(BYOK_VOLUME_ENCRYPTION).ok().as_deref(),
+        false,
+    )
+}
+
+/// What [`byok_volume_encryption`] does to a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByokRefusal {
+    /// Volumes are off: nothing the process serves today is refused.
+    VolumesOff,
+    /// Volumes are configured, but none can be created or attached.
+    VolumesOn,
+}
+
+/// Settings that cannot be read count as volumes on: the louder answer.
+pub fn byok_refusal(environment: &impl Environment) -> Option<ByokRefusal> {
+    byok_volume_encryption(environment).then(|| match volume_settings(environment) {
+        Ok(None) => ByokRefusal::VolumesOff,
+        Ok(Some(_)) | Err(_) => ByokRefusal::VolumesOn,
+    })
+}
+
+/// Logs and counts [`byok_refusal`], once at startup. It never stops a process:
+/// traffic that uses no volume is served as before.
+pub fn report_byok_refusal(environment: &impl Environment) {
+    let Some(refusal) = byok_refusal(environment) else {
+        return;
+    };
+    let volumes = match refusal {
+        ByokRefusal::VolumesOff => {
+            tracing::warn!(
+                "{BYOK_VOLUME_ENCRYPTION} is on: volume requests would be refused, \
+                 since volumes cannot use a customer key"
+            );
+            "off"
+        }
+        ByokRefusal::VolumesOn => {
+            tracing::error!(
+                "volumes are on with {BYOK_VOLUME_ENCRYPTION}: every volume create and \
+                 attach is refused, since volumes cannot use a customer key"
+            );
+            "on"
+        }
+    };
+    metrics::counter!("volume.byok_refusal_configured", "volumes" => volumes).increment(1);
 }
 
 /// Why a process must not start with the volume settings it was given.
