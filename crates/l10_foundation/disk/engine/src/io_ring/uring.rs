@@ -104,6 +104,9 @@ const DRAIN_REFUSED: &str =
 
 const OPCODE_REFUSED: &str = "the opcode of the entry is refused: send does not take it";
 
+const MULTISHOT_REFUSED: &str =
+    "a multishot poll is refused: its events before the last one would be lost";
+
 /// The opcodes that [send](AsyncIoRing::send) takes. The result of each is a
 /// plain number: none returns a new descriptor that a dropped future would leak.
 const ALLOWED_OPCODES: [u8; 10] = [
@@ -133,6 +136,9 @@ fn unsupported<S: AsyncIoRingSQE>(entry: &S) -> Option<&'static str> {
         Some(BUFFER_SELECT_REFUSED)
     } else if !ALLOWED_OPCODES.contains(&code) {
         Some(OPCODE_REFUSED)
+    } else if code == opcode::PollAdd::CODE && sqe_word::<6, S>(entry) != [0; 4] {
+        // The `len` of a poll holds its multishot flag.
+        Some(MULTISHOT_REFUSED)
     } else {
         None
     }
@@ -771,12 +777,12 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// - An opcode that is not one of: no-op, read, write, fixed read and
     ///   write, fsync, poll add, async cancel, splice and tee. A message to a
     ///   ring is not one of them: its target would not receive what it carries.
+    /// - A multishot poll: the one result of the future would not show its
+    ///   earlier events.
     ///
-    /// An entry that the kernel answers more than once completes at its last
-    /// completion; the results before it are dropped. An entry that a caller
-    /// pushes itself, through `submission_shared` of a borrow, must have a
-    /// `user_data` below `1 << 32`: such a value names no request of this function.
-    /// Its result is lost on a ring where
+    /// An entry that a caller pushes itself, through `submission_shared` of a
+    /// borrow, must have a `user_data` below `1 << 32`: such a value names no
+    /// request of this function. Its result is lost on a ring where
     /// [handle_completion](Self::handle_completion) runs: see there.
     ///
     /// Each opcode above answers with a plain number: no request of this

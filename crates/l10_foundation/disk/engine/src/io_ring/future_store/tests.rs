@@ -308,3 +308,34 @@ fn a_completed_request_is_not_given_back() {
     assert_eq!(poll(&mut store, id), Poll::Ready(8));
     assert_eq!(store.in_flight(), 0);
 }
+
+/// The table keeps the size of the largest burst. A look at one slot of the
+/// file table must not walk it: 10,000 looks in a table of 131,072 places.
+#[test]
+fn a_named_file_slot_is_found_without_a_walk_of_the_table() {
+    let mut store = FutureStore::new();
+    let burst: Vec<u64> = (0..1 << 17).filter_map(|_| store.insert()).collect();
+    let [first, second, third] = burst[..3] else {
+        panic!("a burst of {} requests", burst.len());
+    };
+    // Three requests name slot 7, the second one twice.
+    store.name_files(first, [Some(7), None]);
+    store.name_files(second, [Some(7), Some(7)]);
+    store.name_files(third, [Some(7), None]);
+    // A dropped future keeps the slot named; an entry that was not queued
+    // does not.
+    drop(store.drop_future(first));
+    drop(store.give_back(third));
+    drop(store.complete(second, 0, false));
+    assert!(store.names_file(7), "the dropped request still runs");
+    for user_data in burst {
+        drop(store.complete(user_data, 0, false));
+    }
+
+    let started = std::time::Instant::now();
+    let named = (0..10_000).filter(|_| store.names_file(std::hint::black_box(7)));
+    assert_eq!(named.count(), 0);
+    let took = started.elapsed();
+    println!("10,000 looks took {took:?}");
+    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+}
