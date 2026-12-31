@@ -1,0 +1,53 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/sweep.rs",
+    ],
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_must_finish",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    # :lib leaves out the test-support feature that Gazelle lists for the
+    # package's tests; :lib_test_support keeps it.
+    strip_test_support = True,
+    visibility = ["//visibility:public"],
+)
+
+space_rust_library(
+    name = "lib_test_support",
+    srcs = [
+        "src/lib.rs",
+        "src/sweep.rs",
+    ],
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_must_finish",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/sweep.rs",
+        "src/tests.rs",
+    ],
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_must_finish",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
