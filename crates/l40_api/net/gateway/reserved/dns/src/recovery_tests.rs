@@ -327,7 +327,11 @@ impl TestUpstream {
             addr: listener.local_addr().unwrap(),
             acceptor: tls.then_some(acceptor),
             client_tls,
-            provider: LoggingConnectionProvider::new(runtime(), ReservedResolver::Google),
+            provider: LoggingConnectionProvider::new(
+                runtime(),
+                ReservedResolver::Google,
+                ResolverOpts::default().timeout,
+            ),
             state: Arc::new(UpstreamState {
                 connections: watch::Sender::default(),
                 queries: Mutex::default(),
@@ -571,6 +575,7 @@ fn runtime() -> GatewayRuntimeProvider {
         handle: TokioHandle::default(),
         outbound_mark: None,
         lookup_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)),
+        plain_dns: None,
     }
 }
 

@@ -58,8 +58,10 @@ struct Cli {
 
     /// Send the guest questions that policy admits to this resolver over
     /// plain DNS on port 53, in place of public DNS-over-TLS. Repeat for more
-    /// servers; they are tried in order. Guests still use only the reserved
-    /// resolver addresses, and answers are still filtered by policy.
+    /// servers; they are asked in the given order, each for an equal part of
+    /// the attempt timeout, and the first answer (NXDOMAIN included) is
+    /// final. Guests still use only the reserved resolver addresses, and
+    /// answers are still filtered by policy.
     #[arg(long = "reserved-dns-upstream", value_name = "IPV4")]
     reserved_dns_upstreams: Vec<ReservedDnsUpstreamAddr>,
 

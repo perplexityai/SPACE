@@ -30,7 +30,8 @@ impl RecoveringResolver {
         runtime: GatewayRuntimeProvider,
         resolver: ReservedResolver,
     ) -> Result<Self, BuildReservedDnsCoreError> {
-        let provider = LoggingConnectionProvider::new(runtime, resolver);
+        let servers = u32::try_from(config.name_servers().len().max(1)).unwrap_or(u32::MAX);
+        let provider = LoggingConnectionProvider::new(runtime, resolver, options.timeout / servers);
         let builder =
             Resolver::builder_with_config(config.clone(), provider.clone()).with_options(options);
         let resolver = crate::metrics::with_reserved_dns_hickory_metrics(|| builder.build())

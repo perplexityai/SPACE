@@ -2008,6 +2008,14 @@ timeout), `busy`, `error`, or `cancelled` when the send was dropped first.
 Unlike `gateway.reserved_dns.request.duration_ms`, it excludes cache hits,
 local answers and capacity rejections.
 
+With plain-DNS upstreams, one gateway sends at most 128 UDP queries each
+second, for both resolvers together. A query over that rate never reaches an
+upstream or `gateway.reserved_dns.upstream.request.duration_ms`: the guest gets
+SERVFAIL, and `gateway.reserved_dns.request.duration_ms` counts it with
+`reason` `upstream_rate_limited`, logged at debug rather than as a
+`reserved DNS request failed` warning. A query waits for one of the gateway's 64
+upstream UDP sockets when all are in use, inside its timeout.
+
 `gateway.reserved_dns.upstream_busy.lookup_in_flight` samples only `Busy` that
 reaches Hickory, not sends on closed connections. A send that races the
 connection's exit can still reach Hickory as `Busy`.

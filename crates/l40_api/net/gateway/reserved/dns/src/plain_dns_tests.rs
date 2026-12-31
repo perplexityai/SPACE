@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use futures_util::future::join_all;
 use hickory_resolver::proto::rr::rdata::A;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -15,22 +18,7 @@ const TRUNCATED_ON_UDP: &str = "large.example.";
 #[tokio::test]
 async fn plain_dns_upstream_answers_both_reserved_resolvers_with_tcp_fallback() {
     let upstream = PlainDnsUpstream::start().await;
-    let core = ReservedDnsCore::with_resolver(
-        Arc::new(
-            HickoryResolverSet::new(
-                &ResolverSlots::new(MAX_CONCURRENT_LOOKUPS),
-                |_| plain_dns_servers(std::iter::once(upstream.addr)),
-                |lookup_slots| GatewayRuntimeProvider {
-                    handle: TokioHandle::default(),
-                    outbound_mark: None,
-                    lookup_slots,
-                },
-            )
-            .unwrap(),
-        ),
-        MAX_CONCURRENT_LOOKUPS,
-        |_, _| true,
-    );
+    let core = plain_dns_core(&[upstream.addr]);
 
     tokio::time::timeout(Duration::from_secs(5), async {
         for (resolver, name) in [
@@ -55,7 +43,132 @@ async fn plain_dns_upstream_answers_both_reserved_resolvers_with_tcp_fallback() 
     assert_eq!(*upstream.tcp_queries.lock(), vec![TRUNCATED_ON_UDP]);
 }
 
+// Servers are asked in the operator's order, and a server that does not
+// answer must leave time in the pool's single attempt deadline for the next.
+// Each query is one datagram: a silent server is sent no retries.
+#[tokio::test]
+async fn a_silent_first_server_leaves_time_for_the_next() {
+    let silent = SilentUpstream::start().await;
+    let healthy = PlainDnsUpstream::start().await;
+    let core = plain_dns_core(&[silent.addr, healthy.addr]);
+
+    let started = Instant::now();
+    for resolver in [ReservedResolver::Cloudflare, ReservedResolver::Google] {
+        assert_eq!(
+            answers(&core, resolver, "small.example.").await,
+            vec![UDP_ANSWER],
+            "{resolver:?}"
+        );
+    }
+    assert!(started.elapsed() < 2 * ATTEMPT_TIMEOUT);
+    assert_eq!(silent.datagrams.load(Ordering::SeqCst), 2);
+}
+
+// A guest that keeps every lookup slot busy on a silent upstream must not
+// open more upstream sockets than the gateway's file-descriptor budget counts.
+#[tokio::test]
+async fn upstream_udp_sockets_stay_within_their_budget() {
+    let silent = SilentUpstream::start().await;
+    let core = plain_dns_core(&[silent.addr]);
+
+    let lookups = (0..MAX_CONCURRENT_LOOKUPS).flat_map(|index| {
+        [ReservedResolver::Cloudflare, ReservedResolver::Google]
+            .map(|resolver| response_code(&core, resolver, format!("host-{index}.example.")))
+    });
+    let _ = tokio::time::timeout(Duration::from_millis(1_500), join_all(lookups)).await;
+
+    assert_eq!(silent.ports.lock().len(), MAX_UPSTREAM_UDP_SOCKETS);
+}
+
+// One sandbox must not send a shared resolver more than its query rate. A
+// query over the rate fails instead of moving to the next server, which may
+// not know the first server's private zones.
+#[tokio::test]
+async fn plain_dns_queries_stay_within_the_query_rate() {
+    let first = PlainDnsUpstream::start().await;
+    let second = PlainDnsUpstream::start().await;
+    let core = plain_dns_core(&[first.addr, second.addr]);
+
+    // Each batch fits in the lookup slots, so only the rate can refuse it.
+    let started = Instant::now();
+    let mut codes = Vec::new();
+    for batch in 0..16 {
+        codes.extend(
+            join_all((0..2 * MAX_CONCURRENT_LOOKUPS).map(|index| {
+                let resolver = if index % 2 == 0 {
+                    ReservedResolver::Cloudflare
+                } else {
+                    ReservedResolver::Google
+                };
+                response_code(&core, resolver, format!("host-{batch}-{index}.example."))
+            }))
+            .await,
+        );
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+
+    let queries = first.udp_queries.load(Ordering::SeqCst);
+    let allowed = f64::from(PLAIN_DNS_QUERIES_PER_SECOND) * (1.0 + elapsed);
+    assert!(
+        queries as f64 <= allowed,
+        "{queries} queries in {elapsed} s"
+    );
+    assert_eq!(second.udp_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        codes
+            .iter()
+            .filter(|code| **code == ResponseCode::NoError)
+            .count(),
+        queries
+    );
+    assert!(codes.contains(&ResponseCode::ServFail));
+}
+
+/// A core whose two reserved resolvers ask `servers` over plain DNS, built as
+/// [`ReservedDnsCore::new`] builds it except for the outbound mark.
+fn plain_dns_core(servers: &[SocketAddr]) -> ReservedDnsCore {
+    let limits = Arc::new(PlainDnsLimits::new());
+    ReservedDnsCore::with_resolver(
+        Arc::new(
+            HickoryResolverSet::new(
+                &ResolverSlots::new(MAX_CONCURRENT_LOOKUPS),
+                |_| plain_dns_servers(servers.iter().copied()),
+                |lookup_slots| GatewayRuntimeProvider {
+                    handle: TokioHandle::default(),
+                    outbound_mark: None,
+                    lookup_slots,
+                    plain_dns: Some(limits.clone()),
+                },
+            )
+            .unwrap(),
+        ),
+        MAX_CONCURRENT_LOOKUPS,
+        |_, _| true,
+    )
+}
+
 async fn answers(core: &ReservedDnsCore, resolver: ReservedResolver, name: &str) -> Vec<Ipv4Addr> {
+    let reply = reply(core, resolver, name).await;
+    assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+    reply
+        .answers
+        .iter()
+        .filter_map(|record| match record.data {
+            RData::A(A(ip)) => Some(ip),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn response_code(
+    core: &ReservedDnsCore,
+    resolver: ReservedResolver,
+    name: String,
+) -> ResponseCode {
+    reply(core, resolver, &name).await.metadata.response_code
+}
+
+async fn reply(core: &ReservedDnsCore, resolver: ReservedResolver, name: &str) -> Message {
     let mut message = Message::new(0x1234, MessageType::Query, OpCode::Query);
     message.metadata.recursion_desired = true;
     message
@@ -73,22 +186,45 @@ async fn answers(core: &ReservedDnsCore, resolver: ReservedResolver, name: &str)
     else {
         panic!("resolution unexpectedly cancelled");
     };
-    let reply = Message::from_vec(&reply).unwrap();
-    assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
-    reply
-        .answers
-        .iter()
-        .filter_map(|record| match record.data {
-            RData::A(A(ip)) => Some(ip),
-            _ => None,
-        })
-        .collect()
+    Message::from_vec(&reply).unwrap()
+}
+
+/// A UDP resolver that never answers, and counts what it receives.
+struct SilentUpstream {
+    addr: SocketAddr,
+    datagrams: Arc<AtomicUsize>,
+    /// The distinct source ports, one for each gateway socket.
+    ports: Arc<parking_lot::Mutex<HashSet<u16>>>,
+}
+
+impl SilentUpstream {
+    async fn start() -> Self {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let datagrams = Arc::<AtomicUsize>::default();
+        let ports: Arc<parking_lot::Mutex<HashSet<u16>>> = Arc::default();
+        let (count, seen) = (datagrams.clone(), ports.clone());
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (_, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                seen.lock().insert(peer.port());
+            }
+        });
+        Self {
+            addr,
+            datagrams,
+            ports,
+        }
+    }
 }
 
 /// A resolver on one loopback port that answers over UDP, except that it
 /// truncates [`TRUNCATED_ON_UDP`], and answers every question over TCP.
 struct PlainDnsUpstream {
     addr: SocketAddr,
+    udp_queries: Arc<AtomicUsize>,
     tcp_queries: Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
@@ -98,10 +234,13 @@ impl PlainDnsUpstream {
         let addr = udp.local_addr().unwrap();
         let tcp = TcpListener::bind(addr).await.unwrap();
         let tcp_queries: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+        let udp_queries = Arc::<AtomicUsize>::default();
+        let count = udp_queries.clone();
         tokio::spawn(async move {
             let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
             loop {
                 let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
                 let mut response = Message::from_vec(&buffer[..length])
                     .unwrap()
                     .into_response();
@@ -135,7 +274,11 @@ impl PlainDnsUpstream {
                 });
             }
         });
-        Self { addr, tcp_queries }
+        Self {
+            addr,
+            udp_queries,
+            tcp_queries,
+        }
     }
 }
 

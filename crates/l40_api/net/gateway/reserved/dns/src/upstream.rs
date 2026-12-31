@@ -15,9 +15,10 @@ use crate::metrics::ReservedDnsUpstreamResponseOutcome as ResponseOutcome;
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use futures_util::stream::{self, BoxStream};
 use futures_util::{StreamExt, TryStreamExt};
-use hickory_resolver::config::ConnectionConfig;
+use hickory_resolver::config::{ConnectionConfig, ProtocolConfig};
 use hickory_resolver::net::NetError;
 use hickory_resolver::net::runtime::{RuntimeProvider, Spawn};
+use hickory_resolver::net::udp::UdpClientStream;
 use hickory_resolver::net::xfer::{DnsExchange, DnsHandle, Protocol};
 use hickory_resolver::proto::op::{DnsRequest, DnsResponse};
 use hickory_resolver::proto::rr::RecordType;
@@ -25,7 +26,9 @@ use hickory_resolver::{ConnectionProvider, PoolContext, TlsConfig};
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, oneshot};
 
-use super::{GatewayRuntimeProvider, MAX_CONCURRENT_LOOKUPS, ReservedResolver};
+use super::{
+    GatewayRuntimeProvider, MAX_CONCURRENT_LOOKUPS, PLAIN_DNS_RATE_LIMITED, ReservedResolver,
+};
 
 /// Log before Hickory's server pool can replace I/O or Busy with NoConnections,
 /// and move sends off connections the upstream closed while they sat idle or
@@ -34,6 +37,10 @@ use super::{GatewayRuntimeProvider, MAX_CONCURRENT_LOOKUPS, ReservedResolver};
 pub(super) struct LoggingConnectionProvider {
     runtime: GatewayRuntimeProvider,
     resolver: ReservedResolver,
+    /// The longest exchange with one server: its part of Hickory's pool
+    /// deadline (`ResolverOpts::timeout`). The pool stops at its deadline, so
+    /// a server that takes the whole deadline leaves no time for the next.
+    exchange_timeout: Duration,
     upstreams: Arc<Mutex<HashMap<UpstreamKey, Arc<Upstream>>>>,
 }
 
@@ -42,10 +49,15 @@ pub(super) struct LoggingConnectionProvider {
 type UpstreamKey = (SocketAddr, Protocol);
 
 impl LoggingConnectionProvider {
-    pub(super) fn new(runtime: GatewayRuntimeProvider, resolver: ReservedResolver) -> Self {
+    pub(super) fn new(
+        runtime: GatewayRuntimeProvider,
+        resolver: ReservedResolver,
+        exchange_timeout: Duration,
+    ) -> Self {
         Self {
             runtime,
             resolver,
+            exchange_timeout,
             upstreams: Arc::default(),
         }
     }
@@ -70,13 +82,15 @@ impl ConnectionProvider for LoggingConnectionProvider {
             .or_insert_with(|| {
                 // Hickory lends its pool context only for this call. Opportunistic
                 // encryption is off, so options and TLS are all a reconnect needs.
+                let mut options = cx.options.clone();
+                options.timeout = options.timeout.min(self.exchange_timeout);
                 Arc::new(Upstream {
                     connector: Connector {
                         runtime: self.runtime.clone(),
                         upstream_addr,
                         config: config.clone(),
                         cx: PoolContext::new(
-                            cx.options.clone(),
+                            options,
                             TlsConfig {
                                 config: cx.tls.clone(),
                             },
@@ -120,12 +134,29 @@ impl Connector {
             tracing::warn!(%upstream_addr, ?error, "reserved DNS upstream connection failed");
         };
         let exited = Arc::new(AtomicBool::new(false));
-        let connection = TrackedRuntime {
+        let runtime = TrackedRuntime {
             runtime: self.runtime.clone(),
             exited: exited.clone(),
-        }
-        .new_connection(upstream_addr.ip(), &self.config, &self.cx)
-        .inspect_err(log_error)?;
+        };
+        let connection = match self.config.protocol {
+            // As Hickory builds it, except one datagram for each query rather
+            // than up to three, each on its own socket. The query rate and the
+            // socket budget then count what reaches the upstream, and a
+            // silent upstream holds one socket for each query.
+            ProtocolConfig::Udp => {
+                let options = &self.cx.options;
+                let stream = UdpClientStream::builder(upstream_addr, runtime)
+                    .with_timeout(Some(options.timeout))
+                    .with_os_port_selection(options.os_port_selection)
+                    .avoid_local_ports(options.avoid_local_udp_ports.clone())
+                    .with_bind_addr(self.config.bind_addr)
+                    .with_max_retries(1);
+                async move { Ok(stream.exchange()) }.boxed()
+            }
+            _ => runtime
+                .new_connection(upstream_addr.ip(), &self.config, &self.cx)
+                .inspect_err(log_error)?,
+        };
         Ok(Box::pin(async move {
             let exchange = connection.await.inspect_err(log_error)?;
             Ok(Exchange {
@@ -370,6 +401,16 @@ impl DnsHandle for LoggingDnsHandle {
     type Runtime = GatewayRuntimeProvider;
 
     fn send(&self, request: DnsRequest) -> Self::Response {
+        let connector = &self.0.upstream.connector;
+        if let Some(limits) = &connector.runtime.plain_dns
+            && matches!(connector.config.protocol, ProtocolConfig::Udp)
+            && !limits.queries.try_acquire()
+        {
+            // Hickory gives up a connection after any error. Without this, the
+            // replacement Hickory dials would not prune it.
+            self.0.exchange.lock().failed.store(true, Ordering::Release);
+            return stream::iter([Err(NetError::Message(PLAIN_DNS_RATE_LIMITED))]).boxed();
+        }
         let upstream_addr = self.0.upstream.connector.upstream_addr;
         let query_type = request.queries.first().map(|query| query.query_type);
         let lookup_slots = self.0.upstream.connector.runtime.lookup_slots.clone();

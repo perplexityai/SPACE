@@ -8,7 +8,7 @@
 
 pub const PROCESS_NOFILE_LIMIT: usize =
     pplx_space_host_layout::SANDBOX_PROCESS_NOFILE_LIMIT as usize;
-pub const MAX_ACTIVE_TCP_CONNECTIONS: usize = 1744;
+pub const MAX_ACTIVE_TCP_CONNECTIONS: usize = 1712;
 /// Each active flow owns an upstream socket and a response task with a 64 KiB
 /// receive buffer. At 128 flows those buffers use 8 MiB and worst-case distinct
 /// destinations use 256 FDs. This is a deliberately small partition of the
@@ -25,6 +25,12 @@ pub const MAX_ACTIVE_RESERVED_DNS_DATAGRAMS_PER_RESOLVER: usize =
     pplx_space_net_gateway_reserved_dns::MAX_CONCURRENT_LOOKUPS;
 pub const MAX_ACTIVE_RESERVED_DNS_DATAGRAMS: usize =
     2 * MAX_ACTIVE_RESERVED_DNS_DATAGRAMS_PER_RESOLVER;
+/// With plain-DNS upstreams, each upstream query over UDP holds its own socket
+/// until the answer or its timeout. Both reserved resolvers share this cap.
+/// Upstream TCP and DNS-over-TLS connections are pooled and stay in the
+/// headroom, as before.
+pub const MAX_RESERVED_DNS_UPSTREAM_UDP_SOCKETS: usize =
+    pplx_space_net_gateway_reserved_dns::MAX_UPSTREAM_UDP_SOCKETS;
 pub use pplx_space_net_gateway_client::MAX_ACTIVE_SERVICE_PORT_INGRESS_STREAMS;
 pub const MAX_CONTROL_CONNECTIONS: usize = 96;
 /// Accepted control transports left for policy, stats, health, and lifecycle
@@ -34,6 +40,7 @@ pub const MIN_CONTROL_CONNECTION_HEADROOM: usize = 32;
 const MAX_DATA_PLANE_DESCRIPTORS: usize = MAX_ACTIVE_TCP_CONNECTIONS * 2
     + MAX_ACTIVE_UDP_SESSIONS * 2
     + MAX_ACTIVE_RESERVED_DNS_DATAGRAMS
+    + MAX_RESERVED_DNS_UPSTREAM_UDP_SOCKETS
     + MAX_ACTIVE_SERVICE_PORT_INGRESS_STREAMS
     + MAX_CONTROL_CONNECTIONS;
 
