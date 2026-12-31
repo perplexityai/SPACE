@@ -56,6 +56,18 @@ pub struct RulesConfig {
     /// `[rules.lint_suppressions]`; the rule checks nothing when absent.
     #[serde(default)]
     pub lint_suppressions: Option<LintSuppressionsConfig>,
+    /// `[rules.external_sources]`; the check does nothing when absent.
+    #[serde(default)]
+    pub external_sources: Option<ExternalSourcesConfig>,
+}
+
+/// `[rules.external_sources]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSourcesConfig {
+    /// The reviewed list, relative to the repository root.
+    pub list: String,
+    pub mode: Mode,
 }
 
 /// `[rules.lint_suppressions]`.

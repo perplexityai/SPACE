@@ -16,6 +16,7 @@ use pplx_space_archcheck::{
     BASELINE_FILE, Baseline, Context, LoadError, Renames, WriteBaselineError, check,
     config::BaseArchitecture,
     context::find_workspace_root,
+    external_sources,
     report::{Format, UnknownFormatError, render, summary},
     skipped, write_baseline, write_baseline_table,
 };
@@ -26,6 +27,7 @@ usage: archcheck [--root <path>] [--format human|rdjson]
                  [--base-baseline <path> [--renames <path>]]
                  [--base-architecture <path>]
        archcheck [--root <path>] --write-baseline[=<table>]
+       archcheck [--root <path>] --write-external-sources
 
   --root <path>       repository root (default: the Cargo workspace containing
                       the current directory)
@@ -49,6 +51,9 @@ usage: archcheck [--root <path>] [--format human|rdjson]
                       whether pattern_ratchet seeds an instance's table
                       (without it, a base baseline without the table counts
                       as a new instance)
+  --write-external-sources
+                      write the list of [rules.external_sources] from the
+                      tree, for a person to review
   --write-baseline[=<table>]
                       update or remove the entries of architecture-baseline.toml
                       to match the current tree, or with =<table>
@@ -102,6 +107,7 @@ struct Options {
     renames: Option<PathBuf>,
     base_architecture: Option<PathBuf>,
     write_baseline: Option<WriteBaseline>,
+    write_external_sources: bool,
 }
 
 /// `--write-baseline`, of every table or of the one named.
@@ -133,6 +139,22 @@ fn run(options: Options) -> Result<ExitCode, RunError> {
         Some(root) => root,
         None => find_workspace_root(&env::current_dir().map_err(RunError::CurrentDir)?)?,
     };
+
+    if options.write_external_sources {
+        let ctx = Context::load(&root)?;
+        let written = match &ctx.config.rules.external_sources {
+            Some(config) => external_sources::write(&root, config)?,
+            None => None,
+        };
+        let line = match written {
+            Some(count) => format!("archcheck: wrote {count} external sources"),
+            None => "archcheck: external_sources is not configured, or the tree has no \
+                     MODULE.bazel; wrote nothing"
+                .to_owned(),
+        };
+        write(io::stdout(), format_args!("{line}\n"))?;
+        return Ok(ExitCode::SUCCESS);
+    }
 
     if let Some(scope) = options.write_baseline {
         let (written, tables, kept) = match scope {
@@ -199,11 +221,20 @@ fn run(options: Options) -> Result<ExitCode, RunError> {
     if let Some(path) = &options.base_architecture {
         ctx.base_architecture = BaseArchitecture::load(path)?;
     }
-    let findings = check(&ctx);
+    let mut findings = check(&ctx);
+    let mut external_skipped = None;
+    if let Some(config) = &ctx.config.rules.external_sources {
+        match external_sources::check(&root, config)? {
+            Some(found) => findings.extend(found),
+            None => external_skipped = Some("external_sources skipped (no MODULE.bazel)"),
+        }
+    }
     let report = render(options.format, &findings, ctx.files.len());
     // A line per skip, or warning about a skip, after the summary line.
     let skipped: String = skipped(&ctx)
         .iter()
+        .map(String::as_str)
+        .chain(external_skipped)
         .map(|line| format!("archcheck: {line}\n"))
         .collect();
     if options.format == Format::Rdjson {
@@ -244,6 +275,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Option<Options>, U
         renames: None,
         base_architecture: None,
         write_baseline: None,
+        write_external_sources: false,
     };
     let mut args = args
         .map(|arg| arg.into_string().map_err(UsageError::NonUtf8Argument))
@@ -279,6 +311,9 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Option<Options>, U
                 }
                 options.write_baseline =
                     Some(inline_value.map_or(WriteBaseline::All, WriteBaseline::Table));
+            }
+            "--write-external-sources" if inline_value.is_none() => {
+                options.write_external_sources = true;
             }
             other => return Err(UsageError::UnexpectedArgument(other.to_owned())),
         }

@@ -8,6 +8,7 @@
 pub mod baseline;
 pub mod config;
 pub mod context;
+pub mod external_sources;
 pub mod finding;
 pub mod renames;
 pub mod report;

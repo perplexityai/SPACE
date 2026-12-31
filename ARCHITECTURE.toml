@@ -1129,3 +1129,9 @@ mode = "required"
 
 [rules.lint_suppressions.stale_entries]
 mode = "required"
+
+# Where outside code comes from. CI compares the tree with the list, which a
+# person approves (.coderabbit.yaml).
+[rules.external_sources]
+list = "external-sources.txt"
+mode = "required"

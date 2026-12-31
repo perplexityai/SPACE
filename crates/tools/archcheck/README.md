@@ -1082,6 +1082,12 @@ so a new table is declared by its owner before its migration lands (see
 Test files, `#[cfg(test)]` items, items behind a `test-*` feature, `test_support` packages and the wrappers of generated code need only the reason.
 A test-only module declared in another file (`#[cfg(test)] mod test_support;`) is read as production code unless its path is a test path.
 
+## External sources
+
+`external_sources` lists where outside code comes from in `external-sources.txt`, which a person approves, and fails when the tree differs from it. It reads, without evaluating anything: calls in `MODULE.bazel` files that name a URL, checksum, registry, override or lock file; download calls and URLs in `.bzl` files; non-crates.io packages in every `Cargo.lock`; `FROM` lines, URLs, checksums and version pins in Dockerfiles; and the URLs, checksums and version pins of shell, Python and workflow files that download from a literal URL. Regenerate the list with `cargo arch --write-external-sources`.
+
+It does not follow a URL built from parts, read patch files or package lock files, or see Helm chart dependencies. The hermetic Bazel test skips it, since its copy of the tree lacks the inputs; CI runs it in the base-aware archcheck step.
+
 ## Test features
 
 `test_features` keeps test-only features out of release binaries. Running
