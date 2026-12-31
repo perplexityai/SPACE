@@ -60,6 +60,8 @@ mod server_lock;
 mod slot;
 #[cfg(target_os = "linux")]
 mod target;
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub mod test_support;
 pub mod ublk_caps;
 #[cfg(target_os = "linux")]
 mod uring;

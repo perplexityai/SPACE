@@ -423,6 +423,15 @@ impl<T: UVMUblkTarget, P: CtrlPort, W: QueueWorkers<T>> UVMUblkDevBuilder<T, P, 
         }
     }
 
+    /// Opens whatever `path` names where the char device of the id would be
+    /// opened, with no check that it is a char device and no no-follow check.
+    /// Never turn the feature of this on for a binary that is shipped.
+    #[cfg(feature = "test-support")]
+    pub fn open_in_place_of_cdev(mut self, path: PathBuf) -> Self {
+        self.cdev_path = Some(path);
+        self
+    }
+
     pub fn set_target(mut self, tgt: T) -> Self {
         self.tgt = Some(tgt);
         self
