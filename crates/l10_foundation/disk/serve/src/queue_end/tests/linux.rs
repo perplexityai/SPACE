@@ -804,14 +804,13 @@ fn a_stop_returns_only_after_a_held_target_call_has_ended() {
         return;
     }
     let (device, call) = with_a_held_call();
-    let release = call.release.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(200));
-        release.send(()).expect("release the call");
-    });
     run(async {
         let serving = serving(device).await;
-        serving.stop_within(Duration::from_secs(2)).await;
+        let mut stop = std::pin::pin!(serving.stop_within(Duration::from_secs(2)));
+        let held = tokio::time::timeout(Duration::from_millis(200), stop.as_mut()).await;
+        assert!(held.is_err(), "the stop returned while the call was held");
+        call.release.send(()).expect("release the call");
+        stop.await;
     });
     call.stop_returned.store(true, Ordering::SeqCst);
     let ended_first = call.held_call_ended.load(Ordering::SeqCst);
