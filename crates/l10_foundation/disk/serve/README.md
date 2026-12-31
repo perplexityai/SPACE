@@ -17,16 +17,19 @@ transport asks for more: it serves only a whole number of blocks of 4096 bytes.
 ## The end of a queue
 
 `ServingDevice::start` and `ServingDevice::resume` start the queues of a device
-and hold it. A drop of what holds it, or of a `stop` or `into_stopping` that was
-never polled, ends the process: nobody would watch its queues. The first failure or end of one of its queues that nobody asked
-for ends the process with `DEVICE_STANDS_EXIT_CODE`. So does a drop of `start`
-or `resume` before its end, once polled: workers can run by then with nobody to
-watch them. A `start` or `resume` with no end 1 s after its limit ends the
-process too, also one that blocks its thread, as in a log of the transport. A queue can fail and run
-on, as after a panic of the target, so failures are watched beside the ends:
-subscribed to before the queues start, looked at once they have, and waited for
-while `end_process_on_first_queue_end` runs. It calls no delete of the device: a
-delete waits for every queue and can wait for ever.
+and hold it. A drop of what holds it, or of a `stop` or `into_stopping` that
+was never polled, ends the process: nobody would watch its queues. The first
+failure or end of one of its queues that nobody asked for ends the process with
+`DEVICE_STANDS_EXIT_CODE`. So does a drop of `start` or `resume` before its
+end, once polled: workers can run by then with nobody to watch them. So does a
+drop of `stop` before its end, once polled: the caller could end with success
+while the device stands. A `start` or `resume` with no end 1 s after its limit
+ends the process too, also one that blocks its thread, as in a log of the
+transport. A queue can fail and run on, as after a panic of the target, so
+failures are watched beside the ends: subscribed to before the queues start,
+looked at once they have, and waited for while `end_process_on_first_queue_end`
+runs. It calls no delete of the device: a delete waits for every queue and can
+wait for ever.
 
 `DEVICE_STANDS_EXIT_CODE` is 75. It says that the process ended while the device
 still stands, and nothing else. For the one who sees it: the device still stands:
@@ -71,11 +74,12 @@ apart from the ends that the stop causes.
 `stop` has `STOP_LIMIT`, 30 s, for the first look at the queues, the stop and
 the end of the queues. It has one deadline, set before that look, which can
 block: the transport logs a queue that ended with an error as it is looked at.
-`into_stopping` alone has no limit. An end of the wait at or after it is not a stop: the process ends
-with 75 and `stop` does not return, also while the line about the limit is still
-being written. A thread watches the time, so a wait that blocks its caller is
-ended too, and so is a wait that was dropped: only an end of the wait before the
-deadline calls the thread off.
+`into_stopping` alone has no limit. An end of the wait at or after it is not a
+stop: the process ends with 75 and `stop` does not return, also while the line
+about the limit is still being written. A thread watches the time, so a wait
+that blocks its caller is ended too: only an end of the wait before the
+deadline calls the thread off. A dropped `stop` does not wait for that: see
+above.
 
 For the errors of the transport the rule is to fail closed: once an add may have
 reached the kernel, and on any recovery, an error means that the device still

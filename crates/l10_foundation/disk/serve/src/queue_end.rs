@@ -358,15 +358,21 @@ impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
     /// when the device is stopped, and only if the wait ended before the limit.
     /// That process deletes it after this one ends.
     ///
-    /// Dropping this future once it has been polled keeps the limit: the
-    /// process ends at it. The owner should end the process without that wait.
+    /// A drop of this future once it has been polled, before it is ready, ends
+    /// the process at once: a caller that went on could end with success while
+    /// the device stands.
     pub async fn stop(self) {
         self.stop_within(STOP_LIMIT).await;
     }
 
     /// [`Self::stop`] with its limit given, so that a test can use a short one.
     async fn stop_within(self, limit: Duration) {
-        wait_within(HandOverAndWait(self), limit).await;
+        // The guard is declared after the wait, so a drop ends the process
+        // before anything of the wait or of the device is dropped.
+        let wait = pin!(wait_within(HandOverAndWait(self), limit));
+        let mut whole = WholeStop(false);
+        wait.await;
+        whole.0 = true;
     }
 }
 
@@ -509,6 +515,20 @@ impl Drop for WholeStart {
     fn drop(&mut self) {
         if !self.0 {
             end_process("the start of the queues was dropped before its end");
+        }
+    }
+}
+
+/// Ends the process if it is dropped before the stop has ended. The thread of
+/// the limit goes with a process that ends before the limit.
+#[cfg(target_os = "linux")]
+struct WholeStop(bool);
+
+#[cfg(target_os = "linux")]
+impl Drop for WholeStop {
+    fn drop(&mut self) {
+        if !self.0 {
+            end_process("the stop was dropped before its end");
         }
     }
 }
