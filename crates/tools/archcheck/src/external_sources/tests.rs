@@ -200,6 +200,30 @@ fn what_a_smoke_test_builds_at_run_time_is_not_a_pin() {
     );
 }
 
+#[test]
+fn a_templated_domain_keeps_a_url_whose_path_names_a_download() {
+    let dir = tree(&[(
+        "get.sh",
+        "curl https://dl.{domain}/v3/tool.tgz\n\
+         curl https://dl.{domain}/v3/tool\n\
+         curl https://dl.{domain}/latest/tool.tgz\n\
+         TOOL_URL=https://get.{domain}/v4/tool\n\
+         curl https://api.{domain}{path}\n\
+         curl https://api. https://api.{args.domain} https://api.{site}\n\
+         curl https://49983-{sandbox_id}.{args.data_domain}{path}\n\
+         curl https://api.{domain}/items/{item.v2}\n",
+    )]);
+    assert_eq!(
+        listed_sources(&dir),
+        [
+            "get.sh: TOOL_URL=https://get.{domain}/v4/tool",
+            "get.sh: https://dl.{domain}/latest/tool.tgz",
+            "get.sh: https://dl.{domain}/v3/tool",
+            "get.sh: https://dl.{domain}/v3/tool.tgz",
+        ]
+    );
+}
+
 /// Git on the fixture alone, whatever a hook set for this process.
 fn git(root: &Path, args: &[&str]) {
     let mut command = std::process::Command::new("git");

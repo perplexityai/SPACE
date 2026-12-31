@@ -271,6 +271,37 @@ fn templated_domain(authority: &str) -> bool {
     (rest != authority || authority.ends_with('.')) && !rest.trim_end_matches('.').contains('.')
 }
 
+/// Whether `text` has a digit that is not part of a placeholder's name.
+fn digits_outside_braces(text: &str) -> bool {
+    let mut depth = 0_usize;
+    text.chars().any(|c| {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && c.is_ascii_digit()
+    })
+}
+
+/// Whether `rest`, what follows `://`, has a domain filled in at run time and
+/// a path that still names what is fetched: a version or a file.
+fn names_templated_download(rest: &str) -> bool {
+    let authority = authority(rest);
+    let path = rest.strip_prefix(authority).unwrap_or_default();
+    let file = path.split(['?', '#']).next().unwrap_or_default();
+    let extension = file
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(stem, extension)| {
+            !stem.is_empty()
+                && extension.chars().all(|c| c.is_ascii_alphanumeric())
+                && extension.chars().any(|c| c.is_ascii_alphabetic())
+        });
+    templated_domain(authority) && (digits_outside_braces(path) || extension)
+}
+
 /// Whether the literal `text`, which starts after `before`, pins a version
 /// of something fetched.
 fn pins(before: &str, text: &str) -> bool {
@@ -281,24 +312,14 @@ fn pins(before: &str, text: &str) -> bool {
     });
     if let Some((_, rest)) = url {
         let authority = authority(rest);
-        let counted = if templated_domain(authority) {
-            rest.strip_prefix(authority).unwrap_or_default()
-        } else {
-            text
-        };
-        return !loopback(authority) && digits(counted);
+        if templated_domain(authority) {
+            return digits(rest) && names_templated_download(rest);
+        }
+        return !loopback(authority) && digits(text);
     }
     // In a Python f-string, digits between braces belong to names.
     if before.ends_with('f') {
-        let mut depth = 0_usize;
-        return text.chars().any(|c| {
-            match c {
-                '{' => depth += 1,
-                '}' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            depth == 0 && c.is_ascii_digit()
-        });
+        return digits_outside_braces(text);
     }
     digits(text)
 }
@@ -399,8 +420,9 @@ fn logical_lines(text: &str) -> Vec<(String, usize)> {
 fn fetched(line: &str) -> impl Iterator<Item = String> {
     urls(line)
         .filter(|url| {
-            !url.split_once("://")
-                .is_some_and(|(_, rest)| templated_domain(authority(rest)))
+            !url.split_once("://").is_some_and(|(_, rest)| {
+                templated_domain(authority(rest)) && !names_templated_download(rest)
+            })
         })
         .map(str::to_owned)
         .chain(checksums(line).map(|sum| format!("checksum {sum}")))
