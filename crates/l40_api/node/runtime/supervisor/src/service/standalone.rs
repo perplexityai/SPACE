@@ -47,6 +47,7 @@ impl RuntimeSupervisorService {
         let execution = self
             .check_execution(sandbox_id, &req.execution_id, None, false)
             .await?;
+        self.require_unfenced(sandbox_id, execution)?;
         let config = standalone_config(&req, sandbox_id, reference)
             .map_err(pplx_space_node_runtime_core::launch_admission::admission_refusal)?;
         if let Some(pid) = live_runtime_pid(&sandbox_id, "fc.pid")? {

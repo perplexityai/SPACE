@@ -1068,6 +1068,71 @@ pub(super) mod service_tests {
         assert_eq!(unreadable.sandbox_vcpu_capacity, Some(48));
     }
 
+    #[tokio::test]
+    async fn cutoff_checks_peer_and_owner_before_forwarding_to_an_unsupported_supervisor() {
+        use pplx_space_execution_common::proto::{
+            ArmExecutionCutoffRequest, ExecutionCutoffTarget,
+        };
+        let service = service_for_unit_tests().await;
+        let sandbox_id = SandboxId::new().to_string();
+        let current = bind_test_execution(&service, &sandbox_id);
+        for (actor, fence, expected) in [
+            (
+                users::SPACE_NODECTL,
+                current.clone(),
+                tonic::Code::PermissionDenied,
+            ),
+            (
+                users::SPACE_SBXMGR,
+                stale_test_fence(),
+                tonic::Code::FailedPrecondition,
+            ),
+            (users::SPACE_SBXMGR, current, tonic::Code::Unimplemented),
+        ] {
+            let target = ExecutionCutoffTarget {
+                sandbox_id: sandbox_id.clone(),
+                execution_id: fence.execution_id,
+                operation_id: uuid::Uuid::now_v7().to_string(),
+                ..Default::default()
+            };
+            let peer = PeerIdentity::new(actor.uid, actor.primary_group.gid, None);
+            let mut arm = Request::new(ArmExecutionCutoffRequest {
+                target: Some(target.clone()),
+                ..Default::default()
+            });
+            arm.extensions_mut().insert(peer.clone());
+            let mut report = Request::new(
+                pplx_space_execution_common::proto::ReportExecutionWithdrawalRequest {
+                    target: Some(target.clone()),
+                    ..Default::default()
+                },
+            );
+            report.extensions_mut().insert(peer.clone());
+            assert_eq!(
+                service
+                    .report_execution_withdrawal(report)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            let mut inspect = Request::new(target);
+            inspect.extensions_mut().insert(peer);
+            assert_eq!(
+                service.arm_execution_cutoff(arm).await.unwrap_err().code(),
+                expected
+            );
+            assert_eq!(
+                service
+                    .inspect_execution_cutoff(inspect)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+        }
+    }
+
     pub(in crate::service) fn bind_test_execution(
         service: &NodeManagerService,
         sandbox_id: &str,

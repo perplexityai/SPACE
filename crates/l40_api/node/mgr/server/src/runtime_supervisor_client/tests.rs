@@ -351,6 +351,24 @@ fn refused(rpc: &str) -> Status {
 
 #[tonic::async_trait]
 impl proto::runtime_supervisor_server::RuntimeSupervisor for RefusingRuntimeSupervisor {
+    async fn arm_execution_cutoff(
+        &self,
+        _: Request<proto::ArmExecutionCutoffRequest>,
+    ) -> Result<Response<proto::ExecutionCutoffStatus>, Status> {
+        Err(refused("ArmExecutionCutoff"))
+    }
+    async fn report_execution_withdrawal(
+        &self,
+        _: Request<proto::ReportExecutionWithdrawalRequest>,
+    ) -> Result<Response<proto::ExecutionCutoffStatus>, Status> {
+        Err(refused("ReportExecutionWithdrawal"))
+    }
+    async fn inspect_execution_cutoff(
+        &self,
+        _: Request<proto::ExecutionCutoffTarget>,
+    ) -> Result<Response<proto::ExecutionCutoffStatus>, Status> {
+        Err(refused("InspectExecutionCutoff"))
+    }
     async fn bind_execution(
         &self,
         _request: Request<proto::BindExecutionRequest>,
@@ -472,6 +490,24 @@ impl StubRuntimeSupervisor {
 
 #[tonic::async_trait]
 impl proto::runtime_supervisor_server::RuntimeSupervisor for StubRuntimeSupervisor {
+    async fn arm_execution_cutoff(
+        &self,
+        _: Request<proto::ArmExecutionCutoffRequest>,
+    ) -> Result<Response<proto::ExecutionCutoffStatus>, Status> {
+        Err(refused("ArmExecutionCutoff"))
+    }
+    async fn report_execution_withdrawal(
+        &self,
+        _: Request<proto::ReportExecutionWithdrawalRequest>,
+    ) -> Result<Response<proto::ExecutionCutoffStatus>, Status> {
+        Err(refused("ReportExecutionWithdrawal"))
+    }
+    async fn inspect_execution_cutoff(
+        &self,
+        _: Request<proto::ExecutionCutoffTarget>,
+    ) -> Result<Response<proto::ExecutionCutoffStatus>, Status> {
+        Err(refused("InspectExecutionCutoff"))
+    }
     async fn bind_execution(
         &self,
         _request: Request<proto::BindExecutionRequest>,

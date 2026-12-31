@@ -7079,6 +7079,7 @@ dependencies = [
  "pplx-space-cpu-arch",
  "pplx-space-execution-spec",
  "prost",
+ "prost-types",
  "serde",
  "serde_json",
  "thiserror 2.0.20",

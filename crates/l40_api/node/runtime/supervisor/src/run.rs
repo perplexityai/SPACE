@@ -50,6 +50,8 @@ pub enum RunRuntimeSupervisorError {
     },
     #[error("failed to start the tracked child reaper: {0}")]
     ChildReaper(#[source] std::io::Error),
+    #[error("execution cutoff recovery failed: {0}")]
+    Cutoffs(#[source] std::io::Error),
     #[error("runtime-supervisor gRPC server failed: {0}")]
     Serve(#[source] tonic::transport::Error),
 }
@@ -105,6 +107,9 @@ async fn run_service(
     let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
     let service = RuntimeSupervisorService::new(shutdown_token.clone())
         .with_jailer_start_timeout(jailer_start_timeout);
+    service
+        .recover_cutoffs()
+        .map_err(RunRuntimeSupervisorError::Cutoffs)?;
     service
         .spawn_tracked_child_reaper()
         .map_err(RunRuntimeSupervisorError::ChildReaper)?;
