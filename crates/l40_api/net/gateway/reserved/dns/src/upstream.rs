@@ -37,10 +37,12 @@ use super::{
 pub(super) struct LoggingConnectionProvider {
     runtime: GatewayRuntimeProvider,
     resolver: ReservedResolver,
-    /// The longest exchange with one server: its part of Hickory's pool
-    /// deadline (`ResolverOpts::timeout`). The pool stops at its deadline, so
-    /// a server that takes the whole deadline leaves no time for the next.
-    exchange_timeout: Duration,
+    /// The longest a lookup may spend on one server across all stages (UDP
+    /// answer, TCP connect, and TCP answer): its part of Hickory's pool
+    /// deadline (`ResolverOpts::timeout`). The pool checks its deadline only
+    /// between rounds, so a server whose stages together reach that deadline
+    /// would leave no time for the next.
+    server_timeout: Duration,
     upstreams: Arc<Mutex<HashMap<UpstreamKey, Arc<Upstream>>>>,
 }
 
@@ -52,12 +54,12 @@ impl LoggingConnectionProvider {
     pub(super) fn new(
         runtime: GatewayRuntimeProvider,
         resolver: ReservedResolver,
-        exchange_timeout: Duration,
+        server_timeout: Duration,
     ) -> Self {
         Self {
             runtime,
             resolver,
-            exchange_timeout,
+            server_timeout,
             upstreams: Arc::default(),
         }
     }
@@ -83,7 +85,7 @@ impl ConnectionProvider for LoggingConnectionProvider {
                 // Hickory lends its pool context only for this call. Opportunistic
                 // encryption is off, so options and TLS are all a reconnect needs.
                 let mut options = cx.options.clone();
-                options.timeout = options.timeout.min(self.exchange_timeout);
+                options.timeout = options.timeout.min(self.server_timeout);
                 Arc::new(Upstream {
                     connector: Connector {
                         runtime: self.runtime.clone(),
@@ -101,13 +103,46 @@ impl ConnectionProvider for LoggingConnectionProvider {
                 })
             })
             .clone();
+        let deadline = server_deadline(upstream_addr, upstream.connector.cx.options.timeout);
+        if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+            clear_server_deadline(upstream_addr);
+            tracing::warn!(
+                %upstream_addr,
+                error = ?NetError::Timeout,
+                "reserved DNS upstream connection failed"
+            );
+            return Err(NetError::Timeout);
+        }
         // A plain-DNS TCP connection holds one of a few permits, and Hickory
         // dials for each truncated lookup that finds no usable connection, so
         // a cold burst dials many at once. Share the usable connection, or one
         // dial, which prunes failed connections before it waits for a permit.
+        // Hickory marks every connection from `new_connection` as Fresh, so if
+        // a shared reused connection closes mid-flight on that handle's first
+        // send, Hickory skips its one-time reconnect-and-retry.
         if upstream.connector.is_plain_dns_tcp() {
             return Ok(Box::pin(async move {
-                let exchange = upstream.usable_exchange().await.0?;
+                let exchange = match deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, upstream.usable_exchange())
+                        .await
+                        .map_err(|_| {
+                            tracing::warn!(
+                                %upstream_addr,
+                                error = ?NetError::Timeout,
+                                "reserved DNS upstream connection failed"
+                            );
+                            NetError::Timeout
+                        })
+                        .and_then(|(result, _)| result),
+                    None => upstream.usable_exchange().await.0,
+                };
+                let exchange = match exchange {
+                    Ok(exchange) => exchange,
+                    Err(error) => {
+                        clear_server_deadline(upstream_addr);
+                        return Err(error);
+                    }
+                };
                 Ok(LoggingDnsHandle(Arc::new(PooledConnection {
                     upstream,
                     exchange: Mutex::new(exchange),
@@ -117,9 +152,35 @@ impl ConnectionProvider for LoggingConnectionProvider {
         // Hickory asks only when no connection it holds is usable, as after a
         // request failed on each. Dial rather than alias a connection Hickory
         // has given up on.
-        let connection = upstream.connector.connect()?;
+        let connection = match upstream.connector.connect() {
+            Ok(connection) => connection,
+            Err(error) => {
+                clear_server_deadline(upstream_addr);
+                return Err(error);
+            }
+        };
         Ok(Box::pin(async move {
-            let exchange = Arc::new(connection.await?);
+            let exchange = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, connection)
+                    .await
+                    .map_err(|_| {
+                        tracing::warn!(
+                            %upstream_addr,
+                            error = ?NetError::Timeout,
+                            "reserved DNS upstream connection failed"
+                        );
+                        NetError::Timeout
+                    })
+                    .and_then(|result| result),
+                None => connection.await,
+            };
+            let exchange = match exchange {
+                Ok(exchange) => Arc::new(exchange),
+                Err(error) => {
+                    clear_server_deadline(upstream_addr);
+                    return Err(error);
+                }
+            };
             upstream.state.lock().add(exchange.clone());
             Ok(LoggingDnsHandle(Arc::new(PooledConnection {
                 upstream,
@@ -177,7 +238,7 @@ impl Connector {
         Ok(Box::pin(async move {
             let exchange = connection.await.inspect_err(log_error)?;
             Ok(Exchange {
-                exchange,
+                exchange: Mutex::new(Some(exchange)),
                 exited,
                 failed: AtomicBool::new(false),
                 answered: AtomicBool::new(false),
@@ -189,7 +250,9 @@ impl Connector {
 /// One upstream connection: whether Hickory's task serving it has exited,
 /// whether a request on it failed in transport, and whether it has answered.
 struct Exchange {
-    exchange: DnsExchange<TrackedRuntime>,
+    // Dropped when the exchange is marked failed so unused pooled handles
+    // cannot keep the socket and its TCP permit open until the server closes.
+    exchange: Mutex<Option<DnsExchange<TrackedRuntime>>>,
     exited: Arc<AtomicBool>,
     failed: AtomicBool,
     answered: AtomicBool,
@@ -200,35 +263,75 @@ impl Exchange {
         !self.exited.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
     }
 
-    fn send(
-        self: Arc<Self>,
+    fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.exchange.lock().take();
+    }
+
+    fn try_send(
+        self: &Arc<Self>,
         request: DnsRequest,
-    ) -> BoxStream<'static, Result<DnsResponse, Failed>> {
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<BoxStream<'static, Result<DnsResponse, Failed>>, Box<DnsRequest>> {
+        if !self.is_usable() {
+            return Err(Box::new(request));
+        }
+        let guard = self.exchange.lock();
+        let Some(exchange) = guard.as_ref() else {
+            return Err(Box::new(request));
+        };
+        let mut responses = Some(exchange.send(request).boxed());
+        drop(guard);
         let path = SendPath::Exchange {
             reused: self.answered.load(Ordering::Acquire),
         };
-        let mut responses = self.exchange.send(request).boxed();
+        let exchange = self.clone();
+        let mut sleep = deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline)));
         let mut answered = false;
-        stream::poll_fn(move |cx| {
-            let response = ready!(responses.poll_next_unpin(cx));
-            match &response {
-                Some(Ok(_)) => {
-                    answered = true;
-                    self.answered.store(true, Ordering::Release);
+        Ok(stream::poll_fn(move |cx| {
+            let Some(stream) = responses.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match stream.poll_next_unpin(cx) {
+                Poll::Ready(response) => {
+                    match &response {
+                        Some(Ok(_)) => {
+                            answered = true;
+                            exchange.answered.store(true, Ordering::Release);
+                        }
+                        // An open connection's request limit.
+                        Some(Err(NetError::Busy)) => {}
+                        // A reset or abandoned request, or a timeout, which Hickory
+                        // 0.26 reports by ending the stream unanswered: the connection
+                        // may be stalled without closing. The stall test in
+                        // `recovery_tests` guards this on upgrade.
+                        Some(Err(_)) => exchange.mark_failed(),
+                        None if !answered => exchange.mark_failed(),
+                        None => {}
+                    }
+                    if response.is_none() {
+                        responses = None;
+                    }
+                    Poll::Ready(
+                        response.map(|response| response.map_err(|error| Failed { error, path })),
+                    )
                 }
-                // An open connection's request limit.
-                Some(Err(NetError::Busy)) => {}
-                // A reset or abandoned request, or a timeout, which Hickory
-                // 0.26 reports by ending the stream unanswered: the connection
-                // may be stalled without closing. The stall test in
-                // `recovery_tests` guards this on upgrade.
-                Some(Err(_)) => self.failed.store(true, Ordering::Release),
-                None if !answered => self.failed.store(true, Ordering::Release),
-                None => {}
+                Poll::Pending => {
+                    if let Some(sleep) = sleep.as_mut()
+                        && sleep.as_mut().poll(cx).is_ready()
+                    {
+                        responses = None;
+                        exchange.mark_failed();
+                        return Poll::Ready(Some(Err(Failed {
+                            error: NetError::Timeout,
+                            path,
+                        })));
+                    }
+                    Poll::Pending
+                }
             }
-            Poll::Ready(response.map(|response| response.map_err(|error| Failed { error, path })))
         })
-        .boxed()
+        .boxed())
     }
 }
 
@@ -277,6 +380,38 @@ impl Report {
 
 tokio::task_local! {
     static REUSED_CLOSES: RefCell<Vec<ReusedClose>>;
+    /// Per-server deadlines for the current lookup attempt, keyed by server
+    /// socket address so a server's UDP and TCP configs share one deadline.
+    static SERVER_DEADLINES: RefCell<HashMap<SocketAddr, tokio::time::Instant>>;
+}
+
+/// Run one resolver lookup with one deadline per server across all stages
+/// (UDP answer, TCP connect, and TCP answer).
+pub(super) async fn with_server_deadlines<F: Future>(lookup: F) -> F::Output {
+    SERVER_DEADLINES.scope(RefCell::default(), lookup).await
+}
+
+fn server_deadline(server: SocketAddr, timeout: Duration) -> Option<tokio::time::Instant> {
+    SERVER_DEADLINES
+        .try_with(|deadlines| {
+            *deadlines
+                .borrow_mut()
+                .entry(server)
+                .or_insert_with(|| tokio::time::Instant::now() + timeout)
+        })
+        .ok()
+}
+
+fn clear_server_deadline(server: SocketAddr) {
+    let _ = SERVER_DEADLINES.try_with(|deadlines| {
+        deadlines.borrow_mut().remove(&server);
+    });
+}
+
+fn clear_all_server_deadlines() {
+    let _ = SERVER_DEADLINES.try_with(|deadlines| {
+        deadlines.borrow_mut().clear();
+    });
 }
 
 /// A request that met an upstream's close of a reused connection.
@@ -419,6 +554,26 @@ impl DnsHandle for LoggingDnsHandle {
 
     fn send(&self, request: DnsRequest) -> Self::Response {
         let connector = &self.0.upstream.connector;
+        let upstream_addr = connector.upstream_addr;
+        let protocol = connector.config.protocol.to_protocol();
+        let query_type = request.queries.first().map(|query| query.query_type);
+        let deadline = server_deadline(upstream_addr, connector.cx.options.timeout);
+        let mut timing = UpstreamTiming {
+            resolver: self.0.upstream.resolver,
+            started_at: Instant::now(),
+            recorded: false,
+        };
+        if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+            clear_server_deadline(upstream_addr);
+            timing.record(ResponseOutcome::Timeout);
+            tracing::warn!(
+                %upstream_addr,
+                ?query_type,
+                error = ?NetError::Timeout,
+                "reserved DNS upstream request failed"
+            );
+            return stream::iter([Err(NetError::Timeout)]).boxed();
+        }
         // Count TCP too: after a UDP connection fails, Hickory sends later
         // queries on a pooled TCP connection that it keeps for that server.
         if let Some(limits) = &connector.runtime.plain_dns
@@ -428,48 +583,80 @@ impl DnsHandle for LoggingDnsHandle {
             // replacement Hickory dials would not prune it. A TCP connection is
             // shared again instead (see `new_connection`), and stays usable.
             if !connector.is_plain_dns_tcp() {
-                self.0.exchange.lock().failed.store(true, Ordering::Release);
+                self.0.exchange.lock().mark_failed();
             }
+            clear_server_deadline(upstream_addr);
+            timing.recorded = true;
             return stream::iter([Err(NetError::Message(PLAIN_DNS_RATE_LIMITED))]).boxed();
         }
-        let upstream_addr = self.0.upstream.connector.upstream_addr;
-        let query_type = request.queries.first().map(|query| query.query_type);
-        let lookup_slots = self.0.upstream.connector.runtime.lookup_slots.clone();
-        let mut timing = UpstreamTiming {
-            resolver: self.0.upstream.resolver,
-            started_at: Instant::now(),
-            recorded: false,
-        };
+        let lookup_slots = connector.runtime.lookup_slots.clone();
         let exchange = self.0.exchange.lock().clone();
-        let mut responses = if exchange.is_usable() {
-            exchange.send(request)
-        } else {
-            // Upstreams close idle DNS-over-TLS connections routinely. Hickory
-            // would see Busy from the closed queue, treat it as backpressure,
-            // and report NoConnections after a few closed pooled connections.
-            // Hickory also keeps every other pooled connection on a failed
-            // connection until each of them fails in turn.
-            tracing::debug!(
-                %upstream_addr,
-                ?query_type,
-                "reserved DNS upstream connection closed or failed; replacing"
-            );
-            let connection = self.0.clone();
-            stream::once(async move {
-                match connection.replace(&exchange).await {
-                    Ok(exchange) => exchange.send(request),
-                    Err(error) => stream::iter([Err(Failed {
-                        error,
-                        path: SendPath::SharedReconnect,
-                    })])
-                    .boxed(),
-                }
-            })
-            .flatten()
-            .boxed()
+        let mut responses = match exchange.try_send(request, deadline) {
+            Ok(responses) => responses,
+            Err(request) => {
+                // Upstreams close idle DNS-over-TLS connections routinely. Hickory
+                // would see Busy from the closed queue, treat it as backpressure,
+                // and report NoConnections after a few closed pooled connections.
+                // Hickory also keeps every other pooled connection on a failed
+                // connection until each of them fails in turn.
+                tracing::debug!(
+                    %upstream_addr,
+                    ?query_type,
+                    "reserved DNS upstream connection closed or failed; replacing"
+                );
+                let connection = self.0.clone();
+                stream::once(async move {
+                    let replaced = match deadline {
+                        Some(deadline) => {
+                            tokio::time::timeout_at(deadline, connection.replace(&exchange))
+                                .await
+                                .unwrap_or(Err(NetError::Timeout))
+                        }
+                        None => connection.replace(&exchange).await,
+                    };
+                    match replaced {
+                        Ok(exchange) => {
+                            exchange.try_send(*request, deadline).unwrap_or_else(|_| {
+                                stream::iter([Err(Failed {
+                                    error: NetError::from(io::Error::new(
+                                        io::ErrorKind::ConnectionAborted,
+                                        "reserved DNS upstream connection failed before send",
+                                    )),
+                                    path: SendPath::SharedReconnect,
+                                })])
+                                .boxed()
+                            })
+                        }
+                        Err(error) => stream::iter([Err(Failed {
+                            error,
+                            path: SendPath::SharedReconnect,
+                        })])
+                        .boxed(),
+                    }
+                })
+                .flatten()
+                .boxed()
+            }
         };
+        let mut answered = false;
         stream::poll_fn(move |cx| {
             let response = ready!(responses.poll_next_unpin(cx));
+            match &response {
+                Some(Ok(response)) => {
+                    answered = true;
+                    if !(response.truncation && protocol == Protocol::Udp) {
+                        clear_all_server_deadlines();
+                    }
+                }
+                Some(Err(Failed { error, .. }))
+                    if !matches!(error, NetError::Busy | NetError::QueryCaseMismatch)
+                        && !error.is_connection_closed() =>
+                {
+                    clear_server_deadline(upstream_addr);
+                }
+                None if !answered => clear_server_deadline(upstream_addr),
+                _ => {}
+            }
             timing.record(match &response {
                 Some(Ok(_)) => ResponseOutcome::Answered,
                 Some(Err(Failed {

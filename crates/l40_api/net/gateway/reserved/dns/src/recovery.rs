@@ -7,7 +7,7 @@ use hickory_resolver::proto::op::Query;
 use hickory_resolver::{Resolver, config::ResolverConfig, lookup::Lookup};
 use parking_lot::Mutex;
 
-use super::upstream::LoggingConnectionProvider;
+use super::upstream::{LoggingConnectionProvider, with_server_deadlines};
 use super::{
     BuildReservedDnsCoreError, GatewayRuntimeProvider, ReservedResolver, TOTAL_LOOKUP_TIMEOUT,
 };
@@ -53,9 +53,9 @@ impl RecoveringResolver {
         question: &Query,
     ) -> Result<Lookup, NetError> {
         let original = self.state.lock().resolver.clone();
-        let result = original
-            .lookup(question.name.clone(), question.query_type)
-            .await;
+        let result =
+            with_server_deadlines(original.lookup(question.name.clone(), question.query_type))
+                .await;
         if !matches!(result, Err(NetError::NoConnections)) {
             return result;
         }
@@ -96,9 +96,9 @@ impl RecoveringResolver {
             // their original resolver alive. Never hold the lock across I/O.
             state.resolver.clone()
         };
-        let result = replacement
-            .lookup(question.name.clone(), question.query_type)
-            .await;
+        let result =
+            with_server_deadlines(replacement.lookup(question.name.clone(), question.query_type))
+                .await;
         tracing::info!(
             resolver = provider.as_str(),
             query_type = ?question.query_type,

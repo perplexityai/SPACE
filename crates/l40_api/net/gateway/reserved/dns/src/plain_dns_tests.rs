@@ -1,9 +1,10 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures_util::future::join_all;
 use hickory_resolver::proto::rr::rdata::A;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 use super::*;
 
@@ -81,6 +82,129 @@ async fn a_server_that_stalls_after_truncating_leaves_time_for_the_next() {
     let elapsed = started.elapsed();
     assert!(elapsed < ATTEMPT_TIMEOUT, "answered after {elapsed:?}");
     assert_eq!(stalling.tcp_connections.load(Ordering::SeqCst), 1);
+}
+
+// One server's stages (UDP answer, TCP connect, and TCP answer) must share a
+// single deadline so a server that is slow in each stage still leaves time
+// within the pool's 4-second attempt for the next server.
+#[tokio::test]
+async fn a_server_that_is_slow_across_all_stages_leaves_time_for_the_next() {
+    // Stage 1 (1.1s) + stage 2 (1.1s) already exceed the 2s share: the dial
+    // itself must stop at 2s so the healthy second server is tried in time.
+    let exceeds_during_connect = async {
+        let limits = Arc::new(PlainDnsLimits::new());
+        let stalling = DelayedStallingTcpUpstream::start(
+            Duration::from_millis(1_100),
+            Duration::from_millis(1_100),
+            limits.tcp_connections.clone(),
+        )
+        .await;
+        let healthy = PlainDnsUpstream::start().await;
+        let core = plain_dns_core_with_limits(&[stalling.addr, healthy.addr], limits);
+
+        let started = Instant::now();
+        assert_eq!(
+            answers(&core, ReservedResolver::Cloudflare, TRUNCATED_ON_UDP).await,
+            vec![TCP_ANSWER]
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed < ATTEMPT_TIMEOUT, "answered after {elapsed:?}");
+    };
+
+    // Stage 1 (0.8s) + stage 2 (0.8s) leave 0.4s for the stalled TCP answer so
+    // all three stages run and stop at the 2s share, leaving time for a second
+    // server that answers in 0.6s within the 4s attempt.
+    let exceeds_during_tcp_answer = async {
+        let limits = Arc::new(PlainDnsLimits::new());
+        let stalling = DelayedStallingTcpUpstream::start(
+            Duration::from_millis(800),
+            Duration::from_millis(800),
+            limits.tcp_connections.clone(),
+        )
+        .await;
+        let healthy = PlainDnsUpstream::start_with_tcp_delay(Duration::from_millis(600)).await;
+        let core = plain_dns_core_with_limits(&[stalling.addr, healthy.addr], limits);
+
+        let started = Instant::now();
+        assert_eq!(
+            answers(&core, ReservedResolver::Cloudflare, TRUNCATED_ON_UDP).await,
+            vec![TCP_ANSWER]
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed < ATTEMPT_TIMEOUT, "answered after {elapsed:?}");
+        assert_eq!(stalling.tcp_connections.load(Ordering::SeqCst), 1);
+    };
+
+    tokio::join!(exceeds_during_connect, exceeds_during_tcp_answer);
+}
+
+// Sharing one deadline across stages must not shrink a single stage below the
+// server's full share of the attempt timeout.
+#[tokio::test]
+async fn a_slow_single_stage_answer_gets_the_servers_full_share() {
+    let slow_udp = DelayedUdpUpstream::start(Duration::from_millis(1_500)).await;
+    let backup = PlainDnsUpstream::start().await;
+    let core = plain_dns_core(&[slow_udp.addr, backup.addr]);
+
+    assert_eq!(
+        answers(&core, ReservedResolver::Cloudflare, "small.example.").await,
+        vec![UDP_ANSWER]
+    );
+    assert_eq!(backup.udp_queries.load(Ordering::SeqCst), 0);
+}
+
+// A cold burst of truncated lookups leaves Hickory holding one pooled handle
+// per lookup, all sharing one TCP exchange. When a later lookup times out on
+// that exchange while the server keeps the connection open, the failed socket
+// and its permit must close even though unused handles still reference it.
+#[tokio::test]
+async fn failed_shared_tcp_connection_closes_despite_unused_cold_burst_handles() {
+    let limits = Arc::new(PlainDnsLimits::new());
+    let upstream = ToggleableTcpUpstream::start().await;
+    let core = plain_dns_core_with_limits(&[upstream.addr], limits.clone());
+
+    let burst = join_all((0..8).map(|index| {
+        let core = &core;
+        async move {
+            let name = format!("large-burst-{index}.example.");
+            answers(core, ReservedResolver::Cloudflare, &name).await
+        }
+    }))
+    .await;
+    for ips in burst {
+        assert_eq!(ips, vec![TCP_ANSWER]);
+    }
+    assert_eq!(upstream.accepted(), 1);
+    assert_eq!(
+        limits.tcp_connections.available_permits(),
+        MAX_UPSTREAM_TCP_CONNECTIONS - 1
+    );
+
+    upstream.set_stall(true);
+    assert_eq!(
+        response_code(
+            &core,
+            ReservedResolver::Cloudflare,
+            "large-stall.example.".to_owned()
+        )
+        .await,
+        ResponseCode::ServFail
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), upstream.until_closed(1))
+        .await
+        .expect("failed shared TCP connection must close even while unused handles remain");
+    assert_eq!(
+        limits.tcp_connections.available_permits(),
+        MAX_UPSTREAM_TCP_CONNECTIONS
+    );
+
+    upstream.set_stall(false);
+    assert_eq!(
+        answers(&core, ReservedResolver::Cloudflare, "large-after.example.").await,
+        vec![TCP_ANSWER]
+    );
+    assert_eq!(upstream.accepted(), 2);
 }
 
 // A guest that keeps every lookup slot busy on a silent upstream must not
@@ -255,7 +379,13 @@ fn the_query_rate_does_not_credit_a_time_twice() {
 /// A core whose two reserved resolvers ask `servers` over plain DNS, built as
 /// [`ReservedDnsCore::new`] builds it except for the outbound mark.
 fn plain_dns_core(servers: &[SocketAddr]) -> ReservedDnsCore {
-    let limits = Arc::new(PlainDnsLimits::new());
+    plain_dns_core_with_limits(servers, Arc::new(PlainDnsLimits::new()))
+}
+
+fn plain_dns_core_with_limits(
+    servers: &[SocketAddr],
+    limits: Arc<PlainDnsLimits>,
+) -> ReservedDnsCore {
     ReservedDnsCore::with_resolver(
         Arc::new(
             HickoryResolverSet::new(
@@ -387,6 +517,172 @@ impl StallingTcpUpstream {
     }
 }
 
+/// A resolver that waits `udp_delay` before sending a truncated UDP answer,
+/// holds all upstream TCP permits for `connect_delay` so the TCP connect waits,
+/// and accepts TCP connections without answering.
+struct DelayedStallingTcpUpstream {
+    addr: SocketAddr,
+    tcp_connections: Arc<AtomicUsize>,
+}
+
+impl DelayedStallingTcpUpstream {
+    async fn start(
+        udp_delay: Duration,
+        connect_delay: Duration,
+        tcp_permits: Arc<Semaphore>,
+    ) -> Self {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let tcp = TcpListener::bind(addr).await.unwrap();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                let mut response = Message::from_vec(&buffer[..length])
+                    .unwrap()
+                    .into_response();
+                response.metadata.truncation = true;
+                tokio::time::sleep(udp_delay).await;
+                let permits = tcp_permits
+                    .clone()
+                    .acquire_many_owned(u32::try_from(MAX_UPSTREAM_TCP_CONNECTIONS).unwrap())
+                    .await
+                    .unwrap();
+                udp.send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+                tokio::spawn(async move {
+                    tokio::time::sleep(connect_delay).await;
+                    drop(permits);
+                });
+            }
+        });
+        let tcp_connections = Arc::<AtomicUsize>::default();
+        let count = tcp_connections.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                open.push(tcp.accept().await.unwrap().0);
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        Self {
+            addr,
+            tcp_connections,
+        }
+    }
+}
+
+/// A UDP resolver that waits `delay` before answering.
+struct DelayedUdpUpstream {
+    addr: SocketAddr,
+}
+
+impl DelayedUdpUpstream {
+    async fn start(delay: Duration) -> Self {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                let mut response = Message::from_vec(&buffer[..length])
+                    .unwrap()
+                    .into_response();
+                answer(&mut response, UDP_ANSWER);
+                tokio::time::sleep(delay).await;
+                udp.send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        Self { addr }
+    }
+}
+
+/// A resolver that truncates every UDP query, never closes a TCP connection
+/// from the server side, and can be switched between answering and stalling on
+/// TCP while reporting accepted and client-closed TCP connections.
+struct ToggleableTcpUpstream {
+    addr: SocketAddr,
+    stall: Arc<AtomicBool>,
+    connections: watch::Sender<(usize, usize)>,
+}
+
+impl ToggleableTcpUpstream {
+    async fn start() -> Self {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let tcp = TcpListener::bind(addr).await.unwrap();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                let mut response = Message::from_vec(&buffer[..length])
+                    .unwrap()
+                    .into_response();
+                response.metadata.truncation = true;
+                udp.send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let stall = Arc::new(AtomicBool::new(false));
+        let (connections, _) = watch::channel((0usize, 0usize));
+        let tcp_stall = stall.clone();
+        let tcp_connections = connections.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut stream = tcp.accept().await.unwrap().0;
+                tcp_connections.send_modify(|(accepted, _)| *accepted += 1);
+                let stall = tcp_stall.clone();
+                let connections = tcp_connections.clone();
+                tokio::spawn(async move {
+                    while let Ok(length) = stream.read_u16().await {
+                        let mut wire = vec![0; usize::from(length)];
+                        if stream.read_exact(&mut wire).await.is_err() {
+                            break;
+                        }
+                        if stall.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let mut response = Message::from_vec(&wire).unwrap().into_response();
+                        answer(&mut response, TCP_ANSWER);
+                        let wire = response.to_vec().unwrap();
+                        let mut frame = u16::try_from(wire.len()).unwrap().to_be_bytes().to_vec();
+                        frame.extend_from_slice(&wire);
+                        if stream.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    connections.send_modify(|(_, closed)| *closed += 1);
+                });
+            }
+        });
+        Self {
+            addr,
+            stall,
+            connections,
+        }
+    }
+
+    fn set_stall(&self, stall: bool) {
+        self.stall.store(stall, Ordering::Release);
+    }
+
+    fn accepted(&self) -> usize {
+        self.connections.borrow().0
+    }
+
+    async fn until_closed(&self, expected: usize) {
+        self.connections
+            .subscribe()
+            .wait_for(|(_, closed)| *closed >= expected)
+            .await
+            .unwrap();
+    }
+}
+
 /// A resolver on one loopback port that answers over UDP, except that it
 /// truncates [`TRUNCATED_ON_UDP`] and other names that start with `large`,
 /// and answers every question over TCP. It never closes a TCP connection.
@@ -399,6 +695,10 @@ struct PlainDnsUpstream {
 
 impl PlainDnsUpstream {
     async fn start() -> Self {
+        Self::start_with_tcp_delay(Duration::ZERO).await
+    }
+
+    async fn start_with_tcp_delay(tcp_delay: Duration) -> Self {
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = udp.local_addr().unwrap();
         let tcp = TcpListener::bind(addr).await.unwrap();
@@ -435,6 +735,9 @@ impl PlainDnsUpstream {
                     while let Ok(length) = stream.read_u16().await {
                         let mut wire = vec![0; usize::from(length)];
                         stream.read_exact(&mut wire).await.unwrap();
+                        if !tcp_delay.is_zero() {
+                            tokio::time::sleep(tcp_delay).await;
+                        }
                         let mut response = Message::from_vec(&wire).unwrap().into_response();
                         queries.lock().push(response.queries[0].name.to_ascii());
                         answer(&mut response, TCP_ANSWER);
