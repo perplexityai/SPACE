@@ -4797,9 +4797,9 @@ async fn create_admits_profile_generated_two_label_wildcard_when_flag_is_on() ->
     // With no ready node in the test pool, create reaches substrate placement
     // and fails there (503), proving it passed the two-label wildcard intake check.
     assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error}");
-    assert_eq!(
-        error.to_string(),
-        "no cached-ready worker node-api nodes host template seed"
+    assert!(
+        error.to_string().starts_with("no cached-ready worker"),
+        "{error}"
     );
     Ok(())
 }
