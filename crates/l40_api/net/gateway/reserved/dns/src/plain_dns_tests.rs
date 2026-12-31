@@ -875,6 +875,171 @@ async fn servfail_from_every_server_is_reported_as_the_upstream_answer() {
     assert_eq!(second.queries.load(Ordering::SeqCst), 1);
 }
 
+// A UDP SERVFAIL with TC=1 must still retry over TCP rather than short-circuit
+// as an immediate error inside Hickory's response-code conversion.
+#[tokio::test]
+async fn truncated_udp_servfail_retries_over_tcp() {
+    let upstream = TruncatingTcpCodeUpstream::start(ResponseCode::ServFail, None).await;
+    let core = plain_dns_core(&[upstream.addr]);
+
+    let lookup = tokio::time::timeout(
+        Duration::from_secs(5),
+        core.resolver.lookup(
+            ReservedResolver::Cloudflare,
+            Query::query(
+                Name::from_ascii("tc-servfail.example.").unwrap(),
+                RecordType::A,
+            ),
+        ),
+    )
+    .await
+    .unwrap()
+    .expect("TCP retry after truncated UDP SERVFAIL must succeed");
+
+    assert_eq!(lookup.code, ResponseCode::NoError);
+    assert_eq!(
+        lookup
+            .answers
+            .iter()
+            .filter_map(|record| match record.data {
+                RData::A(A(ip)) => Some(ip),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![TCP_ANSWER]
+    );
+    assert_eq!(upstream.udp_queries.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream.tcp_queries.load(Ordering::SeqCst), 1);
+}
+
+// After UDP truncation switches the pool to TCP, a full TCP SERVFAIL must fail
+// over to the next server and, if every server answers SERVFAIL, report
+// Upstream(ServFail) rather than Transport(Truncated).
+#[tokio::test]
+async fn tcp_servfail_after_udp_truncation_fails_over_and_reports_upstream_servfail() {
+    let first =
+        TruncatingTcpCodeUpstream::start(ResponseCode::ServFail, Some(ResponseCode::ServFail))
+            .await;
+    let healthy = PlainDnsUpstream::start().await;
+    let core = plain_dns_core(&[first.addr, healthy.addr]);
+
+    let lookup = tokio::time::timeout(
+        Duration::from_secs(5),
+        core.resolver.lookup(
+            ReservedResolver::Cloudflare,
+            Query::query(
+                Name::from_ascii("tcp-failover.example.").unwrap(),
+                RecordType::A,
+            ),
+        ),
+    )
+    .await
+    .unwrap()
+    .expect("TCP SERVFAIL on server 1 must fail over to server 2");
+    assert_eq!(lookup.code, ResponseCode::NoError);
+    assert_eq!(first.udp_queries.load(Ordering::SeqCst), 1);
+    assert_eq!(first.tcp_queries.load(Ordering::SeqCst), 1);
+    assert_eq!(healthy.tcp_queries.lock().len(), 1);
+
+    let first_all_fail =
+        TruncatingTcpCodeUpstream::start(ResponseCode::NoError, Some(ResponseCode::ServFail)).await;
+    let second_all_fail =
+        TruncatingTcpCodeUpstream::start(ResponseCode::NoError, Some(ResponseCode::ServFail)).await;
+    let core = plain_dns_core(&[first_all_fail.addr, second_all_fail.addr]);
+
+    let failure = tokio::time::timeout(
+        Duration::from_secs(5),
+        core.resolver.lookup(
+            ReservedResolver::Cloudflare,
+            Query::query(
+                Name::from_ascii("tcp-all-servfail.example.").unwrap(),
+                RecordType::A,
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    match failure {
+        Err(ResolverFailure::Upstream(ResponseCode::ServFail)) => {}
+        Err(other) => panic!("expected Upstream(ServFail), got {other:?}"),
+        Ok(_) => panic!("unexpected answer"),
+    }
+    assert_eq!(first_all_fail.tcp_queries.load(Ordering::SeqCst), 1);
+    assert_eq!(second_all_fail.tcp_queries.load(Ordering::SeqCst), 1);
+}
+
+// Two lookups converging on the same CNAME target share Hickory's in-flight
+// wire query. If every upstream answers SERVFAIL while only one waiter polls
+// the shared query to completion, both waiters must report Upstream(ServFail)
+// rather than Transport(NoConnections).
+#[tokio::test]
+async fn shared_cname_followers_both_see_upstream_servfail() {
+    let release_servfail = Arc::new(tokio::sync::Notify::new());
+    let server1_shared_received = Arc::new(tokio::sync::Notify::new());
+    let server1 = SharedCnameServFailUpstream::start(
+        true,
+        Some(Arc::clone(&server1_shared_received)),
+        Some(Arc::clone(&release_servfail)),
+    )
+    .await;
+    let server2 = SharedCnameServFailUpstream::start(false, None, None).await;
+    let core = plain_dns_core(&[server1.addr, server2.addr]);
+
+    let mut waiter_a = Box::pin(core.resolver.lookup(
+        ReservedResolver::Cloudflare,
+        Query::query(Name::from_ascii("a.example.").unwrap(), RecordType::A),
+    ));
+    let mut waiter_b = Box::pin(core.resolver.lookup(
+        ReservedResolver::Cloudflare,
+        Query::query(Name::from_ascii("b.example.").unwrap(), RecordType::A),
+    ));
+
+    // Waiter A resolves a.example. -> shared.example. and parks on server 1.
+    let notified = server1_shared_received.notified();
+    tokio::pin!(notified);
+    while server1.shared_queries.load(Ordering::SeqCst) == 0 {
+        assert!(poll_once(&mut waiter_a).await.is_none());
+        tokio::select! {
+            _ = &mut notified => break,
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+
+    // Waiter B resolves b.example. -> shared.example. and attaches to A's
+    // in-flight shared query without sending a second datagram.
+    while server1.b_queries.load(Ordering::SeqCst) == 0 {
+        assert!(poll_once(&mut waiter_b).await.is_none());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+        assert!(poll_once(&mut waiter_b).await.is_none());
+    }
+    assert_eq!(server1.shared_queries.load(Ordering::SeqCst), 1);
+
+    // Release server 1's SERVFAIL and drive only waiter A to completion; waiter B
+    // never polls the failing wire stages on its own task.
+    release_servfail.notify_one();
+    let result_a = tokio::time::timeout(Duration::from_secs(5), waiter_a)
+        .await
+        .unwrap();
+    let result_b = tokio::time::timeout(Duration::from_secs(5), waiter_b)
+        .await
+        .unwrap();
+
+    match result_a {
+        Err(ResolverFailure::Upstream(ResponseCode::ServFail)) => {}
+        Err(other) => panic!("waiter A expected Upstream(ServFail), got {other:?}"),
+        Ok(_) => panic!("waiter A got unexpected answer"),
+    }
+    match result_b {
+        Err(ResolverFailure::Upstream(ResponseCode::ServFail)) => {}
+        Err(other) => panic!("waiter B expected Upstream(ServFail), got {other:?}"),
+        Ok(_) => panic!("waiter B got unexpected answer"),
+    }
+    assert_eq!(server2.shared_queries.load(Ordering::SeqCst), 1);
+}
+
 /// A core whose two reserved resolvers ask `servers` over plain DNS, built as
 /// [`ReservedDnsCore::new`] builds it except for the outbound mark.
 fn plain_dns_core(servers: &[SocketAddr]) -> ReservedDnsCore {
@@ -1073,6 +1238,142 @@ impl ResponseCodeUpstream {
             }
         });
         Self { addr, queries }
+    }
+}
+
+/// A resolver that answers UDP with `udp_code` and `TC=1`, and answers TCP
+/// either with `tcp_code` (when `Some`) or with `TCP_ANSWER`.
+struct TruncatingTcpCodeUpstream {
+    addr: SocketAddr,
+    udp_queries: Arc<AtomicUsize>,
+    tcp_queries: Arc<AtomicUsize>,
+}
+
+impl TruncatingTcpCodeUpstream {
+    async fn start(udp_code: ResponseCode, tcp_code: Option<ResponseCode>) -> Self {
+        let (udp, tcp, addr) = bind_udp_and_tcp().await;
+        let udp_queries = Arc::<AtomicUsize>::default();
+        let udp_count = udp_queries.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                udp_count.fetch_add(1, Ordering::SeqCst);
+                let mut response = Message::from_vec(&buffer[..length])
+                    .unwrap()
+                    .into_response();
+                response.metadata.response_code = udp_code;
+                response.metadata.truncation = true;
+                udp.send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let tcp_queries = Arc::<AtomicUsize>::default();
+        let tcp_count = tcp_queries.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut stream = tcp.accept().await.unwrap().0;
+                let count = tcp_count.clone();
+                tokio::spawn(async move {
+                    while let Ok(length) = stream.read_u16().await {
+                        let mut wire = vec![0; usize::from(length)];
+                        if stream.read_exact(&mut wire).await.is_err() {
+                            break;
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let mut response = Message::from_vec(&wire).unwrap().into_response();
+                        if let Some(code) = tcp_code {
+                            response.metadata.response_code = code;
+                        } else {
+                            answer(&mut response, TCP_ANSWER);
+                        }
+                        let wire = response.to_vec().unwrap();
+                        let mut frame = u16::try_from(wire.len()).unwrap().to_be_bytes().to_vec();
+                        frame.extend_from_slice(&wire);
+                        if stream.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            udp_queries,
+            tcp_queries,
+        }
+    }
+}
+
+/// Answers `a.example.` and `b.example.` with `CNAME shared.example.`, and
+/// answers `shared.example.` with `SERVFAIL` (optionally waiting on `release`).
+struct SharedCnameServFailUpstream {
+    addr: SocketAddr,
+    b_queries: Arc<AtomicUsize>,
+    shared_queries: Arc<AtomicUsize>,
+}
+
+impl SharedCnameServFailUpstream {
+    async fn start(
+        answer_cnames: bool,
+        on_shared: Option<Arc<tokio::sync::Notify>>,
+        release: Option<Arc<tokio::sync::Notify>>,
+    ) -> Self {
+        let udp = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let addr = udp.local_addr().unwrap();
+        let b_queries = Arc::<AtomicUsize>::default();
+        let shared_queries = Arc::<AtomicUsize>::default();
+        let b_count = b_queries.clone();
+        let shared_count = shared_queries.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                let mut response = Message::from_vec(&buffer[..length])
+                    .unwrap()
+                    .into_response();
+                let name = response.queries[0].name.clone();
+                match name.to_ascii().as_str() {
+                    "a.example." | "b.example." if answer_cnames => {
+                        if name.to_ascii() == "b.example." {
+                            b_count.fetch_add(1, Ordering::SeqCst);
+                        }
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            60,
+                            RData::CNAME(CNAME(Name::from_ascii("shared.example.").unwrap())),
+                        ));
+                        udp.send_to(&response.to_vec().unwrap(), peer)
+                            .await
+                            .unwrap();
+                    }
+                    "shared.example." => {
+                        shared_count.fetch_add(1, Ordering::SeqCst);
+                        if let Some(notify) = &on_shared {
+                            notify.notify_one();
+                        }
+                        let udp = Arc::clone(&udp);
+                        let release = release.clone();
+                        tokio::spawn(async move {
+                            if let Some(release) = release {
+                                release.notified().await;
+                            }
+                            response.metadata.response_code = ResponseCode::ServFail;
+                            udp.send_to(&response.to_vec().unwrap(), peer)
+                                .await
+                                .unwrap();
+                        });
+                    }
+                    other => panic!("unexpected query: {other}"),
+                }
+            }
+        });
+        Self {
+            addr,
+            b_queries,
+            shared_queries,
+        }
     }
 }
 

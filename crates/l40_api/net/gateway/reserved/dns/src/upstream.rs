@@ -162,7 +162,7 @@ impl ConnectionProvider for LoggingConnectionProvider {
                         guard.keep();
                     }
                 }
-                let exchange = result?;
+                let exchange = result.inspect_err(record_transport_failure)?;
                 Ok(LoggingDnsHandle(Arc::new(PooledConnection {
                     upstream,
                     exchange: Mutex::new(exchange),
@@ -343,6 +343,8 @@ enum SendPath {
     /// The reconnect this send shared with every other send on a closed or
     /// failed connection.
     SharedReconnect,
+    /// A plain-DNS upstream returned SERVFAIL; Hickory will try the next server.
+    ServerFailure,
 }
 
 /// The level a send's failure is logged at.
@@ -362,7 +364,7 @@ impl Report {
     /// retries that request on another connection.
     fn of(error: &NetError, path: SendPath) -> Self {
         match (path, error) {
-            (SendPath::SharedReconnect, _) => Self::Debug,
+            (SendPath::SharedReconnect | SendPath::ServerFailure, _) => Self::Debug,
             (SendPath::Exchange { reused: true }, NetError::Io(error))
                 if error.kind() == io::ErrorKind::UnexpectedEof =>
             {
@@ -377,8 +379,14 @@ struct PlainDnsLookupScope {
     id: u64,
     deadlines: Arc<ServerDeadlines>,
     active_query: Option<Query>,
-    /// A server answered SERVFAIL, which went to the next server.
+    /// A server answered SERVFAIL on the current wire query, which went to the
+    /// next server.
     server_failed: bool,
+    /// A server answered with a truncated TCP response on the current wire query.
+    tcp_truncated: bool,
+    /// A server failed with a transport error (not synthetic SERVFAIL) on the
+    /// current wire query.
+    transport_failed: bool,
 }
 
 tokio::task_local! {
@@ -395,8 +403,10 @@ tokio::task_local! {
 /// (UDP answer, TCP connect, and TCP answer).
 ///
 /// When no server answered and one answered SERVFAIL, Hickory's pool reports
-/// `NoConnections`, which would rebuild the resolver as for closed
-/// connections. Report the server's SERVFAIL instead, as before failover.
+/// `NoConnections` (or `Truncated` after an earlier UDP truncation), which
+/// would rebuild the resolver or classify the failure as transport. Report the
+/// server's SERVFAIL instead, including for concurrent lookups sharing an
+/// in-flight CNAME wire query.
 pub(super) async fn with_server_deadlines<F>(
     deadlines: Arc<ServerDeadlines>,
     lookup: F,
@@ -405,6 +415,7 @@ where
     F: Future<Output = Result<Lookup, NetError>>,
 {
     let id = deadlines.next_lookup_id();
+    let baseline = deadlines.outcome_counts();
     // Declared before `lookup` so `lookup` (and any stage guard it owns) drops
     // before releasing this waiter from `deadlines`.
     let _release = DropGuard::new(deadlines.clone(), move |deadlines| {
@@ -414,19 +425,43 @@ where
         .scope(
             RefCell::new(PlainDnsLookupScope {
                 id,
-                deadlines,
+                deadlines: deadlines.clone(),
                 active_query: None,
                 server_failed: false,
+                tcp_truncated: false,
+                transport_failed: false,
             }),
             async {
                 let result = lookup.await;
-                let server_failed =
-                    ACTIVE_PLAIN_DNS_LOOKUP.with(|scope| scope.borrow().server_failed);
-                match result {
-                    Err(NetError::NoConnections) if server_failed => Err(NetError::Dns(
-                        DnsError::ResponseCode(ResponseCode::ServFail),
-                    )),
-                    result => result,
+                let (server_failed, tcp_truncated, transport_failed) = ACTIVE_PLAIN_DNS_LOOKUP
+                    .with(|scope| {
+                        let scope = scope.borrow();
+                        (
+                            scope.server_failed,
+                            scope.tcp_truncated,
+                            scope.transport_failed,
+                        )
+                    });
+                let after = deadlines.outcome_counts();
+                let shared_server_failed = !transport_failed
+                    && after.server_failures > baseline.server_failures
+                    && after.transport_failures == baseline.transport_failures;
+                let rewrite_to_servfail = match &result {
+                    Err(NetError::NoConnections) => server_failed || shared_server_failed,
+                    Err(NetError::Truncated) => {
+                        !tcp_truncated
+                            && (server_failed
+                                || (shared_server_failed
+                                    && after.tcp_truncations == baseline.tcp_truncations))
+                    }
+                    _ => false,
+                };
+                if rewrite_to_servfail {
+                    Err(NetError::Dns(DnsError::ResponseCode(
+                        ResponseCode::ServFail,
+                    )))
+                } else {
+                    result
                 }
             },
         )
@@ -435,7 +470,37 @@ where
 
 fn record_server_failure() {
     let _ = ACTIVE_PLAIN_DNS_LOOKUP.try_with(|scope| {
-        scope.borrow_mut().server_failed = true;
+        let mut scope = scope.borrow_mut();
+        scope.server_failed = true;
+        scope.deadlines.record_server_failure();
+    });
+}
+
+fn record_tcp_truncation() {
+    let _ = ACTIVE_PLAIN_DNS_LOOKUP.try_with(|scope| {
+        let mut scope = scope.borrow_mut();
+        scope.tcp_truncated = true;
+        scope.deadlines.record_tcp_truncation();
+    });
+}
+
+fn record_transport_failure(error: &NetError) {
+    if !matches!(error, NetError::Io(_) | NetError::NoConnections) {
+        return;
+    }
+    let _ = ACTIVE_PLAIN_DNS_LOOKUP.try_with(|scope| {
+        let mut scope = scope.borrow_mut();
+        scope.transport_failed = true;
+        scope.deadlines.record_transport_failure();
+    });
+}
+
+fn reset_hop_outcome() {
+    let _ = ACTIVE_PLAIN_DNS_LOOKUP.try_with(|scope| {
+        let mut scope = scope.borrow_mut();
+        scope.server_failed = false;
+        scope.tcp_truncated = false;
+        scope.transport_failed = false;
     });
 }
 
@@ -479,6 +544,13 @@ struct QueryDeadlines {
     active_stages: usize,
 }
 
+#[derive(Clone, Copy)]
+struct OutcomeCounts {
+    server_failures: u64,
+    transport_failures: u64,
+    tcp_truncations: u64,
+}
+
 /// Per-server deadlines for in-flight plain-DNS wire queries on one resolver,
 /// keyed by `(query, server)` because Hickory's `NameServerPool` shares one
 /// in-flight wire query across concurrent waiters that may poll different
@@ -487,11 +559,34 @@ struct QueryDeadlines {
 pub(super) struct ServerDeadlines {
     next_id: AtomicU64,
     queries: Mutex<HashMap<Query, QueryDeadlines>>,
+    server_failures: AtomicU64,
+    transport_failures: AtomicU64,
+    tcp_truncations: AtomicU64,
 }
 
 impl ServerDeadlines {
     fn next_lookup_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn outcome_counts(&self) -> OutcomeCounts {
+        OutcomeCounts {
+            server_failures: self.server_failures.load(Ordering::Acquire),
+            transport_failures: self.transport_failures.load(Ordering::Acquire),
+            tcp_truncations: self.tcp_truncations.load(Ordering::Acquire),
+        }
+    }
+
+    fn record_server_failure(&self) {
+        self.server_failures.fetch_add(1, Ordering::Release);
+    }
+
+    fn record_transport_failure(&self) {
+        self.transport_failures.fetch_add(1, Ordering::Release);
+    }
+
+    fn record_tcp_truncation(&self) {
+        self.tcp_truncations.fetch_add(1, Ordering::Release);
     }
 
     fn acquire_stage(
@@ -851,9 +946,24 @@ impl DnsHandle for LoggingDnsHandle {
         let connection = self.0.clone();
         stream::poll_fn(move |cx| {
             let mut response = ready!(responses.poll_next_unpin(cx));
+            if plain_dns && protocol == Protocol::Udp {
+                if let Some(Ok(reply)) = &mut response {
+                    if reply.truncation && reply.response_code == ResponseCode::ServFail {
+                        // Hickory's `DnsError::from_response` turns SERVFAIL into an
+                        // error before `NameServerPool` checks `truncation`, so a
+                        // truncated UDP SERVFAIL would skip TCP retry and failover.
+                        // Clear the error code so the pool retries this server over TCP.
+                        reply.metadata.response_code = ResponseCode::NoError;
+                    }
+                }
+            }
             let server_failed = plain_dns
-                && matches!(&response, Some(Ok(response))
-                    if !response.truncation && response.response_code == ResponseCode::ServFail);
+                && matches!(
+                    &response,
+                    Some(Ok(reply))
+                        if reply.response_code == ResponseCode::ServFail
+                            && (!reply.truncation || protocol != Protocol::Udp)
+                );
             if server_failed {
                 // As for a rate-limited query: Hickory gives up this
                 // connection, and its replacement prunes only failed ones.
@@ -863,8 +973,21 @@ impl DnsHandle for LoggingDnsHandle {
                 record_server_failure();
                 response = Some(Err(Failed {
                     error: server_failure(),
-                    path: SendPath::Exchange { reused: false },
+                    path: SendPath::ServerFailure,
                 }));
+            } else if plain_dns {
+                match &response {
+                    Some(Ok(reply)) if protocol == Protocol::Tcp && reply.truncation => {
+                        record_tcp_truncation();
+                    }
+                    Some(Ok(reply)) if !reply.truncation => {
+                        reset_hop_outcome();
+                    }
+                    Some(Err(Failed { error, .. })) => {
+                        record_transport_failure(error);
+                    }
+                    _ => {}
+                }
             }
             match &response {
                 Some(Ok(response)) if response.truncation && protocol == Protocol::Udp => {
