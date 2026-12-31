@@ -8,6 +8,7 @@ use pplx_space_ublk_transport::{
     CtrlError, CtrlOp, DevError, Geometry, QueueEnd, QueueError, QueueWorkError, ServeFailure,
     ServeFailureKind, SlotError, SlotTaskError,
 };
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use tokio::sync::watch;
 
 use super::super::{AwaitStop, DeviceCall, clean_stop, end_process_if_device_stands, wait_within};
@@ -186,6 +187,64 @@ fn a_start_that_blocks_its_thread_ends_the_process_at_the_limit() {
     };
     let limit = Duration::from_millis(200);
     let _serving: (_, ()) = run(ServingDevice::start_within(device, limit, start));
+}
+
+const RAN: &str = "the wait for the stop ran";
+
+/// The stop of the whole device, through its hand-over, with nothing wrong.
+#[test]
+fn a_stop_returns_after_the_wait_for_it() {
+    let name = "linux::a_stop_returns_after_the_wait_for_it";
+    if !is_child() {
+        let (code, stderr) = in_child(name);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stderr.contains(RAN), "{stderr}");
+        return;
+    }
+    let (device, _ends) = two_queues();
+    let device = Stops(device, async {
+        writeln!(std::io::stderr(), "{RAN}").expect("say that the wait ran");
+        Ok(())
+    });
+    run(async { serving(device).await.stop().await });
+}
+
+#[test]
+fn a_stop_that_was_never_polled_ends_the_process_when_dropped() {
+    let name = "linux::a_stop_that_was_never_polled_ends_the_process_when_dropped";
+    if !is_child() {
+        return assert_ended_for(name, "dropped with no stop asked");
+    }
+    let (device, _ends) = two_queues();
+    let device = Stops(device, std::future::pending());
+    drop(run(serving(device)).stop());
+}
+
+/// With no thread to time the wait there is no limit, so the process ends. No
+/// thread writes the line either.
+#[test]
+fn a_wait_that_no_thread_can_time_ends_the_process() {
+    let name = "linux::a_wait_that_no_thread_can_time_ends_the_process";
+    if !is_child() {
+        return assert_ended_without_a_line(name);
+    }
+    if rustix::process::geteuid().is_root() {
+        // The system does not hold root to a limit of threads.
+        // SAFETY: `setuid` takes any id and only changes this process.
+        assert_eq!(unsafe { libc::setuid(65534) }, 0);
+    }
+    let (device, _ends) = two_queues();
+    let device = Stops(device, std::future::pending());
+    run(async {
+        let limit = getrlimit(Resource::Nproc);
+        let none = Rlimit {
+            current: Some(1),
+            ..limit
+        };
+        setrlimit(Resource::Nproc, none).expect("lower the limit of threads");
+        // The child ends here, or waits for ever and is killed.
+        wait_within(device, Duration::from_secs(10)).await;
+    });
 }
 
 const POLL_BLOCKS: &str = "the queue poll blocks";
@@ -487,6 +546,11 @@ fn mapped_cases() -> Vec<(DeviceCall, DevError, bool)> {
             },
             true,
         ),
+        (Start, open_cdev(), true),
+        (Start, DevError::NoTarget, true),
+        (Recover, DevError::NoTarget, true),
+        (DeviceCall::Stop, open_cdev(), true),
+        (DeviceCall::Stop, DevError::NoTarget, true),
         (Build, DevError::IdInUse { dev_id: 1 }, true),
         (
             Build,

@@ -48,25 +48,30 @@ impl QueueEnds for TwoQueues {
     }
 
     async fn next_queue_end(&mut self) -> Option<EndedQueue> {
-        poll_fn(|cx| {
-            for (qid, queue) in (0u16..).zip(&mut self.0) {
-                let Some(end) = queue else { continue };
-                if let Poll::Ready(how) = Pin::new(end).poll(cx) {
-                    *queue = None;
-                    return Poll::Ready(Some(EndedQueue {
-                        qid,
-                        how: how.unwrap_or("no result").to_owned(),
-                    }));
-                }
-            }
-            if self.0.iter().all(Option::is_none) {
-                Poll::Ready(None)
-            } else {
-                Poll::Pending
-            }
-        })
-        .await
+        next_of(&mut self.0).await
     }
+}
+
+/// The next queue of `queues` that has ended, each given once.
+async fn next_of(queues: &mut [Option<oneshot::Receiver<&'static str>>]) -> Option<EndedQueue> {
+    poll_fn(|cx| {
+        for (qid, queue) in (0u16..).zip(&mut *queues) {
+            let Some(end) = queue else { continue };
+            if let Poll::Ready(how) = Pin::new(end).poll(cx) {
+                *queue = None;
+                return Poll::Ready(Some(EndedQueue {
+                    qid,
+                    how: how.unwrap_or("no result").to_owned(),
+                }));
+            }
+        }
+        if queues.iter().all(Option::is_none) {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 /// Runs the test `name` again, alone, in a process of its own, and gives the
@@ -386,6 +391,172 @@ fn a_failure_before_the_stop_is_not_taken_for_the_stop() {
     run(async {
         let device = serving(device).await;
         told.send_replace(Some(FAILURE));
+        drop(device.into_stopping().await);
+    });
+}
+
+#[test]
+fn a_failure_wins_over_an_end_that_is_ready_with_it() {
+    if !is_child() {
+        return assert_ended_for("a_failure_wins_over_an_end_that_is_ready_with_it", FAILURE);
+    }
+    let (device, [_running, ended]) = two_queues();
+    let told = device.1.clone();
+    run(async {
+        let mut device = serving(device).await;
+        told.send_replace(Some(FAILURE));
+        ended.send("stopped").expect("end queue 1");
+        serve(&mut device).await;
+    });
+}
+
+/// The look at the queues gives an end, and a failure is told while it runs.
+struct TellsInTheLook(Told);
+
+impl QueueEnds for TellsInTheLook {
+    type Failure = &'static str;
+
+    fn failures(&self) -> watch::Receiver<Option<&'static str>> {
+        self.0.subscribe()
+    }
+
+    async fn next_queue_end(&mut self) -> Option<EndedQueue> {
+        self.0.send_replace(Some(FAILURE));
+        Some(EndedQueue {
+            qid: 0,
+            how: "ended in the look".to_owned(),
+        })
+    }
+}
+
+#[test]
+fn a_failure_told_during_the_look_of_the_hand_over_is_the_reason() {
+    if !is_child() {
+        return assert_ended_for(
+            "a_failure_told_during_the_look_of_the_hand_over_is_the_reason",
+            FAILURE,
+        );
+    }
+    let device = TellsInTheLook(watch::Sender::new(None));
+    run(async {
+        drop(serving(device).await.into_stopping().await);
+    });
+}
+
+#[test]
+fn a_wait_with_no_queue_left_ends_the_process() {
+    if !is_child() {
+        return assert_ended_for(
+            "a_wait_with_no_queue_left_ends_the_process",
+            "no queue is running",
+        );
+    }
+    let device = TwoQueues([None, None], watch::Sender::new(None));
+    run(async { serve(&mut serving(device).await).await });
+}
+
+/// Queues whose failures nobody can tell any more.
+struct NoTeller(TwoQueues);
+
+impl QueueEnds for NoTeller {
+    type Failure = &'static str;
+
+    fn failures(&self) -> watch::Receiver<Option<&'static str>> {
+        watch::channel(None).1
+    }
+
+    async fn next_queue_end(&mut self) -> Option<EndedQueue> {
+        self.0.next_queue_end().await
+    }
+}
+
+#[test]
+fn an_end_is_the_reason_when_no_failure_can_be_told_any_more() {
+    if !is_child() {
+        return assert_ended_for(
+            "an_end_is_the_reason_when_no_failure_can_be_told_any_more",
+            "queue 1 ended",
+        );
+    }
+    let (device, [_running, ended]) = two_queues();
+    run(async {
+        let mut device = serving(NoTeller(device)).await;
+        let end = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ended.send("stopped").expect("end queue 1");
+        };
+        tokio::join!(serve(&mut device), end);
+    });
+}
+
+/// Any number of queues.
+struct Queues(Vec<Option<oneshot::Receiver<&'static str>>>, Told);
+
+impl QueueEnds for Queues {
+    type Failure = &'static str;
+
+    fn failures(&self) -> watch::Receiver<Option<&'static str>> {
+        self.1.subscribe()
+    }
+
+    async fn next_queue_end(&mut self) -> Option<EndedQueue> {
+        next_of(&mut self.0).await
+    }
+}
+
+#[test]
+fn the_end_of_the_last_of_any_number_of_queues_ends_the_process() {
+    let name = "the_end_of_the_last_of_any_number_of_queues_ends_the_process";
+    let Ok(queues) = std::env::var(CHILD) else {
+        for queues in [1, 2, 16] {
+            let (code, stderr) = in_child_with(name, &queues.to_string());
+            assert_eq!(code, Some(75), "{stderr}");
+            let why = format!("queue {} ended", queues - 1);
+            assert!(stderr.contains(&why), "{stderr}");
+        }
+        return;
+    };
+    say_started();
+    let queues: usize = queues.parse().expect("a number of queues");
+    let (mut ends, receivers): (Vec<_>, Vec<_>) = (0..queues)
+        .map(|_| {
+            let (end, ended) = oneshot::channel();
+            (end, Some(ended))
+        })
+        .unzip();
+    let last = ends.pop().expect("a queue");
+    last.send("stopped").expect("end the last queue");
+    let device = Queues(receivers, watch::Sender::new(None));
+    run(async { serve(&mut serving(device).await).await });
+}
+
+/// The line of a panic, written late, so that others can try to end first.
+fn write_late(line: &str) {
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Ends that come at once: a panic first, then a failure that the hand-over
+/// finds. The first one alone writes its line and ends the process.
+#[test]
+fn only_the_first_of_ends_that_come_at_once_says_why() {
+    if !is_child() {
+        let (code, stderr) = in_child("only_the_first_of_ends_that_come_at_once_says_why");
+        assert_eq!(code, Some(75), "{stderr}");
+        assert_eq!(stderr.matches(ENDED).count(), 1, "{stderr}");
+        assert!(stderr.contains(QUEUE_PANIC), "{stderr}");
+        return;
+    }
+    let (device, _ends) = two_queues();
+    let told = device.1.clone();
+    run(async {
+        let device = serving(device).await;
+        exit_on_panic(write_late);
+        told.send_replace(Some(FAILURE));
+        std::thread::spawn(|| panic!("{QUEUE_PANIC}"));
+        while !ENDING.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
         drop(device.into_stopping().await);
     });
 }

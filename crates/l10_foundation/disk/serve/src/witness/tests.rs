@@ -277,6 +277,145 @@ fn no_sync_starts_after_the_limit() {
     assert_eq!(synced.iter().count(), 0, "the sync ran");
 }
 
+/// What a check of the data file alone says when its sync ends `took` after
+/// the start.
+fn alone_after(took: Duration) -> WitnessVerdict {
+    let clock = Clock::default();
+    let takes = clock.clone();
+    check_when_done(
+        &clock,
+        None,
+        || {},
+        move |_| {
+            takes.advance(took);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_sync_is_ok_only_when_it_ends_before_the_limit() {
+    let before = alone_after(LONG - Duration::from_nanos(1));
+    assert!(matches!(before, WitnessVerdict::Ok), "{before:?}");
+    let at = alone_after(LONG);
+    assert!(matches!(at, WitnessVerdict::NotKnown), "{at:?}");
+}
+
+#[test]
+fn an_error_of_the_data_file_alone_is_failed() {
+    let full = |_: &File| Err(io::ErrorKind::StorageFull.into());
+    let verdict = check_with(&file_of(1), None, LONG, full);
+    assert!(
+        matches!(&verdict, WitnessVerdict::Failed(error)
+            if error.kind() == io::ErrorKind::StorageFull),
+        "{verdict:?}"
+    );
+}
+
+#[test]
+fn a_panic_in_the_sync_of_the_index_is_failed() {
+    let mut synced = 0;
+    let verdict = check_with(&file_of(1), Some(&file_of(2)), LONG, move |_| {
+        synced += 1;
+        assert!(synced < 2, "the sync of the index panics");
+        Ok(())
+    });
+    assert!(matches!(verdict, WitnessVerdict::Failed(_)), "{verdict:?}");
+}
+
+#[test]
+fn a_check_with_no_time_could_not_run_and_syncs_nothing() {
+    let (seen, synced) = mpsc::channel();
+    let verdict = check_with(&file_of(1), None, Duration::ZERO, move |_| {
+        seen.send(()).unwrap();
+        Ok(())
+    });
+    assert!(
+        matches!(&verdict, WitnessVerdict::CouldNotRun(error)
+            if error.kind() == io::ErrorKind::TimedOut),
+        "{verdict:?}"
+    );
+    assert_eq!(synced.iter().count(), 0);
+}
+
+/// The thread ends with nothing synced, and no time is left by then.
+#[test]
+fn a_thread_that_ends_at_the_limit_before_its_first_sync_is_not_known() {
+    let clock = Clock::default();
+    let late = clock.clone();
+    let spawn = |work: Work| {
+        let late = late.clone();
+        let thread = std::thread::Builder::new().spawn(move || {
+            // Dropped by the panic, not run.
+            let _work = work;
+            late.advance(LONG);
+            panic!("before the first sync");
+        })?;
+        // Over before the caller looks for the answer.
+        assert!(thread.join().is_err());
+        Ok(())
+    };
+    let elapsed = clock.elapsed();
+    let verdict = check_after(&file_of(1), None, LONG, elapsed, spawn, || {}, |_| Ok(()));
+    assert!(matches!(verdict, WitnessVerdict::NotKnown), "{verdict:?}");
+}
+
+/// The system gives this process no more open files until the soft limit is
+/// raised again. Answers the limit from before.
+#[cfg(target_os = "linux")]
+fn give_no_more_files() -> Rlimit {
+    // A duplicate takes a number from 3 on: have 3 taken, then allow 4.
+    let _three = std::mem::ManuallyDrop::new(File::open("/dev/null").unwrap());
+    let before = getrlimit(Resource::Nofile);
+    let none = Rlimit {
+        current: Some(4),
+        ..before
+    };
+    setrlimit(Resource::Nofile, none).unwrap();
+    before
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_check_that_gets_no_file_is_made_when_one_is_given() {
+    if std::env::var_os(ALONE).is_none() {
+        return alone("witness::tests::a_check_that_gets_no_file_is_made_when_one_is_given");
+    }
+    let file = file_of(1);
+    let (lower, lowered) = mpsc::channel::<Rlimit>();
+    let raise = std::thread::spawn(move || {
+        let before = lowered.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        setrlimit(Resource::Nofile, before).unwrap();
+    });
+    lower.send(give_no_more_files()).unwrap();
+    file.try_clone().unwrap_err();
+
+    let verdict = check_with(&file, None, LONG, File::sync_data);
+
+    assert!(matches!(verdict, WitnessVerdict::Ok), "{verdict:?}");
+    raise.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_check_that_never_gets_a_file_could_not_run() {
+    if std::env::var_os(ALONE).is_none() {
+        return alone("witness::tests::a_check_that_never_gets_a_file_could_not_run");
+    }
+    let file = file_of(1);
+    let before = give_no_more_files();
+
+    let limit = Duration::from_millis(300);
+    let verdict = check_with(&file, None, limit, File::sync_data);
+
+    setrlimit(Resource::Nofile, before).unwrap();
+    assert!(
+        matches!(verdict, WitnessVerdict::CouldNotRun(_)),
+        "{verdict:?}"
+    );
+}
+
 #[test]
 fn no_try_starts_after_the_limit() {
     let limit = RETRY_PAUSE * 5 / 2;
