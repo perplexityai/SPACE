@@ -414,9 +414,78 @@ fn ends_as_fixture(names: &Names, body: &[Tree], fixtures: &[String]) -> bool {
                     if keyword.ident() == Some("match") && arms.group('{').is_some() =>
                 {
                     names.is_call_of(scrutinee, fixtures)
+                        && match_arms(arms.group('{').unwrap_or_default())
+                            .iter()
+                            .all(|(_, value)| answers_fixture(names, value, fixtures))
                 }
                 _ => names.is_call_of(rest, fixtures),
             }
+    })
+}
+
+/// Whether a match arm's `value` is one a fixture may give, or never returns.
+/// A `None` is left to the walk.
+fn answers_fixture(names: &Names, value: &[Tree], fixtures: &[String]) -> bool {
+    match value {
+        [Tree::Group('{', inner, _)] => {
+            let last = inner
+                .rsplit(|tree| tree.is_punct(';'))
+                .find(|statement| !statement.is_empty())
+                .unwrap_or_default();
+            inner.last().and_then(Tree::ident) == Some("None")
+                || ends_as_fixture(names, inner, fixtures)
+                || answers_fixture(names, last, fixtures)
+        }
+        [word, ..] if word.ident() == Some("return") => true,
+        [word, bang, _] if bang.is_punct('!') => {
+            matches!(word.ident(), Some("panic" | "unreachable"))
+        }
+        [none] => none.ident() == Some("None") || names.is_call_of(value, fixtures),
+        [name, Tree::Group('(', inner, _)] if matches!(name.ident(), Some("Some" | "Err")) => {
+            !inner.is_empty()
+        }
+        [ok, Tree::Group('(', inner, _)] if ok.ident() == Some("Ok") => {
+            answers_fixture(names, inner, fixtures)
+        }
+        _ => mapped_to_some(value) || names.is_call_of(value, fixtures),
+    }
+}
+
+/// Each arm of a `match` body, as its pattern and its value.
+fn match_arms(trees: &[Tree]) -> Vec<(&[Tree], &[Tree])> {
+    let mut arms = Vec::new();
+    let (mut start, mut index) = (0, 0);
+    while index < trees.len() {
+        let arrow = trees.get(index).is_some_and(|t| t.is_punct('='))
+            && trees.get(index + 1).is_some_and(|t| t.is_punct('>'));
+        if !arrow {
+            index += 1;
+            continue;
+        }
+        let pattern = trees.get(start..index).unwrap_or_default();
+        let from = index + 2;
+        let end = if trees.get(from).is_some_and(|t| t.group('{').is_some()) {
+            from + 1
+        } else {
+            trees
+                .get(from..)
+                .unwrap_or_default()
+                .iter()
+                .position(|tree| tree.is_punct(','))
+                .map_or(trees.len(), |at| from + at)
+        };
+        arms.push((pattern, trees.get(from..end).unwrap_or_default()));
+        index = end + usize::from(trees.get(end).is_some_and(|t| t.is_punct(',')));
+        start = index;
+    }
+    arms
+}
+
+/// Whether `pattern` can match a `None` or an `Err`.
+fn names_absence(pattern: &[Tree]) -> bool {
+    pattern.iter().any(|tree| match tree {
+        Tree::Group(_, inner, _) => names_absence(inner),
+        tree => matches!(tree.ident(), Some("None" | "Err")),
     })
 }
 
@@ -715,7 +784,10 @@ impl Walk<'_> {
                     let open = index + usize::from(moved);
                     if let Some(block) = trees.get(open).and_then(|tree| tree.group('{')) {
                         if place.blocking {
-                            self.body(block, place, false);
+                            // A future inside this one returns from itself.
+                            let mut below = place.clone();
+                            below.blocking = false;
+                            self.body(block, &below, false);
                         }
                         index = open + 1;
                     }
@@ -789,8 +861,9 @@ impl Walk<'_> {
         let Some(equals) = binding.iter().position(|tree| tree.is_punct('=')) else {
             return false;
         };
-        let expression = binding.get(equals + 1..).unwrap_or_default();
-        self.names.is_call_of(expression, &self.config.fixtures)
+        let (pattern, expression) = binding.split_at(equals);
+        let expression = expression.get(1..).unwrap_or_default();
+        !names_absence(pattern) && self.names.is_call_of(expression, &self.config.fixtures)
     }
 
     /// The `else` block of a `let … else`, if the statement from `from` is
@@ -819,33 +892,18 @@ impl Walk<'_> {
 
     fn arms(&mut self, scrutinee: &[Tree], trees: &[Tree], place: &Place) {
         let fixture = self.names.is_call_of(scrutinee, &self.config.fixtures);
-        let (mut start, mut index) = (0, 0);
-        while index < trees.len() {
-            let arrow = trees.get(index).is_some_and(|t| t.is_punct('='))
-                && trees.get(index + 1).is_some_and(|t| t.is_punct('>'));
-            if !arrow {
-                index += 1;
-                continue;
-            }
-            let pattern = trees.get(start..index).unwrap_or_default();
-            let from = index + 2;
-            let end = if trees.get(from).is_some_and(|t| t.group('{').is_some()) {
-                from + 1
-            } else {
-                trees
-                    .get(from..)
-                    .unwrap_or_default()
-                    .iter()
-                    .position(|tree| tree.is_punct(','))
-                    .map_or(trees.len(), |at| from + at)
-            };
-            let none = match pattern.last() {
-                Some(Tree::Ident(word, _)) => word == "None",
-                Some(Tree::Group('(', inner, _)) => {
-                    inner.last().and_then(Tree::ident) == Some("None")
-                }
-                _ => false,
-            };
+        for (pattern, value) in match_arms(trees) {
+            // Every alternative the arm takes must be the fixture's absence.
+            let none = pattern
+                .split(|tree| tree.is_punct('|'))
+                .filter(|alternative| !alternative.is_empty())
+                .all(|alternative| match alternative.last() {
+                    Some(Tree::Ident(word, _)) => word == "None",
+                    Some(Tree::Group('(', inner, _)) => {
+                        inner.last().and_then(Tree::ident) == Some("None")
+                    }
+                    _ => false,
+                });
             let mut below = place.clone();
             below.guard = format!(
                 "in the `{}` arm of `match {}`",
@@ -853,9 +911,7 @@ impl Walk<'_> {
                 quote(scrutinee)
             );
             below.allowed |= fixture && none;
-            self.body(trees.get(from..end).unwrap_or_default(), &below, false);
-            index = end + usize::from(trees.get(end).is_some_and(|t| t.is_punct(',')));
-            start = index;
+            self.body(value, &below, false);
         }
     }
 

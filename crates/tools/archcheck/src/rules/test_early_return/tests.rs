@@ -279,3 +279,118 @@ fn a_wrapper_that_can_skip_on_its_own_is_not_a_gate() {
 
     assert_eq!(found(&[("m", source)]).len(), 3);
 }
+
+#[test]
+fn a_raw_identifier_is_not_a_keyword() {
+    let named_return = r#"
+        #[test]
+        fn f() {
+            let r#return = false;
+            assert!(!r#return);
+        }
+    "#;
+    assert_eq!(found(&[("m", named_return)]), Vec::<String>::new());
+    let named_fn = r#"
+        #[test]
+        fn f() {
+            let r#fn = 0;
+            if true {
+                return;
+            }
+            assert_eq!(r#fn, 0);
+        }
+    "#;
+    assert_eq!(found(&[("m", named_fn)]).len(), 1);
+}
+
+#[test]
+fn a_match_wrapper_must_answer_for_the_fixture_in_every_arm() {
+    let source = r#"
+        fn unproven() -> Option<()> {
+            match db::try_db() {
+                Some(_) => probe(),
+                None => None,
+            }
+        }
+
+        fn proven() -> Option<()> {
+            match db::try_db() {
+                Some(found) => {
+                    check(&found);
+                    Some(found)
+                }
+                None => None,
+            }
+        }
+
+        #[test]
+        fn skips_on_a_probe() {
+            let Some(x) = unproven() else {
+                return;
+            };
+            assert!(works(x));
+        }
+
+        #[test]
+        fn skips_without_the_fixture() {
+            let Some(x) = proven() else {
+                return;
+            };
+            assert!(works(x));
+        }
+    "#;
+    let found = found(&[("m", source)]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("skips_on_a_probe"), "{found:?}");
+}
+
+#[test]
+fn a_spawned_future_inside_block_on_returns_from_itself() {
+    let source = r#"
+        #[test]
+        fn f() {
+            runtime.block_on(async {
+                spawn(async {
+                    if probe() {
+                        return;
+                    }
+                });
+                assert!(works());
+            });
+        }
+    "#;
+    assert_eq!(found(&[("m", source)]), Vec::<String>::new());
+}
+
+#[test]
+fn a_return_taken_when_the_fixture_is_there_is_reported() {
+    let source = r#"
+        #[test]
+        fn inverted_let() {
+            let None = db::try_db() else {
+                return;
+            };
+            assert!(false);
+        }
+
+        #[test]
+        fn inverted_if_let() {
+            if let None = db::try_db() {
+                assert!(true);
+            } else {
+                return;
+            }
+            assert!(false);
+        }
+
+        #[test]
+        fn either_arm() {
+            match db::try_db() {
+                Some(_) | None => return,
+            }
+            assert!(false);
+        }
+    "#;
+    let found = found(&[("m", source)]);
+    assert_eq!(found.len(), 3, "{found:?}");
+}

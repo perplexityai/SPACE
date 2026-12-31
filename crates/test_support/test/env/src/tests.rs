@@ -193,6 +193,8 @@ fn selected_child() {
 fn select(name: &str, told: &str) {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command.env("SPACE_TEST_SELECTED_CHILD", told);
+    // nextest sets this for the parent, and it names the test a child runs.
+    command.env("NEXTEST_TEST_NAME", name);
     let ack = tempfile::NamedTempFile::new().unwrap();
     super::run_selected(&mut command, name, ack.path());
 }

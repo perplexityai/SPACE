@@ -278,3 +278,24 @@ fn a_checkout_git_cannot_list_is_an_error() {
     let error = scan(dir.path()).expect_err("no silent fallback to every file");
     assert!(error.to_string().contains("git ls-files"), "{error}");
 }
+
+#[test]
+fn a_literal_default_of_a_parameter_expansion_is_a_pin() {
+    let dir = tree(&[(
+        "get.sh",
+        "curl https://host.dev/t\n\
+         UV_VERSION=\"${SPACE_UV_VERSION:-0.13.4}\"\n\
+         KERNEL_VERSION=${A:-${B:-6.1.155}}\n\
+         TOOL_VERSION=\"${SPACE_TOOL_VERSION}\"\n\
+         NEXT_VERSION=\"${1:-$OTHER_2}\"\n\
+         API_URL=\"${API:-http://127.0.0.1:3000}\"\n",
+    )]);
+    assert_eq!(
+        listed_sources(&dir),
+        [
+            "get.sh: KERNEL_VERSION=${A:-${B:-6.1.155}}",
+            "get.sh: UV_VERSION=${SPACE_UV_VERSION:-0.13.4}",
+            "get.sh: https://host.dev/t",
+        ]
+    );
+}

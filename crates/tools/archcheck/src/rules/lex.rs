@@ -36,6 +36,14 @@ impl Tree {
     }
 }
 
+const KEYWORDS: &[&str] = &[
+    "Self", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
+    "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if",
+    "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub",
+    "ref", "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+    "union", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
+
 struct Lexer<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     line: usize,
@@ -156,7 +164,13 @@ impl Lexer<'_> {
             ("r", Some('#')) => {
                 self.bump();
                 let first = self.bump().unwrap_or('_');
-                Tree::Ident(self.word(first), line)
+                let name = self.word(first);
+                // A raw keyword keeps its prefix, so no rule takes it for one.
+                if KEYWORDS.contains(&name.as_str()) {
+                    Tree::Ident(format!("r#{name}"), line)
+                } else {
+                    Tree::Ident(name, line)
+                }
             }
             _ => Tree::Ident(word, line),
         }

@@ -68,6 +68,38 @@ fn generated(trees: &[Tree]) -> bool {
     })
 }
 
+/// Whether `trees` declare an item someone wrote by hand.
+fn handwritten(trees: &[Tree]) -> bool {
+    const WRITTEN: &[&str] = &[
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "union",
+        "type",
+        "impl",
+        "macro_rules",
+    ];
+    trees.iter().any(|tree| match tree {
+        Tree::Ident(word, _) => WRITTEN.contains(&word.as_str()),
+        Tree::Group(_, inner, _) => handwritten(inner),
+        _ => false,
+    })
+}
+
+/// Whether `trees` wrap generated code: they include it themselves, or hold
+/// nothing but the modules that do.
+fn wrapper(trees: &[Tree]) -> bool {
+    fn includes(trees: &[Tree]) -> bool {
+        trees.iter().any(|tree| match tree {
+            Tree::Group('{', _, _) => false,
+            Tree::Group(_, inner, _) => includes(inner),
+            tree => generated(std::slice::from_ref(tree)),
+        })
+    }
+    includes(trees) || (generated(trees) && !handwritten(trees))
+}
+
 /// The name of the item the attributes before `rest` are on.
 fn target(rest: &[Tree]) -> String {
     let mut first = None;
@@ -246,7 +278,7 @@ impl Walk {
                             .iter()
                             .find(|tree| tree.group('{').is_some() || tree.is_punct(';'))
                             .and_then(|tree| tree.group('{'))
-                            .is_some_and(generated);
+                            .is_some_and(wrapper);
                         on.push(target(rest));
                     }
                     self.attribute(attribute, *line, &on.join("::"), &at);
@@ -259,6 +291,7 @@ impl Walk {
                     let mut below = scope.clone();
                     below.test |= test_item;
                     if *delimiter == '{' {
+                        below.generated |= wrapper(inner);
                         below.path.extend(name.take());
                         test_item = false;
                         scope.test |= inherited;
@@ -279,7 +312,7 @@ fn suppressions(source: &str) -> Vec<Suppression> {
     let trees = lex::trees(source);
     let mut walk = Walk { found: Vec::new() };
     let scope = Scope {
-        generated: generated(&trees),
+        generated: wrapper(&trees),
         ..Scope::default()
     };
     walk.trees(&trees, &scope);

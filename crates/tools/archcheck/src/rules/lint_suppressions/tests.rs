@@ -261,3 +261,22 @@ fn a_member_or_target_outside_the_workspace_lints_is_found() {
         ]
     );
 }
+
+#[test]
+fn a_generated_module_does_not_exempt_the_code_beside_it() {
+    let ctx = context(
+        "",
+        &[(
+            "a/src/lib.rs",
+            "mod proto {\n\
+                 #![allow(clippy::all, reason = \"generated\")]\n\
+                 tonic::include_proto!(\"p\");\n\
+                 #[allow(dead_code, reason = \"beside generated code\")]\n\
+                 impl Message {}\n\
+             }\n\
+             #[allow(dead_code, reason = \"r\")]\n\
+             fn f() {}\n",
+        )],
+    );
+    assert_eq!(found(&ctx), [("no_crossing", "a/src/lib.rs".to_owned(), 7)]);
+}

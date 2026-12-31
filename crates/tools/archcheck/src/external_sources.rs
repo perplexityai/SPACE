@@ -351,6 +351,28 @@ fn of_awk(before: &str) -> bool {
     matches!(name, Some("awk" | "gawk" | "mawk"))
 }
 
+/// What the shell expansion `${NAME:-default}` falls back to, or `value`.
+fn fallback(value: &str) -> &str {
+    let Some(inner) = value
+        .strip_prefix("${")
+        .and_then(|open| open.strip_suffix('}'))
+    else {
+        return value;
+    };
+    // `${A:-x}/${B}` is two expansions, not one.
+    let mut depth = 0_i32;
+    let split = inner.chars().any(|c| {
+        depth += i32::from(c == '{') - i32::from(c == '}');
+        depth < 0
+    });
+    let rest = inner.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    [":-", ":=", "-", "="]
+        .iter()
+        .find_map(|operator| rest.strip_prefix(operator))
+        .filter(|_| !split)
+        .map_or(value, fallback)
+}
+
 /// `NAME=value` where `NAME` selects what is fetched and `value` is literal.
 fn pin(line: &str) -> Option<String> {
     let line = line.trim();
@@ -375,14 +397,15 @@ fn pin(line: &str) -> Option<String> {
             .into_iter()
             .any(|(before, text)| !of_awk(&before) && !route(text) && pins(&before, text))
     } else {
+        let default = fallback(value);
         // A Python f-string keeps its prefix, and may keep a comma.
-        let (before, text) = value
+        let (before, text) = default
             .strip_prefix("f\"")
             .or_else(|| value.strip_prefix("f'"))
-            .map_or(("", value), |text| {
+            .map_or(("", default), |text| {
                 ("f", text.trim_end_matches([',', '"', '\'']))
             });
-        !value.starts_with('$') && pins(before, text)
+        !default.starts_with('$') && pins(before, text)
     };
     (is_name && selects && literal).then(|| format!("{name}={value}"))
 }

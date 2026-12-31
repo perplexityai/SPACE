@@ -152,6 +152,7 @@ ci/Dockerfile.ci: https://github.com/wild-linker/wild/releases/download/${WILD_V
 ci/Dockerfile.ci: https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz
 ci/Dockerfile.ci: https://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}
 ci/Dockerfile.ci: https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}
+ci/scripts/ensure-uv.sh: UV_VERSION=${SPACE_UV_VERSION:-0.13.4}
 ci/scripts/ensure-uv.sh: checksum 1ae72b4718729e2ccc4f1ae2c6d1e531ca8467800e0546e9130b3886023a60ab
 ci/scripts/ensure-uv.sh: checksum 2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f
 ci/scripts/ensure-uv.sh: checksum 7be2dcd316122f4b3e5a0a7889f6248266c14425374e105ff7dc9779184603a6
@@ -286,7 +287,10 @@ docker/Dockerfile.worker: checksum fd5bf388cbdbe006a3d3b318d983b2948382440acc85a
 docker/Dockerfile.worker: https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz
 docker/build-btrfs-progs.sh: checksum d37b63403d25fe025704c758e6a3da0979ae50c30c5f02aa78e4410e7b346e3a
 docker/build-btrfs-progs.sh: https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v7.3.tar.xz
+infra/space/kind/scripts/install-fc-vendor.sh: FC_CI_VERSION=${SPACE_FC_CI_VERSION:-v1.15}
 infra/space/kind/scripts/install-fc-vendor.sh: FC_DEFAULT_VERSION=v1.15.1
+infra/space/kind/scripts/install-fc-vendor.sh: KERNEL_SHA256=${SPACE_FC_KERNEL_SHA256:-e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2}
+infra/space/kind/scripts/install-fc-vendor.sh: KERNEL_VERSION=${SPACE_FC_KERNEL_VERSION:-6.1.155}
 infra/space/kind/scripts/install-fc-vendor.sh: checksum 00654ac1e702a22744121ea9f10a4f792ebd7c3a744cba587dfac9fcb79b41a5
 infra/space/kind/scripts/install-fc-vendor.sh: checksum d4a32ab2322d887ca1bc4a4e7afa9cc35393e6362dfc2b3becb389d362e4275a
 infra/space/kind/scripts/install-fc-vendor.sh: checksum e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
@@ -337,6 +341,9 @@ infra/space/packer/scripts/base/05-grpc-health-probe.sh: checksum ceeacfc858929b
 infra/space/packer/scripts/base/05-grpc-health-probe.sh: https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/${GRPC_HEALTH_PROBE_ASSET}
 infra/space/packer/scripts/base/06-e2fsprogs.sh: ${E2FSPROGS_URL:-https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz}
 infra/space/packer/scripts/base/06-e2fsprogs.sh: E2FSPROGS_SHA256=144af53f2bbd921cef6f8bea88bb9faddca865da3fbc657cc9b4d2001097d5db
+infra/space/packer/scripts/base/06-e2fsprogs.sh: E2FSPROGS_URL=${E2FSPROGS_URL:-https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz}
+infra/space/packer/scripts/base/06-e2fsprogs.sh: E2FSPROGS_VERSION=${E2FSPROGS_VERSION:-1.47.0}
+infra/space/packer/scripts/base/06-e2fsprogs.sh: MIN_E2FSPROGS_VERSION=${MIN_E2FSPROGS_VERSION:-1.47.0}
 infra/space/packer/scripts/base/06-e2fsprogs.sh: checksum 144af53f2bbd921cef6f8bea88bb9faddca865da3fbc657cc9b4d2001097d5db
 scripts/bench-netgtw-throughput.sh: DOWNLOAD_URL=https://ash-speed.hetzner.com/100MB.bin
 scripts/bench-netgtw-throughput.sh: https://ash-speed.hetzner.com/100MB.bin
@@ -352,6 +359,7 @@ scripts/netgtw/traffic/tls-authority/run.py: checksum 38d486a39fc236573de43d463f
 scripts/netgtw/traffic/tls-authority/run.py: https://raw.githubusercontent.com/appcove/127-0-0-1.dev/{REVISION}
 scripts/space-stress-test.sh: http://1.1.1.1
 scripts/space-stress-test.sh: http://speedtest.tele2.net/10MB.zip
+scripts/tests/lib/kind-bench.sh: KIND_BENCH_DOCKER_VERSION=${KIND_BENCH_DOCKER_VERSION:-29.8.2}
 scripts/tests/lib/kind-bench.sh: checksum 76a624e4a8e5da654d1150e808175125efb5a6f1b6aa1cbd9caee18f51047a50
 scripts/tests/lib/kind-bench.sh: checksum 995d1ef289677f74fd58d8d2c35727b6a4ee389c69db8638a3e42d0487aa5b0f
 scripts/tests/lib/kind-bench.sh: https://download.docker.com/linux/static/stable/$arch/docker-${KIND_BENCH_DOCKER_VERSION}.tgz
