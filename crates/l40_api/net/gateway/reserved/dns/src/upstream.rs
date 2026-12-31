@@ -20,7 +20,7 @@ use hickory_resolver::net::NetError;
 use hickory_resolver::net::runtime::{RuntimeProvider, Spawn};
 use hickory_resolver::net::udp::UdpClientStream;
 use hickory_resolver::net::xfer::{DnsExchange, DnsHandle, Protocol};
-use hickory_resolver::proto::op::{DnsRequest, DnsResponse};
+use hickory_resolver::proto::op::{DnsRequest, DnsResponse, Query};
 use hickory_resolver::proto::rr::RecordType;
 use hickory_resolver::{ConnectionProvider, PoolContext, TlsConfig};
 use parking_lot::Mutex;
@@ -44,6 +44,7 @@ pub(super) struct LoggingConnectionProvider {
     /// would leave no time for the next.
     server_timeout: Duration,
     upstreams: Arc<Mutex<HashMap<UpstreamKey, Arc<Upstream>>>>,
+    deadlines: Arc<ServerDeadlines>,
 }
 
 // A plain-DNS server has a UDP and a TCP connection config on one port, and a
@@ -61,6 +62,7 @@ impl LoggingConnectionProvider {
             resolver,
             server_timeout,
             upstreams: Arc::default(),
+            deadlines: Arc::default(),
         }
     }
 }
@@ -99,19 +101,11 @@ impl ConnectionProvider for LoggingConnectionProvider {
                         ),
                     },
                     resolver: self.resolver,
+                    deadlines: self.deadlines.clone(),
                     state: Mutex::default(),
                 })
             })
             .clone();
-        let deadline = server_deadline(upstream_addr, upstream.connector.cx.options.timeout);
-        if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
-            tracing::warn!(
-                %upstream_addr,
-                error = ?NetError::Timeout,
-                "reserved DNS upstream connection failed"
-            );
-            return Err(NetError::Timeout);
-        }
         // A plain-DNS TCP connection holds one of a few permits, and Hickory
         // dials for each truncated lookup that finds no usable connection, so
         // a cold burst dials many at once. Share the usable connection, or one
@@ -120,6 +114,19 @@ impl ConnectionProvider for LoggingConnectionProvider {
         // a shared reused connection closes mid-flight on that handle's first
         // send, Hickory skips its one-time reconnect-and-retry.
         if upstream.connector.is_plain_dns_tcp() {
+            let (deadline, mut deadline_guard) =
+                upstream.plain_dns_deadline(active_plain_dns_query());
+            if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+                if let Some(mut guard) = deadline_guard {
+                    guard.clear_server();
+                }
+                tracing::warn!(
+                    %upstream_addr,
+                    error = ?NetError::Timeout,
+                    "reserved DNS upstream connection failed"
+                );
+                return Err(NetError::Timeout);
+            }
             return Ok(Box::pin(async move {
                 let exchange = match deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline, upstream.usable_exchange())
@@ -135,6 +142,9 @@ impl ConnectionProvider for LoggingConnectionProvider {
                         .and_then(|(result, _)| result),
                     None => upstream.usable_exchange().await.0,
                 }?;
+                if let Some(guard) = &mut deadline_guard {
+                    guard.keep();
+                }
                 Ok(LoggingDnsHandle(Arc::new(PooledConnection {
                     upstream,
                     exchange: Mutex::new(exchange),
@@ -143,24 +153,11 @@ impl ConnectionProvider for LoggingConnectionProvider {
         }
         // Hickory asks only when no connection it holds is usable, as after a
         // request failed on each. Dial rather than alias a connection Hickory
-        // has given up on.
+        // has given up on. Plain-DNS UDP constructs an in-memory stream without
+        // I/O, and DNS-over-TLS keeps separate connect and answer budgets.
         let connection = upstream.connector.connect()?;
         Ok(Box::pin(async move {
-            let exchange = match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, connection)
-                    .await
-                    .map_err(|_| {
-                        tracing::warn!(
-                            %upstream_addr,
-                            error = ?NetError::Timeout,
-                            "reserved DNS upstream connection failed"
-                        );
-                        NetError::Timeout
-                    })
-                    .and_then(|result| result),
-                None => connection.await,
-            }?;
-            let exchange = Arc::new(exchange);
+            let exchange = Arc::new(connection.await?);
             upstream.state.lock().add(exchange.clone());
             Ok(LoggingDnsHandle(Arc::new(PooledConnection {
                 upstream,
@@ -360,32 +357,125 @@ impl Report {
 
 tokio::task_local! {
     static REUSED_CLOSES: RefCell<Vec<ReusedClose>>;
-    /// Per-server deadlines for the current lookup attempt, keyed by server
-    /// socket address so a server's UDP and TCP configs share one deadline.
-    static SERVER_DEADLINES: RefCell<HashMap<SocketAddr, tokio::time::Instant>>;
+    /// Marks a plain-DNS lookup that shares one deadline per server across
+    /// stages, and remembers the wire query currently executing on this task so
+    /// `ConnectionProvider::new_connection` (which receives no `Query`) can
+    /// join that query's shared server deadline.
+    static ACTIVE_PLAIN_DNS_QUERY: RefCell<Option<Query>>;
 }
 
 /// Run one resolver lookup with one deadline per server across all stages
 /// (UDP answer, TCP connect, and TCP answer).
 pub(super) async fn with_server_deadlines<F: Future>(lookup: F) -> F::Output {
-    SERVER_DEADLINES.scope(RefCell::default(), lookup).await
+    ACTIVE_PLAIN_DNS_QUERY
+        .scope(RefCell::new(None), lookup)
+        .await
 }
 
-fn server_deadline(server: SocketAddr, timeout: Duration) -> Option<tokio::time::Instant> {
-    SERVER_DEADLINES
-        .try_with(|deadlines| {
-            *deadlines
-                .borrow_mut()
-                .entry(server)
-                .or_insert_with(|| tokio::time::Instant::now() + timeout)
-        })
+fn plain_dns_deadlines_enabled() -> bool {
+    ACTIVE_PLAIN_DNS_QUERY.try_with(|_| ()).is_ok()
+}
+
+fn active_plain_dns_query() -> Option<Query> {
+    ACTIVE_PLAIN_DNS_QUERY
+        .try_with(|query| query.borrow().clone())
         .ok()
+        .flatten()
 }
 
-fn clear_all_server_deadlines() {
-    let _ = SERVER_DEADLINES.try_with(|deadlines| {
-        deadlines.borrow_mut().clear();
+fn set_active_plain_dns_query(query: Option<Query>) {
+    let _ = ACTIVE_PLAIN_DNS_QUERY.try_with(|slot| {
+        *slot.borrow_mut() = query;
     });
+}
+
+/// Per-server deadlines for in-flight plain-DNS wire queries on one resolver,
+/// keyed by `(query, server)` because Hickory's `NameServerPool` shares one
+/// in-flight wire query across concurrent waiters that may poll different
+/// stages on different tasks.
+#[derive(Default)]
+struct ServerDeadlines {
+    queries: Mutex<HashMap<Query, HashMap<SocketAddr, tokio::time::Instant>>>,
+}
+
+impl ServerDeadlines {
+    fn get_or_insert(
+        &self,
+        query: &Query,
+        server: SocketAddr,
+        timeout: Duration,
+    ) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        let mut queries = self.queries.lock();
+        // Keep recently expired entries long enough for an immediate follow-up
+        // stage to observe the timeout, while pruning abandoned entries.
+        queries.retain(|_, servers| {
+            servers.retain(|_, deadline| *deadline + timeout > now);
+            !servers.is_empty()
+        });
+        *queries
+            .entry(query.clone())
+            .or_default()
+            .entry(server)
+            .or_insert_with(|| now + timeout)
+    }
+
+    fn clear_server(&self, query: &Query, server: SocketAddr) {
+        let mut queries = self.queries.lock();
+        if let Some(servers) = queries.get_mut(query) {
+            servers.remove(&server);
+            if servers.is_empty() {
+                queries.remove(query);
+            }
+        }
+    }
+
+    fn clear_query(&self, query: &Query) {
+        self.queries.lock().remove(query);
+    }
+}
+
+/// Clears a server's deadline on error or cancellation unless handed off to a
+/// follow-up stage (for example TCP after truncated UDP) or already cleared.
+struct ServerDeadlineGuard {
+    deadlines: Arc<ServerDeadlines>,
+    query: Query,
+    server: SocketAddr,
+    armed: bool,
+}
+
+impl ServerDeadlineGuard {
+    fn new(deadlines: Arc<ServerDeadlines>, query: Query, server: SocketAddr) -> Self {
+        Self {
+            deadlines,
+            query,
+            server,
+            armed: true,
+        }
+    }
+
+    fn keep(&mut self) {
+        self.armed = false;
+    }
+
+    fn clear_server(&mut self) {
+        if std::mem::replace(&mut self.armed, false) {
+            self.deadlines.clear_server(&self.query, self.server);
+        }
+    }
+
+    fn clear_query(&mut self) {
+        self.armed = false;
+        self.deadlines.clear_query(&self.query);
+    }
+}
+
+impl Drop for ServerDeadlineGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.deadlines.clear_server(&self.query, self.server);
+        }
+    }
 }
 
 /// A request that met an upstream's close of a reused connection.
@@ -423,6 +513,7 @@ pub(super) async fn collect_reused_closes<F: Future>(lookup: F) -> (F::Output, V
 struct Upstream {
     connector: Connector,
     resolver: ReservedResolver,
+    deadlines: Arc<ServerDeadlines>,
     state: Mutex<UpstreamState>,
 }
 
@@ -452,6 +543,25 @@ impl UpstreamState {
 }
 
 impl Upstream {
+    fn plain_dns_deadline(
+        &self,
+        query: Option<Query>,
+    ) -> (Option<tokio::time::Instant>, Option<ServerDeadlineGuard>) {
+        if !plain_dns_deadlines_enabled() {
+            return (None, None);
+        }
+        let timeout = self.connector.cx.options.timeout;
+        let server = self.connector.upstream_addr;
+        match query {
+            Some(query) => {
+                let deadline = self.deadlines.get_or_insert(&query, server, timeout);
+                let guard = ServerDeadlineGuard::new(self.deadlines.clone(), query, server);
+                (Some(deadline), Some(guard))
+            }
+            None => (Some(tokio::time::Instant::now() + timeout), None),
+        }
+    }
+
     async fn usable_exchange(self: &Arc<Self>) -> (Result<Arc<Exchange>, NetError>, ClosedOutcome) {
         let reconnect = {
             let mut state = self.state.lock();
@@ -530,14 +640,21 @@ impl DnsHandle for LoggingDnsHandle {
         let connector = &self.0.upstream.connector;
         let upstream_addr = connector.upstream_addr;
         let protocol = connector.config.protocol.to_protocol();
-        let query_type = request.queries.first().map(|query| query.query_type);
-        let deadline = server_deadline(upstream_addr, connector.cx.options.timeout);
+        let query = request.queries.first().cloned();
+        let query_type = query.as_ref().map(|query| query.query_type);
+        if let Some(query) = &query {
+            set_active_plain_dns_query(Some(query.clone()));
+        }
+        let (deadline, mut deadline_guard) = self.0.upstream.plain_dns_deadline(query);
         let mut timing = UpstreamTiming {
             resolver: self.0.upstream.resolver,
             started_at: Instant::now(),
             recorded: false,
         };
         if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+            if let Some(mut guard) = deadline_guard {
+                guard.clear_server();
+            }
             timing.record(ResponseOutcome::Timeout);
             tracing::warn!(
                 %upstream_addr,
@@ -557,6 +674,9 @@ impl DnsHandle for LoggingDnsHandle {
             // shared again instead (see `new_connection`), and stays usable.
             if !connector.is_plain_dns_tcp() {
                 self.0.exchange.lock().mark_failed();
+            }
+            if let Some(mut guard) = deadline_guard {
+                guard.clear_server();
             }
             timing.recorded = true;
             return stream::iter([Err(NetError::Message(PLAIN_DNS_RATE_LIMITED))]).boxed();
@@ -612,10 +732,34 @@ impl DnsHandle for LoggingDnsHandle {
         };
         stream::poll_fn(move |cx| {
             let response = ready!(responses.poll_next_unpin(cx));
-            if let Some(Ok(response)) = &response
-                && !(response.truncation && protocol == Protocol::Udp)
-            {
-                clear_all_server_deadlines();
+            match &response {
+                Some(Ok(response)) if response.truncation && protocol == Protocol::Udp => {
+                    if let Some(guard) = &mut deadline_guard {
+                        guard.keep();
+                        set_active_plain_dns_query(Some(guard.query.clone()));
+                    }
+                }
+                Some(Ok(_)) => {
+                    if let Some(guard) = &mut deadline_guard {
+                        guard.clear_query();
+                    }
+                    set_active_plain_dns_query(None);
+                }
+                Some(Err(Failed { error, .. }))
+                    if matches!(error, NetError::Busy | NetError::QueryCaseMismatch)
+                        || error.is_connection_closed() =>
+                {
+                    if let Some(guard) = &mut deadline_guard {
+                        guard.keep();
+                        set_active_plain_dns_query(Some(guard.query.clone()));
+                    }
+                }
+                Some(Err(_)) | None => {
+                    if let Some(guard) = &mut deadline_guard {
+                        guard.clear_server();
+                        set_active_plain_dns_query(Some(guard.query.clone()));
+                    }
+                }
             }
             timing.record(match &response {
                 Some(Ok(_)) => ResponseOutcome::Answered,

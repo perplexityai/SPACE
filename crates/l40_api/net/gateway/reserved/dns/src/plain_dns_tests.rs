@@ -1,7 +1,10 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::Poll;
 
-use futures_util::future::join_all;
-use hickory_resolver::proto::rr::rdata::A;
+use futures_util::future::{join_all, poll_fn};
+use hickory_resolver::proto::rr::rdata::{A, CNAME};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -140,6 +143,20 @@ async fn a_server_that_is_slow_across_all_stages_leaves_time_for_the_next() {
         );
         let elapsed = started.elapsed();
         assert!(elapsed < attempt_timeout, "answered after {elapsed:?}");
+        assert_eq!(stalling.truncated_replies.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            stalling.held_permits.load(Ordering::SeqCst),
+            MAX_UPSTREAM_TCP_CONNECTIONS - 1
+        );
+        // The shared reconnect runs on its own task and may finish once the
+        // permit hold ends (700ms), after the backup was already queried at 500ms.
+        if let Some(accepted_at) = stalling.first_tcp_accepted_at() {
+            let accepted_after = accepted_at.saturating_duration_since(started);
+            assert!(
+                backup_queried_at < accepted_after,
+                "backup queried at {backup_queried_at:?} must precede server 1 TCP accept at {accepted_after:?}"
+            );
+        }
     }
 
     // Stage 1 (200ms) + stage 2 (200ms) leave 100ms for the stalled TCP answer
@@ -182,8 +199,177 @@ async fn a_server_that_is_slow_across_all_stages_leaves_time_for_the_next() {
         );
         let elapsed = started.elapsed();
         assert!(elapsed < attempt_timeout, "answered after {elapsed:?}");
+        assert_eq!(stalling.truncated_replies.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            stalling.held_permits.load(Ordering::SeqCst),
+            MAX_UPSTREAM_TCP_CONNECTIONS - 1
+        );
         assert_eq!(stalling.tcp_connections.load(Ordering::SeqCst), 1);
     }
+}
+
+// Two lookups that converge on the same CNAME target share one in-flight wire
+// query inside Hickory's pool. If waiter A starts that shared query on server
+// 1, server 1 times out, and waiter B polls the failover to server 2, waiter
+// A must not retain server 1's expired deadline and reject healthy server 1 on
+// the next CNAME hop.
+#[tokio::test(start_paused = true)]
+async fn shared_cname_query_timeout_does_not_poison_later_hop_for_other_waiter() {
+    let attempt_timeout = Duration::from_millis(1_000);
+    let server_share = attempt_timeout / 2;
+    let server1_answer = Ipv4Addr::new(198, 51, 100, 10);
+    let server2_answer = Ipv4Addr::new(198, 51, 100, 20);
+    let server1 = CnameScriptedUpstream::start(move |name| match name {
+        "a.example." | "b.example." => Some(ScriptedReply::Cname("mid.example.", 60)),
+        "mid.example." => None,
+        "final.example." => Some(ScriptedReply::A(server1_answer, 0)),
+        other => panic!("unexpected query to server 1: {other}"),
+    })
+    .await;
+    let server2 = CnameScriptedUpstream::start(move |name| match name {
+        "mid.example." => Some(ScriptedReply::Cname("final.example.", 60)),
+        "final.example." => Some(ScriptedReply::A(server2_answer, 0)),
+        other => panic!("unexpected query to server 2: {other}"),
+    })
+    .await;
+    let resolver = plain_dns_resolver_with_timeout(
+        &[server1.addr, server2.addr],
+        Arc::new(PlainDnsLimits::new()),
+        attempt_timeout,
+    );
+
+    let mut waiter_a = Box::pin(resolver_a_answers(&resolver, "a.example."));
+    let mut waiter_b = Box::pin(resolver_a_answers(&resolver, "b.example."));
+
+    // Waiter A resolves a.example. -> mid.example. and starts the shared
+    // mid.example. query on server 1, recording server 1's deadline.
+    poll_until(&mut waiter_a, || server1.query_count("mid.example.") == 1).await;
+
+    // Waiter B resolves b.example. -> mid.example. and joins the same shared
+    // mid.example. query without sending a second UDP datagram for it.
+    poll_until(&mut waiter_b, || server1.query_count("b.example.") == 1).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+        assert!(poll_once(&mut waiter_b).await.is_none());
+    }
+    assert_eq!(server1.query_count("mid.example."), 1);
+
+    // Advance past server 1's share and drive only waiter B to completion so B
+    // polls server 1's timeout and server 2's CNAME reply while A waits.
+    tokio::time::advance(server_share + Duration::from_millis(10)).await;
+    assert_eq!(waiter_b.await, vec![server1_answer]);
+    assert_eq!(server2.query_count("mid.example."), 1);
+    assert_eq!(server2.query_count("final.example."), 0);
+
+    // Waiter A now wakes with `CNAME final.example.` (TTL 0, not cached) and
+    // must query healthy server 1 directly instead of rejecting it as timed out.
+    assert_eq!(waiter_a.await, vec![server1_answer]);
+    assert_eq!(server1.query_count("final.example."), 2);
+    assert_eq!(server2.query_count("final.example."), 0);
+}
+
+// Two lookups sharing one in-flight CNAME wire query must still enforce one
+// server deadline across stages when waiter A starts UDP and waiter B polls
+// the TCP connect or TCP send stages.
+#[tokio::test(start_paused = true)]
+async fn shared_cname_query_keeps_one_server_deadline_across_waiters() {
+    let attempt_timeout = Duration::from_millis(1_000);
+    let server_share = attempt_timeout / 2;
+
+    async fn check_handoff(
+        attempt_timeout: Duration,
+        server_share: Duration,
+        udp_delay: Duration,
+        connect_delay: Duration,
+        waiter_a_starts_connect: bool,
+    ) {
+        let limits = Arc::new(PlainDnsLimits::new());
+        let server1 = SharedTruncatingCnameUpstream::start(
+            udp_delay,
+            connect_delay,
+            limits.tcp_connections.clone(),
+        )
+        .await;
+        let server2 = PlainDnsUpstream::start_with_tcp_delay(Duration::from_millis(200)).await;
+        let resolver =
+            plain_dns_resolver_with_timeout(&[server1.addr, server2.addr], limits, attempt_timeout);
+
+        assert_eq!(
+            resolver_a_answers(&resolver, "large-warm.example.").await,
+            vec![TCP_ANSWER]
+        );
+        assert_eq!(server2.tcp_connections.load(Ordering::SeqCst), 1);
+        server1.arm();
+
+        let mut waiter_a = Box::pin(resolver_a_answers(&resolver, "a.example."));
+        let mut waiter_b = Box::pin(resolver_a_answers(&resolver, "b.example."));
+
+        poll_until(&mut waiter_a, || {
+            server1.udp_mid_queries.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        poll_until(&mut waiter_b, || {
+            server1.udp_b_queries.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            assert!(poll_once(&mut waiter_b).await.is_none());
+        }
+        assert_eq!(server1.udp_mid_queries.load(Ordering::SeqCst), 1);
+
+        let shared_started = tokio::time::Instant::now();
+        tokio::time::advance(udp_delay).await;
+        if waiter_a_starts_connect {
+            poll_until(&mut waiter_a, || {
+                server1.truncated_replies.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+                assert!(poll_once(&mut waiter_a).await.is_none());
+            }
+            tokio::time::advance(connect_delay).await;
+        }
+
+        // Drive ONLY waiter B from the handoff point onward.
+        assert_eq!(waiter_b.await, vec![TCP_ANSWER]);
+        assert_eq!(waiter_a.await, vec![TCP_ANSWER]);
+        let backup_queried_at = server2
+            .first_tcp_query_at("large-mid.example.")
+            .expect("backup must be queried over TCP")
+            .saturating_duration_since(shared_started);
+        assert!(
+            backup_queried_at <= server_share + Duration::from_millis(50),
+            "backup first queried after {backup_queried_at:?} (share {server_share:?})"
+        );
+        assert_eq!(server1.truncated_replies.load(Ordering::SeqCst), 1);
+        if waiter_a_starts_connect {
+            assert_eq!(server1.tcp_connections.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    // Waiter A sends UDP (300ms); waiter B polls UDP truncation and TCP
+    // connect (400ms permit hold). Connect must stop at the 500ms share.
+    check_handoff(
+        attempt_timeout,
+        server_share,
+        Duration::from_millis(300),
+        Duration::from_millis(400),
+        false,
+    )
+    .await;
+
+    // Waiter A polls UDP truncation (200ms) and starts TCP connect (200ms);
+    // waiter B polls TCP connect completion and stalled TCP send (100ms left).
+    check_handoff(
+        attempt_timeout,
+        server_share,
+        Duration::from_millis(200),
+        Duration::from_millis(200),
+        true,
+    )
+    .await;
 }
 
 // Sharing one deadline across stages must not shrink a single stage below the
@@ -411,6 +597,39 @@ async fn truncated_bursts_with_rate_refusals_keep_tcp_fallback_working() {
     assert_eq!(upstream.tcp_connections.load(Ordering::SeqCst), 2);
 }
 
+// A query refused by the plain-DNS query rate reports `upstream_rate_limited`
+// deterministically without reaching the upstream server.
+#[tokio::test]
+async fn rate_refused_lookup_reports_upstream_rate_limited_reason() {
+    let limits = Arc::new(PlainDnsLimits {
+        queries: QueryRate::new(0, Instant::now()),
+        ..PlainDnsLimits::new()
+    });
+    let upstream = PlainDnsUpstream::start().await;
+    let core = plain_dns_core_with_limits(&[upstream.addr], limits);
+
+    // `#[tokio::test]` runs on a single thread, so thread-local capture sees
+    // only this lookup's outcome.
+    let capture = pplx_space_metrics_emit::test_capture::capture_values_guard();
+    let code = response_code(
+        &core,
+        ReservedResolver::Cloudflare,
+        "rate-limited.example.".to_owned(),
+    )
+    .await;
+    let samples = capture.finish();
+
+    assert_eq!(code, ResponseCode::ServFail);
+    assert_eq!(upstream.udp_queries.load(Ordering::SeqCst), 0);
+    assert!(upstream.tcp_queries.lock().is_empty());
+    assert!(samples.iter().any(|sample| {
+        sample.name == "gateway.reserved_dns.request.duration_ms"
+            && sample
+                .tags
+                .contains(&"reason:upstream_rate_limited".to_owned())
+    }));
+}
+
 #[test]
 fn the_query_rate_refills_at_its_rate_up_to_its_burst() {
     let start = Instant::now();
@@ -484,6 +703,41 @@ fn plain_dns_core_with_limits_and_timeout(
         MAX_CONCURRENT_LOOKUPS,
         |_, _| true,
     )
+}
+
+fn plain_dns_resolver_with_timeout(
+    servers: &[SocketAddr],
+    limits: Arc<PlainDnsLimits>,
+    attempt_timeout: Duration,
+) -> RecoveringResolver {
+    build_hickory_resolver(
+        ReservedResolver::Cloudflare,
+        plain_dns_servers(servers.iter().copied()),
+        GatewayRuntimeProvider {
+            handle: TokioHandle::default(),
+            outbound_mark: None,
+            lookup_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)),
+            plain_dns: Some(limits),
+        },
+        attempt_timeout,
+    )
+    .unwrap()
+}
+
+async fn resolver_a_answers(resolver: &RecoveringResolver, name: &str) -> Vec<Ipv4Addr> {
+    let query = Query::query(Name::from_ascii(name).unwrap(), RecordType::A);
+    let lookup = resolver
+        .lookup(ReservedResolver::Cloudflare, &query)
+        .await
+        .unwrap();
+    lookup
+        .answers()
+        .iter()
+        .filter_map(|record| match record.data {
+            RData::A(A(ip)) => Some(ip),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn answers(core: &ReservedDnsCore, resolver: ReservedResolver, name: &str) -> Vec<Ipv4Addr> {
@@ -621,7 +875,10 @@ impl StallingTcpUpstream {
 struct DelayedStallingTcpUpstream {
     addr: SocketAddr,
     armed: Arc<AtomicBool>,
+    truncated_replies: Arc<AtomicUsize>,
+    held_permits: Arc<AtomicUsize>,
     tcp_connections: Arc<AtomicUsize>,
+    first_tcp_accepted_at: Arc<parking_lot::Mutex<Option<tokio::time::Instant>>>,
 }
 
 impl DelayedStallingTcpUpstream {
@@ -635,6 +892,10 @@ impl DelayedStallingTcpUpstream {
         let tcp = TcpListener::bind(addr).await.unwrap();
         let armed = Arc::new(AtomicBool::new(false));
         let udp_armed = armed.clone();
+        let truncated_replies = Arc::<AtomicUsize>::default();
+        let replies = truncated_replies.clone();
+        let held_permits = Arc::<AtomicUsize>::default();
+        let permits_held = held_permits.clone();
         tokio::spawn(async move {
             let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
             loop {
@@ -648,15 +909,16 @@ impl DelayedStallingTcpUpstream {
                 response.metadata.truncation = true;
                 tokio::time::sleep(udp_delay).await;
                 let available = tcp_permits.available_permits();
-                assert_eq!(available, MAX_UPSTREAM_TCP_CONNECTIONS - 1);
                 let permits = tcp_permits
                     .clone()
                     .acquire_many_owned(u32::try_from(available).unwrap())
                     .await
                     .unwrap();
+                permits_held.store(available, Ordering::SeqCst);
                 udp.send_to(&response.to_vec().unwrap(), peer)
                     .await
                     .unwrap();
+                replies.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     tokio::time::sleep(connect_delay).await;
                     drop(permits);
@@ -665,22 +927,35 @@ impl DelayedStallingTcpUpstream {
         });
         let tcp_connections = Arc::<AtomicUsize>::default();
         let count = tcp_connections.clone();
+        let first_tcp_accepted_at: Arc<parking_lot::Mutex<Option<tokio::time::Instant>>> =
+            Arc::default();
+        let accepted_at = Arc::clone(&first_tcp_accepted_at);
         tokio::spawn(async move {
             let mut open = Vec::new();
             loop {
                 open.push(tcp.accept().await.unwrap().0);
+                accepted_at
+                    .lock()
+                    .get_or_insert_with(tokio::time::Instant::now);
                 count.fetch_add(1, Ordering::SeqCst);
             }
         });
         Self {
             addr,
             armed,
+            truncated_replies,
+            held_permits,
             tcp_connections,
+            first_tcp_accepted_at,
         }
     }
 
     fn arm(&self) {
         self.armed.store(true, Ordering::Release);
+    }
+
+    fn first_tcp_accepted_at(&self) -> Option<tokio::time::Instant> {
+        *self.first_tcp_accepted_at.lock()
     }
 }
 
@@ -890,4 +1165,184 @@ fn answer(response: &mut Message, ip: Ipv4Addr) {
     response
         .answers
         .push(Record::from_rdata(name, 60, RData::A(A(ip))));
+}
+
+async fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
+    poll_fn(|cx| match future.as_mut().poll(cx) {
+        Poll::Ready(output) => Poll::Ready(Some(output)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+}
+
+async fn poll_until<F: Future>(future: &mut Pin<Box<F>>, condition: impl Fn() -> bool) {
+    for _ in 0..256 {
+        if condition() {
+            return;
+        }
+        assert!(
+            poll_once(future).await.is_none(),
+            "future finished before expected state"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert!(condition(), "timed out waiting for expected state");
+}
+
+enum ScriptedReply {
+    Cname(&'static str, u32),
+    A(Ipv4Addr, u32),
+}
+
+struct CnameScriptedUpstream {
+    addr: SocketAddr,
+    queries: Arc<parking_lot::Mutex<Vec<String>>>,
+}
+
+impl CnameScriptedUpstream {
+    async fn start(script: impl Fn(&str) -> Option<ScriptedReply> + Send + 'static) -> Self {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let queries: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+        let recorded = Arc::clone(&queries);
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                let mut response = Message::from_vec(&buffer[..length])
+                    .unwrap()
+                    .into_response();
+                let name = response.queries[0].name.clone();
+                let ascii = name.to_ascii();
+                recorded.lock().push(ascii.clone());
+                let Some(reply) = script(&ascii) else {
+                    continue;
+                };
+                let record = match reply {
+                    ScriptedReply::Cname(target, ttl) => Record::from_rdata(
+                        name,
+                        ttl,
+                        RData::CNAME(CNAME(Name::from_ascii(target).unwrap())),
+                    ),
+                    ScriptedReply::A(ip, ttl) => Record::from_rdata(name, ttl, RData::A(A(ip))),
+                };
+                response.answers.push(record);
+                udp.send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        Self { addr, queries }
+    }
+
+    fn query_count(&self, name: &str) -> usize {
+        self.queries
+            .lock()
+            .iter()
+            .filter(|queried| queried.as_str() == name)
+            .count()
+    }
+}
+
+/// Answers `a.example.` and `b.example.` with `CNAME large-mid.example.`, then
+/// truncates `large-mid.example.` after `udp_delay` while holding the remaining
+/// TCP permits for `connect_delay` and stalling TCP answers.
+struct SharedTruncatingCnameUpstream {
+    addr: SocketAddr,
+    armed: Arc<AtomicBool>,
+    udp_b_queries: Arc<AtomicUsize>,
+    udp_mid_queries: Arc<AtomicUsize>,
+    truncated_replies: Arc<AtomicUsize>,
+    tcp_connections: Arc<AtomicUsize>,
+}
+
+impl SharedTruncatingCnameUpstream {
+    async fn start(
+        udp_delay: Duration,
+        connect_delay: Duration,
+        tcp_permits: Arc<Semaphore>,
+    ) -> Self {
+        let udp = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let addr = udp.local_addr().unwrap();
+        let tcp = TcpListener::bind(addr).await.unwrap();
+        let armed = Arc::new(AtomicBool::new(false));
+        let udp_armed = armed.clone();
+        let udp_b_queries = Arc::<AtomicUsize>::default();
+        let b_queries = udp_b_queries.clone();
+        let udp_mid_queries = Arc::<AtomicUsize>::default();
+        let mid_queries = udp_mid_queries.clone();
+        let truncated_replies = Arc::<AtomicUsize>::default();
+        let replies = truncated_replies.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DNS_MESSAGE_BYTES];
+            loop {
+                let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                if !udp_armed.load(Ordering::Acquire) {
+                    continue;
+                }
+                let mut response = Message::from_vec(&buffer[..length])
+                    .unwrap()
+                    .into_response();
+                let name = response.queries[0].name.clone();
+                let ascii = name.to_ascii();
+                match ascii.as_str() {
+                    "a.example." | "b.example." => {
+                        if ascii == "b.example." {
+                            b_queries.fetch_add(1, Ordering::SeqCst);
+                        }
+                        response.answers.push(Record::from_rdata(
+                            name,
+                            60,
+                            RData::CNAME(CNAME(Name::from_ascii("large-mid.example.").unwrap())),
+                        ));
+                        udp.send_to(&response.to_vec().unwrap(), peer)
+                            .await
+                            .unwrap();
+                    }
+                    "large-mid.example." => {
+                        mid_queries.fetch_add(1, Ordering::SeqCst);
+                        response.metadata.truncation = true;
+                        let reply_bytes = response.to_vec().unwrap();
+                        let reply_udp = Arc::clone(&udp);
+                        let tcp_permits = tcp_permits.clone();
+                        let replies = replies.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(udp_delay).await;
+                            let available = tcp_permits.available_permits();
+                            let permits = tcp_permits
+                                .acquire_many_owned(u32::try_from(available).unwrap())
+                                .await
+                                .unwrap();
+                            reply_udp.send_to(&reply_bytes, peer).await.unwrap();
+                            replies.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(connect_delay).await;
+                            drop(permits);
+                        });
+                    }
+                    other => panic!("unexpected query to shared truncating upstream: {other}"),
+                }
+            }
+        });
+        let tcp_connections = Arc::<AtomicUsize>::default();
+        let count = tcp_connections.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                open.push(tcp.accept().await.unwrap().0);
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        Self {
+            addr,
+            armed,
+            udp_b_queries,
+            udp_mid_queries,
+            truncated_replies,
+            tcp_connections,
+        }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
 }
