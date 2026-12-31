@@ -80,6 +80,7 @@ use auto_lifecycle_delete_receipts::discard_pending_receipt_for_execution_advanc
 pub use teardown_jobs::{
     TeardownSuspendFailure, defer_teardown_suspend_retry, fail_teardown_suspend_backup_operation,
     fail_teardown_suspend_operation, reconcile_terminal_teardown_suspend_jobs,
+    teardown_suspend_job_ended_for_other_pod,
 };
 #[cfg(not(any(test, feature = "test-support")))]
 use teardown_jobs::{teardown_suspend_retry_admissible, teardown_suspend_retry_due};

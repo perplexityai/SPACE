@@ -218,15 +218,29 @@ sandbox keeps its reference when the sandbox's policy changes: a restore's Pod
 built with its template's reference isn't started once the sandbox has an
 override. The shim retries for up to 30 seconds in each attempt, Kubernetes
 repeats the attempt, and the restore request answers with a retryable timeout
-at its readiness budget. The transient-lifecycle sweeper settles a restore that
-stays unfinished.
+at its readiness budget; `ensure_pod` retains nonterminal Pods because
+Kubernetes Pod state alone does not prove Sandbox Manager has not started the
+VM. Because the transient-lifecycle sweeper is disabled by default, enable the
+transient-lifecycle sweeper (or be prepared to manually delete the stuck
+unstarted restore Pod and retire its restoring claim) when turning
+`SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES` on so a restore whose policy scope
+changes between Pod creation and `Start` is settled. Even with the sweeper on,
+a local-only restore with no ready remote snapshot may still require manual
+recovery (continuing retries renew the lease, and the sweeper only reverts to a
+ready remote snapshot): verify with Sandbox Manager that the VM has not started,
+then delete that Pod by UID and retire its restoring claim.
 
-Rollback: turn the setting off and restart the three processes. Pods built
+Rollback: if `SPACE_REQUIRE_GUARDED_CLUSTER_POLICY_WRITES` is enabled on
+Sandbox Manager or Template Manager, turn it off first before turning emission
+off; then turn emission off and restart the three processes. Pods built
 from then on carry a reference only for a policy with egress forward rules.
 Existing Pods, warm-pool Pods adopted while it was on included, keep their
 annotation. Before rolling a Sandbox Manager or shim back to a release without
-the guarded methods, drain or rebuild the Pods on its node that carry the
-annotation and haven't started their sandbox.
+the guarded methods, drain or rebuild all affected annotated Pods on its node —
+including running Pods whose tasks will call `StopExecution` or
+`DeleteExecution`, unstarted bound Pods, and unbound annotated Pods — not just
+unstarted bound Pods, and keep downgraded nodes excluded from placements whose
+policy has egress forward rules.
 
 ### Requiring guarded cluster policy writes
 
