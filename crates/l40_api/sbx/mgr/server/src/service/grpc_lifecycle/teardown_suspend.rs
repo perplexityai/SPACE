@@ -740,12 +740,19 @@ impl SandboxManagerService {
                 return Ok(TerminalTeardownSuspend::Deleted);
             }
             None if exact.is_some() => Some(crate::db::TeardownSuspendFailure::Missing),
+            // A job ended because another pod held the sandbox isn't a
+            // failure of this generation's teardown.
             _ if exact.is_some_and(|operation| {
                 operation.status == crate::db::TeardownSuspendOperationStatus::Failed
-            }) && !crate::db::read::sandbox_view(&db, sandbox_id)
-                .teardown()
-                .retry_admissible(generation)
-                .map_err(|error| Status::internal(format!("db error: {error}")))? =>
+            }) && !exact
+                .map_or(Ok(false), |operation| {
+                    crate::db::teardown_suspend_job_ended_for_other_pod(&db, &operation.job_id)
+                })
+                .map_err(|error| Status::internal(format!("db error: {error}")))?
+                && !crate::db::read::sandbox_view(&db, sandbox_id)
+                    .teardown()
+                    .retry_admissible(generation)
+                    .map_err(|error| Status::internal(format!("db error: {error}")))? =>
             {
                 Some(crate::db::TeardownSuspendFailure::Failed)
             }

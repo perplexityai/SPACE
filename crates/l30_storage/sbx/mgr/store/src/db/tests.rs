@@ -11453,6 +11453,51 @@ fn teardown_suspend_claim_for_pod_compares_the_route_pod_uid_in_its_transaction(
     );
 }
 
+/// A job ended because another pod held the sandbox admits a new attempt
+/// on a `stopping` row only while no cleanup owns it: a cleanup state of
+/// `required` or `failed` refuses it, also with no cleanup intent recorded.
+#[test]
+fn teardown_suspend_retry_is_refused_while_a_cleanup_owns_the_row() {
+    let generation = ExecutionGeneration::new(7).unwrap();
+    let own = PodUid::parse("pod-own").unwrap();
+    for cleanup_state in [None, Some("required"), Some("failed")] {
+        let conn = test_conn();
+        insert_test_sandbox(
+            &conn,
+            TestSandboxInsert::new("sandbox-1", "sandbox1", SandboxState::Paused),
+        );
+        conn.execute(
+            "UPDATE sandboxes
+                SET space_api_route_execution_generation = ?1,
+                    space_api_route_pod_uid = 'pod-own'
+              WHERE id = 'sandbox-1'",
+            params![generation.get()],
+        )
+        .unwrap();
+        begin_teardown_suspend_operation_for_pod(&conn, "sandbox-1", generation, &own).unwrap();
+        conn.execute(
+            "UPDATE sandboxes SET space_api_route_pod_uid = 'pod-other' WHERE id = 'sandbox-1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            end_teardown_suspend_for_other_pod(&conn, "sandbox-1", generation).unwrap(),
+            Some(OtherPodAnswer::Superseded)
+        );
+        conn.execute(
+            "UPDATE sandboxes SET state = 'stopping', cleanup_state = ?1
+              WHERE id = 'sandbox-1'",
+            params![cleanup_state],
+        )
+        .unwrap();
+        assert_eq!(
+            teardown_suspend_retry_admissible(&conn, "sandbox-1", generation).unwrap(),
+            cleanup_state.is_none(),
+            "{cleanup_state:?}"
+        );
+    }
+}
+
 /// A join for one pod is refused for another pod's sandbox before anything
 /// is written. Otherwise it records the pod on the generation's active job,
 /// and with no active job for the generation it writes nothing, so an ended

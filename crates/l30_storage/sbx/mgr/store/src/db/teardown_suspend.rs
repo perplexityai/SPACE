@@ -871,6 +871,18 @@ db_private_outside_tests! {
         let runtime_generation = runtime_execution_generation(&tx, sandbox_id)?;
         let suspend = teardown_suspend_status(&tx, sandbox_id)?;
         let deleted = execution_delete_receipt_covers(&tx, sandbox_id, execution_generation)?;
+        // A job ended because another pod held the sandbox doesn't hold the
+        // release back, as a completed one doesn't.
+        let operation = suspend
+            .as_ref()
+            .and_then(|status| status.operation.as_ref());
+        let operation_settled = match operation {
+            None => true,
+            Some(operation) => {
+                operation.status == TeardownSuspendOperationStatus::Completed
+                    || super::teardown_suspend_job_ended_for_other_pod(&tx, &operation.job_id)?
+            }
+        };
         let activation_rolled_back = match &suspend {
             Some(status)
                 if runtime_generation.is_none()
@@ -878,9 +890,7 @@ db_private_outside_tests! {
                         status.state.unowned(),
                         Some(SandboxState::Created | SandboxState::Stopped)
                     )
-                    && status.operation.as_ref().is_none_or(|operation| {
-                        operation.status == TeardownSuspendOperationStatus::Completed
-                    }) =>
+                    && operation_settled =>
             {
                 completed_activation_rollback_covers(
                     &tx,

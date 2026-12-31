@@ -1012,8 +1012,10 @@ async fn teardown_suspend_join_records_the_pod_on_a_job_that_records_none() {
 }
 
 /// A's job ends because pod B's activation took the generation. B then
-/// suspends normally, and B's BEGIN_OR_JOIN at the same generation binds
-/// that backup and is answered DURABLE on it.
+/// suspends normally. B's BEGIN_OR_JOIN while that suspend has pinned its
+/// artifact and not yet finished is PENDING. Once it finishes, B's
+/// BEGIN_OR_JOIN at the same generation binds that backup and is answered
+/// DURABLE on it.
 #[tokio::test]
 async fn teardown_suspend_binds_the_backup_after_a_job_ended_for_another_pod() {
     let (conn, sandbox_id) = paused(Some(OWN));
@@ -1025,28 +1027,37 @@ async fn teardown_suspend_binds_the_backup_after_a_job_ended_for_another_pod() {
         crate::db::end_teardown_suspend_for_other_pod(&conn, &id, generation()).unwrap(),
         Some(crate::db::OtherPodAnswer::Superseded)
     );
-    assert!(
-        crate::db::begin_suspend(
-            &conn,
-            &id,
-            pplx_space_snapshot_model::LocalArtifactId::new()
-        )
-        .unwrap()
-    );
     let artifact = pplx_space_snapshot_model::LocalArtifactId::new();
-    crate::db::complete_row_intent_cleanup_for_job(
-        &conn,
-        &id,
-        crate::db::CleanupCompletion::MarkSuspended,
-        Some((artifact, "/snapshot")),
-        None,
-        None,
-    )
-    .unwrap();
-    crate::db::mark_local_artifact_backup_completed(&conn, &artifact.to_string()).unwrap();
+    assert!(crate::db::begin_suspend(&conn, &id, artifact).unwrap());
+    crate::db::pin_suspended_artifact_for_cleanup(&conn, &id, artifact, "/snapshot").unwrap();
     let service = SandboxManagerService::for_test(conn);
     let ended = latest_job(&service, sandbox_id);
     assert_ended_for_other_pod(&service, sandbox_id, &ended);
+    let response = prepare(
+        &service,
+        sandbox_id,
+        GENERATION,
+        TeardownSuspendAction::BeginOrJoin,
+        Some(OTHER),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome(&response), TeardownSuspendOutcome::Pending);
+    assert_ended_for_other_pod(&service, sandbox_id, &ended);
+
+    {
+        let conn = service.db.lock().unwrap();
+        crate::db::complete_row_intent_cleanup_for_job(
+            &conn,
+            &id,
+            crate::db::CleanupCompletion::MarkSuspended,
+            Some((artifact, "/snapshot")),
+            None,
+            None,
+        )
+        .unwrap();
+        crate::db::mark_local_artifact_backup_completed(&conn, &artifact.to_string()).unwrap();
+    }
 
     let response = prepare(
         &service,
