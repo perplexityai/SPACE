@@ -331,6 +331,104 @@ async fn guarded_wake_decides_again_when_its_resume_write_finds_the_row_stopped(
     }
 }
 
+/// A GuardedWake's resume writes only over the node execution the Wake
+/// decided from. The row moves to another one, still PAUSED, while the resume
+/// is held before its write: a non-blocking Wake answers
+/// `WAKE_TRANSITION_WAIT`, resuming and writing nothing, and a blocking one
+/// comes back to the resume of the row as it is now.
+#[tokio::test]
+async fn guarded_wake_decides_again_when_its_resume_finds_another_node_execution() {
+    for blocking in [true, false] {
+        let case = format!("blocking {blocking}");
+        let scratch = tempfile::tempdir().unwrap();
+        let node_manager = FakeNodeManager::default().serve();
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        insert_paused_pool_member(&conn, sandbox_id, &scratch.path().to_string_lossy());
+        name_pod(&conn, sandbox_id, "pod-a");
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                node_manager: node_manager.connector(),
+                ..SandboxManagerServiceOptions::for_test_in(scratch.path())
+            },
+        );
+        let barrier = Arc::new(TestAdmissionBarrier {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let request = crate::proto::WakeRequest {
+            sandbox_id: id.clone(),
+            blocking,
+            start_context: Some(crate::proto::WakeStartContext {
+                route_identity: Some(crate::proto::SpaceApiRouteIdentity {
+                    sandbox_id: Some(id.clone()),
+                    pod_uid: Some("pod-a".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let wake = tokio::spawn(BEGIN_BARRIER.scope(Arc::clone(&barrier), {
+            let service = service.clone();
+            async move { service.guarded_wake(internal_request(request)).await }
+        }));
+        tokio::time::timeout(WAIT, barrier.entered.notified())
+            .await
+            .expect("the resume reaches its write within 30 seconds");
+        let paused = |service: &SandboxManagerService| {
+            let row = service.lookup_sandbox(&id).unwrap();
+            (row.state, row.node_execution_id)
+        };
+        service
+            .db_conn()
+            .unwrap()
+            .execute(
+                "UPDATE sandboxes SET node_execution_id = ?2 WHERE id = ?1",
+                crate::db::fixture::params![
+                    id,
+                    pplx_space_sandbox_model::SandboxActivationAttemptId::new().to_string()
+                ],
+            )
+            .unwrap();
+        let moved = paused(&service);
+        barrier.release.add_permits(1);
+        if blocking {
+            tokio::time::timeout(Duration::from_secs(5), barrier.entered.notified())
+                .await
+                .expect("the Wake decides again");
+            wake.abort();
+        } else {
+            let answer = tokio::time::timeout(WAIT, wake)
+                .await
+                .expect("the Wake finishes within 30 seconds")
+                .unwrap()
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                answer.transition,
+                crate::proto::WakeTransition::Wait as i32,
+                "{case}"
+            );
+            assert_eq!(paused(&service), moved, "{case}");
+            assert!(
+                !node_manager
+                    .calls()
+                    .iter()
+                    .any(|call| call == "ResumeSandbox"),
+                "{case}: nothing is resumed"
+            );
+        }
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        tokio::time::timeout(WAIT, service.task_tracker.wait())
+            .await
+            .expect("service tasks stop within 30 seconds of shutdown");
+    }
+}
+
 /// Every case runs before the assertion, so a failure lists each case that
 /// answered differently.
 #[tokio::test]
