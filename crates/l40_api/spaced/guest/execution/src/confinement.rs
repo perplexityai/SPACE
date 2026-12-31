@@ -1,4 +1,7 @@
 //! Compile grants once in the trusted launcher, never in a forked child.
+#[cfg(all(test, target_env = "musl"))]
+mod tests;
+
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -166,10 +169,7 @@ impl ExecutionService {
         &self,
         request: &mut Request<StartRequest>,
     ) -> Result<Option<LaunchPolicy>, Status> {
-        let native = request
-            .extensions_mut()
-            .remove::<LaunchLimits>()
-            .map(LaunchPolicy::Prepared);
+        let native = request.extensions_mut().remove::<LaunchPolicy>();
         let Some(policy) = request.get_mut().confinement.take() else {
             return Ok(native);
         };
@@ -208,8 +208,11 @@ impl ExecutionService {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum LaunchPolicy {
     Prepared(LaunchLimits),
+    #[cfg(all(test, target_env = "musl"))]
+    Selected(LaunchLimits),
     Pending {
         limits: ConfinementProfile,
         id: [u8; 32],
@@ -220,24 +223,30 @@ impl LaunchPolicy {
     pub(crate) fn id(&self) -> [u8; 32] {
         match self {
             Self::Prepared(limits) => limits.id,
+            #[cfg(all(test, target_env = "musl"))]
+            Self::Selected(selected) => selected.id,
             Self::Pending { id, .. } => *id,
         }
     }
 
     // A completed Start must replay even if its grant paths no longer exist.
-    pub(crate) async fn resolve(
+    pub(crate) async fn configure(
         self,
         service: &ExecutionService,
         admission: &pplx_space_common_grpc::RequestPermit,
-    ) -> Result<Arc<Ruleset>, Status> {
+        base: &Ruleset,
+        command: &mut Command,
+    ) -> Result<(), Status> {
         let (limits, id) = match self {
-            Self::Prepared(limits) => return Ok(limits.rules),
+            Self::Prepared(limits) => return base.configure(command, Some(&limits.rules)),
+            #[cfg(all(test, target_env = "musl"))]
+            Self::Selected(selected) => return selected.rules.configure(command, None),
             Self::Pending { limits, id } => (limits, id),
         };
         let operation = service.inner.lifecycle.admit()?;
         let permit = admission.clone();
         let owner = service.clone();
-        service
+        let rules = service
             .inner
             .process_tasks
             .spawn_blocking(move || {
@@ -253,7 +262,8 @@ impl LaunchPolicy {
             })
             .await
             .map_err(|_| Status::internal("launch policy task failed"))?
-            .map_err(|_| Status::failed_precondition("cannot apply launch limits"))
+            .map_err(|_| Status::failed_precondition("cannot apply launch limits"))?;
+        base.configure(command, Some(&rules))
     }
 }
 
@@ -402,7 +412,9 @@ impl ExecutionService {
                 "restricted launches use service-assigned process IDs",
             ));
         }
-        request.extensions_mut().insert(restriction.limits.clone());
+        request
+            .extensions_mut()
+            .insert(LaunchPolicy::Prepared(restriction.limits.clone()));
         Process::start(self, request).await
     }
 }

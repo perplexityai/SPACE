@@ -2837,11 +2837,14 @@ impl Process for ExecutionService {
 
         #[cfg(target_os = "linux")]
         if let Some(rules) = self.active_rules()? {
-            let limits = match limits {
-                Some(policy) => Some(policy.resolve(self, &_start_admission).await?),
-                None => None,
-            };
-            rules.configure(&mut command, limits.as_deref())?;
+            match limits {
+                Some(policy) => {
+                    policy
+                        .configure(self, &_start_admission, rules, &mut command)
+                        .await?
+                }
+                None => rules.configure(&mut command, None)?,
+            }
         }
         // The last hook, so it runs only once every other one has.
         spawn_progress.record_exec(&mut command);
