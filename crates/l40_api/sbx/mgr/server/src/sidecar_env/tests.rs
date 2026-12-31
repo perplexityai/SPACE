@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn gateway_environment_omits_retired_tls_settings() {
-    let env = net_gateway_env();
+    let env = net_gateway_env().unwrap();
     for key in ["SPACE_TLS_INTERCEPTION_MODE", "SPACE_TLS_INTERCEPTION_CA"] {
         assert!(!env.contains_key(key));
     }
@@ -79,7 +79,7 @@ fn sidecars_inherit_metrics_transport_without_inheriting_unrelated_environment()
     ];
     if std::env::var_os(CHILD).is_some() {
         for env in [
-            net_gateway_env(),
+            net_gateway_env().unwrap(),
             telemetry_env_for_service("space-spaced-host"),
         ] {
             let configured = std::env::var("SPACE_METRICS_SINK").ok();
