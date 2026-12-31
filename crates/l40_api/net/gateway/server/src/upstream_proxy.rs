@@ -18,6 +18,8 @@ use std::str::FromStr;
 
 pub use pplx_space_net_gateway_client::UPSTREAM_PROXY_ENV;
 
+use crate::reserved_dns::ReservedResolver;
+
 const DNS_PORT: u16 = 53;
 
 /// A validated `http://<IPv4>:<port>` upstream proxy address.
@@ -46,6 +48,10 @@ pub enum UpstreamProxyError {
     Address,
     #[error("the address cannot be an upstream proxy address")]
     ReservedAddress,
+    #[error(
+        "the address is a reserved DNS resolver address and cannot be an upstream proxy address"
+    )]
+    ReservedDnsResolver,
 }
 
 /// How the gateway dials one admitted TCP destination.
@@ -152,6 +158,12 @@ impl FromStr for UpstreamProxy {
             .ok_or(UpstreamProxyError::Address)?;
         if reserved_proxy_ip(*address.ip()) {
             return Err(UpstreamProxyError::ReservedAddress);
+        }
+        // Guest flows to a reserved resolver take the reserved DNS path, but
+        // every guest flow to the proxy address is refused, so the two rules
+        // would disagree on one address.
+        if ReservedResolver::from_ip(IpAddr::V4(*address.ip())).is_some() {
+            return Err(UpstreamProxyError::ReservedDnsResolver);
         }
         Ok(Self { address })
     }

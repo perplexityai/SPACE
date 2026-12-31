@@ -124,7 +124,10 @@ impl ReservedResolver {
         }
     }
 
-    fn from_ip(destination: IpAddr) -> Option<Self> {
+    /// The reserved resolver that `destination` addresses, if any. This is
+    /// the one list of reserved resolver addresses: the gateway routes guest
+    /// DNS by it, and refuses these addresses for other uses.
+    pub fn from_ip(destination: IpAddr) -> Option<Self> {
         match destination {
             IpAddr::V4(CLOUDFLARE_DNS) => Some(Self::Cloudflare),
             IpAddr::V4(GOOGLE_DNS) => Some(Self::Google),
