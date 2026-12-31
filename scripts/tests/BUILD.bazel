@@ -689,6 +689,7 @@ space_py_test(
     deps = [
         ":kind_chart_render",
         "@pip//pytest",
+        "@pip//pyyaml",
     ],
 )
 
