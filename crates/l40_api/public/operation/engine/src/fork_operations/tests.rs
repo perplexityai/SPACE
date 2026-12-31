@@ -732,6 +732,7 @@ fn test_target_config() -> ForkTargetConfig {
         volume_encryption: false,
         egress_profiles: Default::default(),
         added_egress_profiles: Default::default(),
+        uncomposed_policy: false,
         template: "seed:latest".parse().unwrap(),
         source_template_id: Some("seed".to_string()),
         runtime: None,

@@ -508,7 +508,7 @@ pub struct GuestConfigV1 {
 /// Absolute guest paths. The current Linux adapter accepts slash-separated
 /// paths only. Read access never implies execution. An empty profile grants
 /// nothing through the checked interfaces.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct SandboxConfinement {
@@ -520,6 +520,25 @@ pub struct SandboxConfinement {
 }
 
 impl SandboxConfinement {
+    /// A live edit can drop entries or demote a writable anchor. Only the
+    /// guest can prove object identity, so no prefix substitutions here.
+    pub fn narrows(&self, old: &Self) -> bool {
+        use crate::registry::ConfinementLevel::ProcessTree;
+        self.minimum_level == ProcessTree
+            && old.minimum_level == ProcessTree
+            && self.is_valid()
+            && self
+                .read_only
+                .iter()
+                .all(|p| old.read_only.contains(p) || old.read_write.contains(p))
+            && self.read_write.iter().all(|p| old.read_write.contains(p))
+            && self.execute.iter().all(|p| old.execute.contains(p))
+            && self
+                .execute_roots
+                .iter()
+                .all(|p| old.execute_roots.contains(p))
+    }
+
     /// Bound the projected ConfigureGuest payload before persisting intent.
     /// Each path needs a one-byte field tag and at most two length bytes.
     pub fn is_valid(&self) -> bool {
@@ -619,20 +638,13 @@ impl GuestConfigV1 {
         &self,
         now: OffsetDateTime,
     ) -> Option<PrivilegeElevation> {
-        // Legacy overrides can predate the disabled settings pinned at create.
-        if self.has_confinement() {
-            return Some(PrivilegeElevation::Disabled);
-        }
-        let value = self.privilege_elevation()?;
-        if value == PrivilegeElevation::Enabled
-            && self
-                .privilege_elevation_expires_at()
-                .is_some_and(|exp| exp <= now)
-        {
-            Some(PrivilegeElevation::Disabled)
-        } else {
-            Some(value)
-        }
+        pplx_space_policy_decision::replacement(
+            self.privilege_elevation(),
+            PrivilegeElevation::Disabled,
+            self.has_confinement(),
+            self.privilege_elevation_expires_at(),
+            now,
+        )
     }
 
     /// Effective `privilege_elevation` at `OffsetDateTime::now_utc()`.
@@ -660,16 +672,13 @@ impl GuestConfigV1 {
     /// Effective `ssh` policy at `now`, treating an expired `Enabled` grant as
     /// `Disabled` even before the sweeper writes back.
     pub fn effective_ssh_at(&self, now: OffsetDateTime) -> Option<SshAccessPolicy> {
-        if self.has_confinement() {
-            return Some(SshAccessPolicy::disabled());
-        }
-        let value = self.ssh()?;
-        if value.state == SshAccess::Enabled && self.ssh_expires_at().is_some_and(|exp| exp <= now)
-        {
-            Some(SshAccessPolicy::disabled())
-        } else {
-            Some(value)
-        }
+        pplx_space_policy_decision::replacement(
+            self.ssh(),
+            SshAccessPolicy::disabled(),
+            self.has_confinement(),
+            self.ssh_expires_at(),
+            now,
+        )
     }
 
     /// Effective `ssh` policy at `OffsetDateTime::now_utc()`.
@@ -759,6 +768,9 @@ impl GuestConfigV1 {
     /// caller specifies a finite `timeout` or explicitly passes
     /// [`EscalationTimeout::None`].
     pub fn apply_patch_at(&mut self, patch: GuestConfigPatch, now: OffsetDateTime) {
+        if let Some(profile) = patch.confinement {
+            self.confinement = Some(profile);
+        }
         if let Some(access_patch) = patch.access {
             let access = self.access.get_or_insert_with(GuestAccessConfigV1::default);
             if let Some(elevation_patch) = access_patch.privilege_elevation {
@@ -906,6 +918,11 @@ pub struct GuestAccessConfigPatch {
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct GuestConfigPatch {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub confinement: Option<SandboxConfinement>,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")

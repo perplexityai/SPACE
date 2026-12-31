@@ -241,6 +241,30 @@ fn next_worker_expiry(
 }
 
 impl WorkerPool {
+    /// Caller holds shared admission. Cancel under the map lock, then wait
+    /// for the supervisor-owned permits, including previously evicted workers.
+    pub(crate) async fn retire_for_profile(&self) -> Result<(), Status> {
+        let mut workers = self.workers.lock().await;
+        if workers
+            .values()
+            .any(|entry| !matches!(entry, WorkerEntry::Resident(worker) if worker.is_idle()))
+        {
+            return Err(Status::unavailable("filesystem workers still active"));
+        }
+        for (_, entry) in workers.drain() {
+            if let WorkerEntry::Resident(worker) = entry {
+                worker.client.stop_token.cancel();
+            }
+        }
+        drop(workers);
+        let _slots = self
+            .process_slots
+            .acquire_many(MAX_IDENTITY_WORKERS as u32)
+            .await
+            .map_err(|_| Status::unavailable("filesystem worker accounting closed"))?;
+        Ok(())
+    }
+
     pub(crate) async fn drain(&self) {
         self.shutdown.cancel();
         self.tasks.close();
@@ -625,7 +649,7 @@ impl WorkerPool {
         let mut probe = self.clone();
         probe.shutdown = self.shutdown.child_token();
         let _cancel = probe.shutdown.clone().drop_guard();
-        if matches!(probe.ruleset.as_deref(), Some(crate::confinement::SandboxPolicy::Managed(slot)) if slot.get().is_none())
+        if matches!(probe.ruleset.as_deref(), Some(crate::confinement::SandboxPolicy::Managed(slot)) if slot.read().ok().is_none_or(|active| active.is_none()))
         {
             probe.ruleset = None;
         }

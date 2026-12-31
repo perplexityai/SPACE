@@ -493,6 +493,7 @@ pub struct SandboxController {
     pub(crate) egress_profiles: crate::egress_profiles::EgressProfilesHandle,
     /// Whether federated ECW forks may add egress profiles.
     pub(crate) fork_egress_profile_additions: bool,
+    pub(crate) live_network_policy: bool,
     tls_interception_exemptions:
         Option<crate::tls_interception_exemptions::TlsInterceptionExemptions>,
     federated_grant_audience: pplx_space_accounts::FederatedGrantAudience,
@@ -540,6 +541,10 @@ impl SandboxController {
         Self {
             egress_profiles: Default::default(),
             fork_egress_profile_additions: false,
+            live_network_policy: pplx_space_env_vars::env_flag_var(
+                "SPACE_LIVE_NETWORK_POLICY",
+                false,
+            ),
             tls_interception_exemptions: None,
             federated_grant_audience: crate::federated_identity::FederatedIdentityPolicy::default()
                 .grant_audience,

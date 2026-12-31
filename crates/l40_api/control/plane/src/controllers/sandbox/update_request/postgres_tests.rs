@@ -363,6 +363,7 @@ async fn an_unsupported_stored_grant_does_not_block_another_revocation() -> Test
     let controller = direct_sandbox_controller(pool);
     let handle = Db::from(pool.clone());
     let ssh = GuestConfigPatch {
+        confinement: None,
         access: Some(GuestAccessConfigPatch {
             privilege_elevation: None,
             ssh: Some(SettingPatch::Set {
@@ -404,6 +405,7 @@ async fn an_unsupported_stored_grant_does_not_block_another_revocation() -> Test
             &handle,
             sandbox_id,
             GuestConfigPatch {
+                confinement: None,
                 access: Some(GuestAccessConfigPatch {
                     privilege_elevation: Some(SettingPatch::Set {
                         value: PrivilegeElevation::Disabled,

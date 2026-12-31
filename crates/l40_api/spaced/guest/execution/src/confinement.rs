@@ -5,7 +5,7 @@ mod tests;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock};
 
 use pplx_space_guest_process::GuestUserName;
 use pplx_space_policy_decision::{Action, Decision, PathPolicy, Target, valid_path};
@@ -37,27 +37,31 @@ pub enum ConfinementState {
     Active(ConfinementLevel),
 }
 
-// Service clones and identity workers share one publication point. Never
-// replace a policy underneath live processes, workers or replay records.
+// Service clones and identity workers share one publication point.
 pub(crate) enum SandboxPolicy {
     Fixed(Arc<Ruleset>),
-    Managed(OnceLock<Applied>),
+    Managed(Box<RwLock<Option<Applied>>>),
 }
 
 pub(crate) struct Applied {
+    pending: Option<(u64, Vec<u8>, crate::MaintenanceHold)>,
+    selected: Option<SelectedTool>,
     profile: ConfinementProfile,
     ack: ConfinementAck,
     rules: Arc<Ruleset>,
-    anchors: Vec<Anchor>,
+    maximum: Option<ConfinementProfile>,
+    anchors: Arc<[Anchor]>,
 }
 
 impl SandboxPolicy {
-    pub(crate) fn rules(&self) -> Result<&Ruleset, Status> {
+    pub(crate) fn rules(&self) -> Result<Arc<Ruleset>, Status> {
         match self {
-            Self::Fixed(rules) => Ok(rules),
+            Self::Fixed(rules) => Ok(rules.clone()),
             Self::Managed(slot) => slot
-                .get()
-                .map(|active| active.rules.as_ref())
+                .try_read()
+                .map_err(|_| Status::unavailable("profile publication in progress"))?
+                .as_ref()
+                .map(|active| active.rules.clone())
                 .ok_or_else(|| Status::failed_precondition("sandbox confinement pending")),
         }
     }
@@ -88,7 +92,7 @@ impl ExecutionService {
         }
     }
 
-    pub(crate) fn active_rules(&self) -> Result<Option<&Ruleset>, Status> {
+    pub(crate) fn active_rules(&self) -> Result<Option<Arc<Ruleset>>, Status> {
         self.inner
             .confinement
             .as_deref()
@@ -96,7 +100,7 @@ impl ExecutionService {
             .transpose()
     }
 
-    fn managed_slot(&self) -> Option<&OnceLock<Applied>> {
+    fn managed_slot(&self) -> Option<&RwLock<Option<Applied>>> {
         match self.inner.confinement.as_deref() {
             Some(SandboxPolicy::Managed(slot)) => Some(slot),
             _ => None,
@@ -105,6 +109,21 @@ impl ExecutionService {
 
     pub fn requires_confinement(&self) -> bool {
         self.managed_slot().is_some()
+    }
+
+    pub(crate) fn admit_drain(
+        &self,
+    ) -> Result<tokio_util::task::task_tracker::TaskTrackerToken, Status> {
+        if let Some(slot) = self.managed_slot()
+            && let Some((_, _, hold)) = slot
+                .try_read()
+                .map_err(|_| Status::unavailable("profile publication in progress"))?
+                .as_ref()
+                .and_then(|active| active.pending.as_ref())
+        {
+            return self.inner.lifecycle.admit_maintenance(hold);
+        }
+        self.inner.lifecycle.admit()
     }
 
     /// Blocking. Call under the guest configuration lock after applying access settings.
@@ -122,12 +141,70 @@ impl ExecutionService {
             return Err(Status::invalid_argument("missing confinement generation"));
         }
         let profile_digest = profile.profile_digest(maximum.as_ref())?;
-        let active = if let Some(active) = slot.get() {
-            active
+        let mut active = slot
+            .write()
+            .map_err(|_| Status::internal("profile publication failed"))?;
+        let (rules, anchors) = if let Some(old) = active.as_mut() {
+            if old.maximum != maximum
+                || old.ack.service_generation != service_generation
+                || generation < old.ack.generation
+                || (maximum.is_none() && generation != old.ack.generation)
+            {
+                return Err(Status::failed_precondition(
+                    "stale revision or different ceiling",
+                ));
+            }
+            if old.pending.as_ref().is_some_and(|(revision, digest, _)| {
+                generation < *revision || (generation == *revision && digest != &profile_digest)
+            }) {
+                return Err(Status::failed_precondition(
+                    "stale or conflicting pending profile",
+                ));
+            }
+            if old.profile == profile {
+                old.pending = None;
+                old.ack.generation = generation;
+                return Ok(());
+            }
+            if generation == old.ack.generation || maximum.is_none() || profile.allow_rpc_only {
+                return Err(Status::failed_precondition(
+                    "profile replacement needs a new bounded revision",
+                ));
+            }
+            let rules = Confinement::from(profile.clone())
+                .compile_from(
+                    self.inner.default_operation_user.clone(),
+                    Source::Wire(&old.anchors),
+                )
+                .map_err(|_| Status::failed_precondition("profile exceeds pinned maximum"))?;
+            let groups = self.inner.guest_cgroups.as_ref().ok_or_else(|| {
+                Status::failed_precondition("live replacement requires workload tracking")
+            })?;
+            // A retry must not admit fresh work under the superseded revision.
+            let admission = match old.pending.take() {
+                Some((_, _, hold)) => hold,
+                None => self.hold_for_update(uuid::Uuid::now_v7())?,
+            };
+            old.pending = Some((generation, profile_digest.clone(), admission));
+            if self.inner.lifecycle.admitted_count() != 0
+                || !self.inner.process_tasks.is_empty()
+                || !groups.workloads_empty().unwrap_or(false)
+            {
+                return Err(Status::unavailable(
+                    "workloads still hold the previous profile",
+                ));
+            }
+            let pool = self.inner.filesystem.worker_pool()?;
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(3), pool.retire_for_profile())
+                    .await
+                    .map_err(|_| Status::unavailable("filesystem worker retirement pending"))?
+            })?;
+            (rules, old.anchors.clone())
         } else {
             let mut anchors = Vec::new();
             let user = self.inner.default_operation_user.clone();
-            let source = if let Some(maximum) = maximum {
+            let source = if let Some(maximum) = maximum.clone() {
                 // Only the normal subset becomes active. Resolve it against
                 // pinned objects rather than reopening names from the guest.
                 Confinement::from(maximum)
@@ -142,36 +219,52 @@ impl ExecutionService {
                 .map_err(|e| {
                     Status::failed_precondition(format!("cannot install confinement: {e}"))
                 })?;
-            let level = match rules.level() {
-                ConfinementLevel::Landlock => WireLevel::Landlock,
-                ConfinementLevel::RpcOnly => WireLevel::RpcOnly,
-            };
-            slot.get_or_init(|| Applied {
-                profile: profile.clone(),
-                anchors,
-                ack: ConfinementAck {
-                    profile_digest: profile_digest.clone(),
-                    generation,
-                    service_generation: service_generation.clone(),
-                    level: level as i32,
-                },
-                rules,
-            })
+            (rules, Arc::from(anchors))
         };
-        if active.profile != profile
-            || active.ack.profile_digest != profile_digest
-            || active.ack.generation != generation
-            || active.ack.service_generation != service_generation
-        {
-            return Err(Status::failed_precondition(
-                "sandbox profile is immutable; recreate the sandbox",
-            ));
-        }
+        let selected = if maximum.is_some() {
+            SelectedTool::compile(
+                &profile,
+                &profile_digest,
+                &self.inner.default_operation_user,
+                &anchors,
+            )
+            .unwrap_or_else(|_| {
+                tracing::debug!("profile installed without a qualified launch artifact");
+                None
+            })
+        } else {
+            None
+        };
+        let level = match rules.level() {
+            ConfinementLevel::Landlock => WireLevel::Landlock,
+            ConfinementLevel::RpcOnly => WireLevel::RpcOnly,
+        };
+        *active = Some(Applied {
+            pending: None,
+            maximum,
+            selected,
+            profile: profile.clone(),
+            anchors,
+            ack: ConfinementAck {
+                profile_digest: profile_digest.clone(),
+                generation,
+                service_generation: service_generation.clone(),
+                level: level as i32,
+            },
+            rules,
+        });
         Ok(())
     }
 
-    pub fn confinement_ack(&self) -> Option<ConfinementAck> {
-        self.managed_slot()?.get().map(|active| active.ack.clone())
+    pub fn confinement_ack(&self) -> Result<Option<ConfinementAck>, Status> {
+        let Some(slot) = self.managed_slot() else {
+            return Ok(None);
+        };
+        Ok(slot
+            .try_read()
+            .map_err(|_| Status::unavailable("profile publication in progress"))?
+            .as_ref()
+            .map(|active| active.ack.clone()))
     }
 
     /// Resolve native and wire limits in the same Start admission path.
@@ -188,7 +281,7 @@ impl ExecutionService {
             return Ok(native);
         };
         let ack = self
-            .confinement_ack()
+            .confinement_ack()?
             .ok_or_else(|| Status::failed_precondition("no applied sandbox profile"))?;
         if policy.expected.as_ref() != Some(&ack) {
             return Err(Status::failed_precondition("sandbox confinement changed"));
@@ -199,17 +292,29 @@ impl ExecutionService {
                     "dispatch requires the bound Linux guest",
                 ));
             }
-            let verified = request
-                .extensions_mut()
-                .remove::<VerifiedLaunch>()
-                .ok_or_else(|| Status::permission_denied("dispatch has no verified launch"))?;
-            if native.is_some() || verified.binding != dispatch {
-                return Err(Status::permission_denied(
-                    "dispatch does not match the verified launch",
-                ));
+            let refused = || Status::permission_denied("dispatch has no verified launch");
+            if native.is_some()
+                || self.inner.guest_cgroups.is_none()
+                || u64::try_from(dispatch.policy_revision).ok() != Some(ack.generation)
+            {
+                return Err(refused());
             }
+            let active = self
+                .managed_slot()
+                .ok_or_else(refused)?
+                .try_read()
+                .map_err(|_| Status::unavailable("profile publication in progress"))?;
+            let tool = active
+                .as_ref()
+                .and_then(|a| a.selected.as_ref())
+                .ok_or_else(refused)?;
+            if tool.digest.as_slice() != dispatch.launch_digest {
+                return Err(refused());
+            }
+            let rules = tool.rules.clone();
+            let id = Sha256::digest(dispatch.encode_to_vec()).into();
             *request.get_mut() = StartRequest {
-                command: verified.command,
+                command: vec![tool.program.clone()],
                 cwd: Some("/".into()),
                 clean_env: true,
                 process_id: Some(dispatch.process_id),
@@ -220,10 +325,18 @@ impl ExecutionService {
                 ),
                 ..Default::default()
             };
-            return Ok(Some(LaunchPolicy::Selected(LaunchLimits {
-                id: Sha256::digest(verified.binding.encode_to_vec()).into(),
-                rules: verified.rules,
-            })));
+            if rules.level() != ConfinementLevel::Landlock
+                || rules
+                    .policy
+                    .evaluate(Action::Execute, Path::new(&tool.program).as_os_str())
+                    != Decision::Allow
+            {
+                return Err(refused());
+            }
+            return Ok(Some(LaunchPolicy::Selected(
+                LaunchLimits { id, rules },
+                tool.pin.clone(),
+            )));
         }
         let Some(limits) = policy.limits else {
             return Ok(native);
@@ -254,16 +367,95 @@ impl ExecutionService {
     }
 }
 
-#[derive(Clone)]
-struct VerifiedLaunch {
-    binding: crate::process::ProcessDispatch,
-    command: Vec<String>,
+/// The fixed launch has no arguments, environment, terminal or stdin and
+/// runs in /. It grants execute on one read-only, statically linked object.
+struct SelectedTool {
+    pin: crate::WorkerExecutable,
+    program: String,
+    digest: [u8; 32],
     rules: Arc<Ruleset>,
+}
+
+impl SelectedTool {
+    fn compile(
+        normal: &ConfinementProfile,
+        profiles: &[u8],
+        user: &GuestUserName,
+        anchors: &[Anchor],
+    ) -> Result<Option<Self>, Status> {
+        use object::read::elf::ProgramHeader as _;
+        use std::io::Read;
+        let mut candidates = anchors.iter().filter(|a| {
+            a.rights == EXECUTE
+                && a.target == Target::Exact
+                && !normal.execute.iter().any(|p| Path::new(p) == a.path)
+        });
+        let Some(tool) = candidates.next() else {
+            return Ok(None);
+        };
+        if candidates.next().is_some() || !normal.execute_roots.is_empty() {
+            return Ok(None);
+        }
+        let invalid = || Status::failed_precondition("unqualified launch artifact");
+        let path = tool.path.to_str().ok_or_else(invalid)?;
+        if !rustix::fs::fstatvfs(&tool.file)
+            .map_err(|_| invalid())?
+            .f_flag
+            .contains(rustix::fs::StatVfsMountFlags::RDONLY)
+        {
+            return Ok(None);
+        }
+        let file = std::fs::File::open(format!("/proc/self/fd/{}", tool.file.as_raw_fd()))
+            .map_err(|_| invalid())?;
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        if (&file)
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid())?
+            > LIMIT as usize
+        {
+            return Err(invalid());
+        }
+        let object::File::Elf64(elf) =
+            object::File::parse(bytes.as_slice()).map_err(|_| invalid())?
+        else {
+            return Err(invalid());
+        };
+        if elf.elf_program_headers().iter().any(|h| {
+            matches!(
+                h.p_type(elf.endian()),
+                object::elf::PT_INTERP | object::elf::PT_DYNAMIC
+            )
+        }) {
+            return Err(invalid());
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"space/static-launch/v1\0");
+        hash.update(profiles);
+        hash.update(user.as_str().as_bytes());
+        hash.update([0]);
+        hash.update(path.as_bytes());
+        hash.update([0]);
+        hash.update(bytes);
+        let mut profile = Confinement::from(normal.clone());
+        profile.execute.push(tool.path.clone());
+        let digest: [u8; 32] = hash.finalize().into();
+        let rules = profile
+            .compile_from(user.clone(), Source::Wire(anchors))
+            .map_err(|_| invalid())?;
+        Ok(Some(Self {
+            pin: crate::WorkerExecutable::from_verified(file),
+            program: path.to_owned(),
+            digest,
+            rules,
+        }))
+    }
 }
 
 pub(crate) enum LaunchPolicy {
     Prepared(LaunchLimits),
-    Selected(LaunchLimits),
+    Selected(LaunchLimits, crate::WorkerExecutable),
     Pending {
         limits: ConfinementProfile,
         id: [u8; 32],
@@ -273,7 +465,7 @@ pub(crate) enum LaunchPolicy {
 impl LaunchPolicy {
     pub(crate) fn id(&self) -> [u8; 32] {
         match self {
-            Self::Prepared(limits) | Self::Selected(limits) => limits.id,
+            Self::Prepared(limits) | Self::Selected(limits, _) => limits.id,
             Self::Pending { id, .. } => *id,
         }
     }
@@ -288,7 +480,10 @@ impl LaunchPolicy {
     ) -> Result<(), Status> {
         let (limits, id) = match self {
             Self::Prepared(limits) => return base.configure(command, Some(&limits.rules)),
-            Self::Selected(selected) => return selected.rules.configure(command, None),
+            Self::Selected(selected, pin) => {
+                selected.rules.install(command, Some(pin));
+                return Ok(());
+            }
             Self::Pending { limits, id } => (limits, id),
         };
         let operation = service.inner.lifecycle.admit()?;
@@ -300,12 +495,12 @@ impl LaunchPolicy {
             .spawn_blocking(move || {
                 let _operation = operation;
                 let _permit = permit;
-                let applied = owner
+                let anchors = owner
                     .managed_slot()
-                    .and_then(OnceLock::get)
+                    .and_then(|slot| Some(slot.read().ok()?.as_ref()?.anchors.clone()))
                     .ok_or_else(|| io::Error::other("sandbox confinement pending"))?;
                 owner
-                    .prepare_limits(limits.into(), id, Source::Wire(&applied.anchors))
+                    .prepare_limits(limits.into(), id, Source::Wire(&anchors))
                     .map(|limits| limits.rules)
             })
             .await
@@ -821,21 +1016,27 @@ impl Ruleset {
         }
         // Grants within a Landlock layer are additive. Separate layers let the
         // kernel intersect the actual resolved objects, not just their names.
-        self.install(command);
+        self.install(command, None);
         if let Some(extra) = limits {
-            extra.install(command);
+            extra.install(command, None);
         }
         Ok(())
     }
 
-    fn install(&self, command: &mut Command) {
+    fn install(&self, command: &mut Command, pin: Option<crate::WorkerExecutable>) {
         let Enforcement::Landlock(fd) = &self.enforcement else {
             return;
         };
         let fd = Arc::clone(fd);
         // SAFETY: credentials already installed no_new_privs. Only the
         // restriction syscall and errno access run between fork and exec.
-        unsafe { command.pre_exec(move || restrict(fd.as_raw_fd())) };
+        unsafe {
+            command.pre_exec(move || {
+                // The spawn thread owns the command even if the waiter disappears.
+                let _keep_alive = &pin;
+                restrict(fd.as_raw_fd())
+            })
+        };
     }
 }
 

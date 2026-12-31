@@ -649,11 +649,20 @@ impl Meta for MockBridgeGuest {
                         use pplx_space_spaced_guest_protocol::proto::operations::{
                             ConfinementAck, ConfinementLevel,
                         };
+                        let maximum = request
+                            .get_ref()
+                            .config
+                            .as_ref()
+                            .and_then(|config| config.maximum_confinement.as_ref());
                         ConfinementAck {
-                            profile_digest: profile.profile_digest(None).unwrap(),
+                            profile_digest: profile.profile_digest(maximum).unwrap(),
                             generation: request.get_ref().generation,
                             service_generation: "mock-gen".into(),
-                            level: ConfinementLevel::RpcOnly as i32,
+                            level: if maximum.is_some() {
+                                ConfinementLevel::Landlock
+                            } else {
+                                ConfinementLevel::RpcOnly
+                            } as i32,
                         }
                     }),
                 applied_generation: request.into_inner().generation,

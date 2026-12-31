@@ -146,18 +146,23 @@ impl Default for StartAdmissionBound {
     }
 }
 
+enum ProcessTimeout {
+    Relative(pplx_space_guest_process::ReadyTimeout),
+    #[cfg(target_os = "linux")]
+    Withdraw(Instant),
+}
+
 /// A published process, owned by the start's tracked task until its exit is
 /// recorded. The registry's reaper ends its record's retention.
 struct ProcessSupervision {
     child: OwnedChild,
     output_tasks: VecDeque<ProcessOutputTask>,
-    timeout: Option<pplx_space_guest_process::ReadyTimeout>,
+    timeout: Option<ProcessTimeout>,
     shutdown: tokio_util::sync::CancellationToken,
     record: Arc<ProcessRecord>,
     process_id: ProcessId,
     pid: u32,
     registry: ProcessRegistry,
-    retained_tasks: tokio_util::task::TaskTracker,
     closed: CancellationToken,
 }
 
@@ -172,7 +177,6 @@ impl ProcessSupervision {
             process_id,
             pid,
             registry,
-            retained_tasks,
             closed,
         } = self;
         let completion = async {
@@ -193,7 +197,11 @@ impl ProcessSupervision {
         };
         let deadline = async {
             match timeout {
-                Some(timeout) => tokio::time::sleep(timeout.as_duration()).await,
+                Some(ProcessTimeout::Relative(timeout)) => {
+                    tokio::time::sleep(timeout.as_duration()).await
+                }
+                #[cfg(target_os = "linux")]
+                Some(ProcessTimeout::Withdraw(at)) => tokio::time::sleep_until(at.into()).await,
                 None => std::future::pending::<()>().await,
             }
         };
@@ -203,6 +211,12 @@ impl ProcessSupervision {
             _ = shutdown.cancelled() => Err(ProcessExitOutcome::Signaled(libc::SIGKILL)),
             _ = deadline => Err(ProcessExitOutcome::TimedOut(libc::SIGKILL)),
         };
+        #[cfg(target_os = "linux")]
+        if let Some(tree) = &record.tree
+            && let Err(error) = tree.drain()
+        {
+            tracing::warn!(%error, pid, "dispatch tree withdrawal not confirmed");
+        }
         let outcome = match waited {
             Ok(Ok(None)) => {
                 let drained = tokio::select! {
@@ -250,6 +264,10 @@ impl ProcessSupervision {
         // pidfd only reports ESRCH, and the record limit bounds it.
         record.journal.complete(exit);
         record.input.release();
+        // Journal eviction cannot own cgroup cleanup. Keep supervision
+        // until the last descendant leaves, even after publishing exit.
+        #[cfg(target_os = "linux")]
+        drain_dispatch_tree(record.tree.as_ref(), &shutdown).await;
         // Release supervisor ownership. Eviction can free this record's
         // permit once any in-flight stdin/control handlers also release it.
         drop(record);
@@ -264,7 +282,7 @@ impl ProcessSupervision {
         // ~48 MiB at 450 starts/s with a 60 s retention, though at most 128
         // records exist.
         drop(process_id);
-        registry.ensure_reaper(closed, &retained_tasks);
+        registry.ensure_reaper(closed);
     }
 }
 
@@ -279,7 +297,7 @@ struct ProcessLaunch {
     stdin_enabled: bool,
     /// What `list` reports; the pid is filled in once the child exists.
     info: ProcessInfo,
-    timeout: Option<pplx_space_guest_process::ReadyTimeout>,
+    timeout: Option<ProcessTimeout>,
     process_id: ProcessId,
     spawn_thread: SpawnThread,
     claim: ProcessIdClaim,
@@ -576,9 +594,13 @@ impl ProcessLaunch {
                 // Cleanup outlives the request and retains admission until
                 // the spawn thread has reaped the child. A slow or refused
                 // kill must not allow unbounded unreaped failed starts.
+                #[cfg(target_os = "linux")]
+                let shutdown = inner.shutdown.clone();
                 inner.process_tasks.spawn(async move {
-                    let _process_reservation = process_reservation;
                     let _ = reaped.await;
+                    #[cfg(target_os = "linux")]
+                    drain_dispatch_tree(process_reservation.tree.as_ref(), &shutdown).await;
+                    drop(process_reservation);
                 });
                 return Err(Status::internal(format!(
                     "failed to take over the spawned process: {error}"
@@ -629,14 +651,14 @@ impl ProcessLaunch {
         {
             Ok(sources) => sources,
             Err(error) => {
-                terminate_and_reap_failed_start(child, process_reservation, &inner.process_tasks);
+                terminate_and_reap_failed_start(child, process_reservation, &inner);
                 return Err(map_io_error(error));
             }
         };
         let started = match process_started_event(&process_id, Some(pid)) {
             Ok(started) => started,
             Err(status) => {
-                terminate_and_reap_failed_start(child, process_reservation, &inner.process_tasks);
+                terminate_and_reap_failed_start(child, process_reservation, &inner);
                 return Err(status);
             }
         };
@@ -694,7 +716,6 @@ impl ProcessLaunch {
             timeout,
             shutdown: inner.shutdown.clone(),
             closed: inner.lifecycle.closed(),
-            retained_tasks: inner.process_tasks.clone(),
             record: Arc::clone(&record),
             process_id,
             pid,
@@ -741,10 +762,11 @@ impl ExecutionService {
         account: &GuestAccount,
         cwd: &std::path::Path,
         progress: &SpawnProgress,
+        placement: Option<&ExecutionCgroups>,
     ) -> Result<(), Status> {
         // Pre-exec hooks run in order. Placement and resetting the daemon's
         // protected OOM score both need privilege before the credential drop.
-        if let Some(cgroups) = &self.inner.guest_cgroups {
+        if let Some(cgroups) = placement {
             cgroups.place_spawned_workload(command);
         }
         reset_workload_oom_score(command);
@@ -848,6 +870,8 @@ pub(super) struct ProcessRegistry {
     /// Whether the retention reaper is running. It runs only while a
     /// completed record is retained, so an idle daemon has no timer.
     reaper_running: Arc<std::sync::atomic::AtomicBool>,
+    // Journal retention must drain at shutdown but holds no workload rights.
+    pub(super) retention: tokio_util::task::TaskTracker,
     /// Wakes a running reaper to look again: a newly completed record's
     /// output can be due before the deadline it is sleeping until.
     reaper_wake: Arc<Notify>,
@@ -939,17 +963,45 @@ impl Drop for ProcessIdClaim {
 
 type LaunchScope = Option<[u8; 32]>;
 
+#[cfg(target_os = "linux")]
+struct DispatchClaim {
+    digest: [u8; 32],
+    end: SystemTime,
+    // None: closed before handoff. Otherwise only cgroup removal proves drainage.
+    removed: Option<Arc<std::sync::Mutex<bool>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl DispatchClaim {
+    fn drained(&self) -> bool {
+        self.removed
+            .as_ref()
+            .is_none_or(|removed| removed.try_lock().is_ok_and(|done| *done))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct StartGate {
-    // A start can outlive its caller and its journal. Never evict a spent
-    // operation to admit another one in the same daemon.
+    // A handoff can outlive its caller and process journal.
     #[cfg(target_os = "linux")]
-    spent: HashMap<[u8; 16], ([u8; 32], bool)>,
+    spent: HashMap<[u8; 16], DispatchClaim>,
+    #[cfg(target_os = "linux")]
+    replay_floor: Option<SystemTime>,
 }
 
 #[cfg(target_os = "linux")]
 impl StartGate {
-    fn deadline(dispatch: &ProcessDispatch) -> Result<(SystemTime, Instant), Status> {
+    fn reclaim(&mut self, now: SystemTime) {
+        // Reclamation must remain irreversible if the wall clock moves back.
+        let floor = self.replay_floor.map_or(now, |prior| prior.max(now));
+        self.replay_floor = Some(floor);
+        self.spent
+            .retain(|_, claim| claim.end > floor || !claim.drained());
+    }
+
+    fn deadline(
+        dispatch: &ProcessDispatch,
+    ) -> Result<((SystemTime, Instant), ProcessTimeout), Status> {
         let start = dispatch
             .start_by
             .and_then(|t| SystemTime::try_from(t).ok())
@@ -974,48 +1026,77 @@ impl StartGate {
             .ok()
             .and_then(|remaining| now.checked_add(remaining))
             .ok_or_else(|| Status::deadline_exceeded("dispatch deadline elapsed"))?;
-        Ok((start, monotonic))
+        let withdraw = monotonic
+            .checked_add(
+                end.duration_since(start)
+                    .map_err(|_| Status::invalid_argument("invalid withdrawal time"))?,
+            )
+            .ok_or_else(|| Status::invalid_argument("withdrawal time overflow"))?;
+        Ok(((start, monotonic), ProcessTimeout::Withdraw(withdraw)))
     }
 
     fn settle(
         &mut self,
         dispatch: &ProcessDispatch,
-        start: bool,
+        removed: Option<Arc<std::sync::Mutex<bool>>>,
     ) -> Result<DispatchClosure, Status> {
         use prost::Message;
         use sha2::{Digest, Sha256};
         let operation = <[u8; 16]>::try_from(dispatch.operation_id.as_slice())
             .map_err(|_| Status::invalid_argument("invalid operation id"))?;
-        let digest: [u8; 32] = Sha256::digest(dispatch.encode_to_vec()).into();
-        let admitted = match self.spent.get(&operation) {
-            Some((prior, _)) if *prior != digest => {
+        let end = dispatch
+            .withdraw_by
+            .and_then(|t| SystemTime::try_from(t).ok())
+            .ok_or_else(|| Status::invalid_argument("missing withdrawal deadline"))?;
+        if self.spent.len() >= EVICTED_PROCESS_ID_LIMIT {
+            self.reclaim(SystemTime::now());
+        }
+        if removed.is_some() && self.replay_floor.is_some_and(|floor| end <= floor) {
+            return Err(Status::deadline_exceeded("dispatch replay window closed"));
+        }
+        // Inspection never returns the one-use send deadline.
+        let mut identity = dispatch.clone();
+        identity.start_by = None;
+        let digest: [u8; 32] = Sha256::digest(identity.encode_to_vec()).into();
+        let tree_drained = match self.spent.get(&operation) {
+            Some(prior) if prior.digest != digest => {
                 return Err(Status::failed_precondition("dispatch binding changed"));
             }
-            Some(_) if start => {
+            Some(_) if removed.is_some() => {
                 return Err(Status::failed_precondition(
                     "dispatch already consumed or closed",
                 ));
             }
-            Some((_, admitted)) => *admitted,
+            Some(claim) => claim.drained(),
+            None if self.replay_floor.is_some_and(|floor| end <= floor) => true,
             None => {
                 if self.spent.len() >= EVICTED_PROCESS_ID_LIMIT {
                     return Err(Status::resource_exhausted(
                         "dispatch replay capacity exhausted",
                     ));
                 }
-                self.spent.insert(operation, (digest, start));
-                start
+                let closed = removed.is_none();
+                self.spent.insert(
+                    operation,
+                    DispatchClaim {
+                        digest,
+                        end,
+                        removed,
+                    },
+                );
+                closed
             }
         };
-        // A closed gate proves absence only if no handoff ever began.
         Ok(DispatchClosure {
             admission_closed: true,
-            tree_drained: !admitted,
+            tree_drained,
         })
     }
 }
 
 struct ProcessRecord {
+    #[cfg(target_os = "linux")]
+    tree: Option<crate::placement::DispatchTree>,
     dispatch_id: Option<[u8; 16]>,
     scope: LaunchScope,
     // Start keys can outlive registry eviction and reuse of a caller's ID.
@@ -1047,6 +1128,8 @@ impl ProcessRecord {
             instance: Arc::new(()),
             scope: reservation.scope,
             dispatch_id: reservation.dispatch_id,
+            #[cfg(target_os = "linux")]
+            tree: reservation.tree,
             _record_slot: reservation.record_slot,
             started,
             info,
@@ -1118,6 +1201,7 @@ impl ProcessRegistry {
             record_slots: Arc::new(Semaphore::new(PROCESS_RECORD_LIMIT)),
             shared_output_slots: Arc::new(Semaphore::new(output_budget.shared)),
             reaper_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            retention: tokio_util::task::TaskTracker::new(),
             reaper_wake: Arc::new(Notify::new()),
             output_budget,
         }
@@ -1125,6 +1209,8 @@ impl ProcessRegistry {
 }
 
 struct ProcessRecordReservation {
+    #[cfg(target_os = "linux")]
+    tree: Option<crate::placement::DispatchTree>,
     dispatch_id: Option<[u8; 16]>,
     scope: LaunchScope,
     record_slot: OwnedSemaphorePermit,
@@ -2053,6 +2139,8 @@ impl ProcessRegistry {
             match self.record_slots.clone().try_acquire_owned() {
                 Ok(record_slot) => {
                     return Ok(ProcessRecordReservation {
+                        #[cfg(target_os = "linux")]
+                        tree: None,
                         dispatch_id: None,
                         scope,
                         record_slot,
@@ -2173,11 +2261,7 @@ impl ProcessRegistry {
     /// it sleeps until the earliest record expires and exits when no completed
     /// record is retained; the next process to complete starts it again, or
     /// wakes it to recompute that deadline.
-    fn ensure_reaper(
-        &self,
-        shutdown: tokio_util::sync::CancellationToken,
-        tasks: &tokio_util::task::TaskTracker,
-    ) {
+    fn ensure_reaper(&self, shutdown: tokio_util::sync::CancellationToken) {
         use std::sync::atomic::Ordering;
         if self.reaper_running.swap(true, Ordering::AcqRel) {
             // The permit is kept if the reaper is between sleeps, so it looks
@@ -2186,7 +2270,7 @@ impl ProcessRegistry {
             return;
         }
         let registry = self.clone();
-        drop(tasks.spawn(async move {
+        drop(self.retention.spawn(async move {
             loop {
                 registry.remove_expired();
                 let Some(next) = registry.next_expiry() else {
@@ -2665,19 +2749,37 @@ fn kill_spawned_child(child: &mut std::process::Child) {
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn drain_dispatch_tree(
+    tree: Option<&crate::placement::DispatchTree>,
+    shutdown: &CancellationToken,
+) {
+    let Some(tree) = tree else { return };
+    while !matches!(tree.drain(), Ok(true)) {
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
 fn terminate_and_reap_failed_start(
     mut child: OwnedChild,
     process_reservation: ProcessRecordReservation,
-    tasks: &tokio_util::task::TaskTracker,
+    inner: &crate::execution::ExecutionServiceInner,
 ) {
     child.kill();
     // Cleanup outlives the request and retains admission until reaping finishes.
     // A slow or failed kill must not allow unbounded unreaped failed starts.
-    tasks.spawn(async move {
-        let _process_reservation = process_reservation;
+    #[cfg(target_os = "linux")]
+    let shutdown = inner.shutdown.clone();
+    inner.process_tasks.spawn(async move {
         if let Err(error) = child.wait().await {
             tracing::warn!(%error, pid = child.id(), "failed to reap child after start failure");
         }
+        #[cfg(target_os = "linux")]
+        drain_dispatch_tree(process_reservation.tree.as_ref(), &shutdown).await;
+        drop(process_reservation);
     });
 }
 
@@ -2740,17 +2842,30 @@ impl Process for ExecutionService {
         {
             let dispatch = request.into_inner();
             if self
-                .confinement_ack()
+                .confinement_ack()?
                 .is_none_or(|ack| ack.service_generation != dispatch.daemon_id)
             {
                 return Err(Status::failed_precondition("dispatch daemon mismatch"));
             }
-            self.inner
+            let mut closure = self
+                .inner
                 .start_gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .settle(&dispatch, false)
-                .map(Response::new)
+                .settle(&dispatch, None)?;
+            if !closure.tree_drained {
+                let id = ProcessId::parse(&dispatch.process_id).map_err(invalid_argument_status)?;
+                if let Some(record) = self.inner.processes.get_record(&id)
+                    && record
+                        .dispatch_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_slice() == dispatch.dispatch_id)
+                    && let Some(tree) = &record.tree
+                {
+                    closure.tree_drained = tree.drain().map_err(map_io_error)?;
+                }
+            }
+            Ok(Response::new(closure))
         }
     }
     type StartStream =
@@ -2773,9 +2888,13 @@ impl Process for ExecutionService {
         #[cfg(target_os = "linux")]
         let dispatch = request.get_ref().dispatch()?.cloned();
         #[cfg(target_os = "linux")]
-        let deadline = dispatch.as_ref().map(StartGate::deadline).transpose()?;
+        let (deadline, withdrawal) = dispatch
+            .as_ref()
+            .map(StartGate::deadline)
+            .transpose()?
+            .unzip();
         #[cfg(not(target_os = "linux"))]
-        let deadline = None;
+        let (deadline, withdrawal) = (None, None);
         #[cfg(target_os = "linux")]
         let limits = self.launch_limits(&mut request)?;
         #[cfg(not(target_os = "linux"))]
@@ -2881,7 +3000,8 @@ impl Process for ExecutionService {
             .map(|cwd| guest_path::normalize_for_account(cwd, &account))
             .transpose()?;
         let listed_cwd = cwd.as_ref().map(|cwd| cwd.expose().to_string());
-        let timeout = validate_optional_timeout(request.timeout)?;
+        let timeout = withdrawal
+            .or(validate_optional_timeout(request.timeout)?.map(ProcessTimeout::Relative));
         let background = request.background;
         let stdin_enabled = request.stdin;
         let pty_config = request.pty;
@@ -2894,9 +3014,24 @@ impl Process for ExecutionService {
         let Some((program, args)) = argv.split_first() else {
             return Err(Status::invalid_argument("command argv must not be empty"));
         };
+        #[cfg(target_os = "linux")]
+        let mut command = match &limits {
+            Some(crate::confinement::LaunchPolicy::Selected(_, pin)) => {
+                use std::os::unix::process::CommandExt;
+                let mut command = Command::new(pin.path());
+                command.as_std_mut().arg0(program);
+                command
+            }
+            _ => Command::new(program),
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut command = Command::new(program);
         command.args(args);
-        account.login_environment(&mut command, account.shell());
+        if deadline.is_some() {
+            command.env_clear();
+        } else {
+            account.login_environment(&mut command, account.shell());
+        }
         let uses_pty = pty_config.is_some();
         if uses_pty {
             command.envs(PTY_DEFAULT_ENV);
@@ -2912,7 +3047,27 @@ impl Process for ExecutionService {
             .map(|cwd| std::path::Path::new(cwd.expose()))
             .unwrap_or(account.home());
         let spawn_progress = SpawnProgress::new().map_err(map_io_error)?;
-        self.prepare_workload(&mut command, &account, working_dir, &spawn_progress)?;
+        let placement = self.inner.guest_cgroups.as_deref();
+        #[cfg(target_os = "linux")]
+        let (tree, leaf) = match (&dispatch, placement) {
+            (Some(binding), Some(parent)) => {
+                let id = uuid::Uuid::from_slice(&binding.dispatch_id)
+                    .map_err(|_| Status::invalid_argument("invalid dispatch id"))?;
+                let (tree, placement) =
+                    crate::placement::DispatchTree::create(parent, id).map_err(map_io_error)?;
+                (Some(tree), Some(placement))
+            }
+            _ => (None, None),
+        };
+        #[cfg(target_os = "linux")]
+        let placement = leaf.as_ref().or(placement);
+        self.prepare_workload(
+            &mut command,
+            &account,
+            working_dir,
+            &spawn_progress,
+            placement,
+        )?;
         let mut prepared_pty = pty_config
             .map(|pty_config| prepare_pty(pty_config.size))
             .transpose()?;
@@ -2971,7 +3126,7 @@ impl Process for ExecutionService {
             match limits {
                 Some(policy) => {
                     policy
-                        .configure(self, &_start_admission, rules, &mut command)
+                        .configure(self, &_start_admission, &rules, &mut command)
                         .await?
                 }
                 None => rules.configure(&mut command, None)?,
@@ -3037,7 +3192,10 @@ impl Process for ExecutionService {
                         .try_into()
                         .map_err(|_| Status::invalid_argument("invalid dispatch id"))?,
                 );
-                gate.settle(binding, true)?;
+                let tree =
+                    tree.ok_or_else(|| Status::failed_precondition("missing dispatch tree"))?;
+                gate.settle(binding, Some(tree.removed.clone()))?;
+                slot.tree = Some(tree);
             }
             (gate, slot)
         };
@@ -3161,6 +3319,13 @@ impl Process for ExecutionService {
         &self,
         request: Request<ListProcessesRequest>,
     ) -> Result<Response<Self::ListProcessesStream>, Status> {
+        #[cfg(target_os = "linux")]
+        let _operation = if request.get_ref().process_id.is_some() {
+            self.admit_drain()?
+        } else {
+            self.inner.lifecycle.admit()?
+        };
+        #[cfg(not(target_os = "linux"))]
         let _operation = self.inner.lifecycle.admit()?;
         crate::payload::check_message(
             request.get_ref(),
@@ -3196,6 +3361,13 @@ impl Process for ExecutionService {
         &self,
         request: Request<SendSignalRequest>,
     ) -> Result<Response<SendSignalResponse>, Status> {
+        #[cfg(target_os = "linux")]
+        let _operation = if request.get_ref().signal == libc::SIGKILL {
+            self.admit_drain()?
+        } else {
+            self.inner.lifecycle.admit()?
+        };
+        #[cfg(not(target_os = "linux"))]
         let _operation = self.inner.lifecycle.admit()?;
         crate::payload::check_message(
             request.get_ref(),

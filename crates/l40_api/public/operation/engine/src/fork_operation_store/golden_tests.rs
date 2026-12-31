@@ -56,6 +56,7 @@ async fn capture_leader_lock_keeps_its_key() -> TestResult {
             volume_encryption: false,
             egress_profiles: Default::default(),
             added_egress_profiles: Default::default(),
+            uncomposed_policy: false,
             template: "seed:latest".parse()?,
             source_template_id: Some("seed".to_string()),
             runtime: None,

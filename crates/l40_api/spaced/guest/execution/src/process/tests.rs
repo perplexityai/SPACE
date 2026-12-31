@@ -4,6 +4,42 @@ use pplx_space_guest_process::GuestUserName;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::StartRequest;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_server::Process;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn replay_reclamation_keeps_handoffs_and_survives_clock_regression() {
+    let mut gate = StartGate::default();
+    let now = SystemTime::now();
+    let binding = |id: u8, seconds| ProcessDispatch {
+        operation_id: vec![id; 16],
+        withdraw_by: Some((now + Duration::from_secs(seconds)).into()),
+        ..Default::default()
+    };
+    let closed = binding(1, 5);
+    let busy = binding(2, 5);
+    let live = binding(3, 20);
+    let removed = Arc::new(std::sync::Mutex::new(false));
+    gate.settle(&closed, None).unwrap();
+    gate.settle(&busy, Some(removed.clone())).unwrap();
+    gate.settle(&live, None).unwrap();
+    gate.reclaim(now + Duration::from_secs(10));
+    gate.reclaim(now);
+    assert_eq!(gate.spent.len(), 2);
+    assert_eq!(
+        gate.settle(&closed, Some(Default::default()))
+            .unwrap_err()
+            .code(),
+        tonic::Code::DeadlineExceeded
+    );
+    assert!(gate.settle(&closed, None).unwrap().tree_drained);
+    assert!(!gate.settle(&busy, None).unwrap().tree_drained);
+    *removed.lock().unwrap() = true;
+    drop(removed);
+    assert!(gate.settle(&busy, None).unwrap().tree_drained);
+    gate.settle(&live, Some(Default::default())).unwrap_err();
+    gate.settle(&binding(4, 30), Some(Default::default()))
+        .unwrap();
+}
+
 #[tokio::test]
 async fn elapsed_monotonic_start_deadline_blocks_exec_even_if_wall_time_allows_it() {
     let mut command = Command::new("/bin/true");
@@ -535,6 +571,7 @@ async fn pending_process_stream_stops_when_receiver_closes() {
 
 #[tokio::test]
 async fn failed_start_retains_admission_until_the_child_is_reaped() {
+    let service = cancellation_service();
     for already_exited in [false, true] {
         let registry = ProcessRegistry::default();
         let reservation = registry.reserve(None).expect("process admission");
@@ -563,7 +600,7 @@ async fn failed_start_retains_admission_until_the_child_is_reaped() {
         terminate_and_reap_failed_start(
             OwnedChild::new(child, exit_observer),
             reservation,
-            &tokio_util::task::TaskTracker::new(),
+            &service.inner,
         );
         assert_eq!(
             registry.record_slots.available_permits(),
@@ -2162,7 +2199,8 @@ async fn an_exited_process_task_does_not_wait_out_its_record_retention() {
         event.expect("process stream remains successful");
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while service.inner.process_tasks.len() != 1
+        while !service.inner.process_tasks.is_empty()
+            || service.inner.processes.retention.len() != 1
             || !service
                 .inner
                 .processes

@@ -182,6 +182,34 @@ impl SandboxController {
             )?
             .ok_or_else(|| ControllerError::not_found("sandbox not found"))?;
 
+        if let Some(profile) = &patch.confinement
+            && !matches!(
+                std::env::var("SPACE_POLICY_DISPATCH").as_deref(),
+                Ok("1" | "drain")
+            )
+            && existing
+                .sandbox_override
+                .as_ref()
+                .and_then(|c| c.confinement.as_ref())
+                != Some(profile)
+        {
+            return Err(ControllerError::precondition_failed(
+                "live confinement revisions require dispatch drain or enabled mode",
+            ));
+        }
+        if let Some(profile) = &patch.confinement
+            && !existing.sandbox_override.as_ref().is_some_and(|config| {
+                config.maximum_confinement.is_some()
+                    && config
+                        .confinement
+                        .as_ref()
+                        .is_some_and(|old| profile.narrows(old))
+            })
+        {
+            return Err(ControllerError::bad_request(
+                "only bounded confinement reductions are allowed",
+            ));
+        }
         if existing
             .sandbox_override
             .as_ref()
@@ -248,12 +276,94 @@ impl SandboxController {
         Ok(())
     }
 
+    pub async fn refresh_network_sources(
+        &self,
+        db: &Db,
+        cursor: &mut Option<SandboxId>,
+    ) -> Result<(), ControllerError> {
+        if !self.live_network_policy {
+            return Ok(());
+        }
+        let rows = sandbox_store::intent::policy_dependencies(
+            db,
+            *cursor,
+            &self.egress_profiles.revisions()?,
+            self.managed_by(),
+        )
+        .await
+        .map_err(|e| db_contention_error("read network policy dependencies", &e))?;
+        *cursor = rows.last().map(|row| row.id);
+        for row in rows {
+            let id = row.id;
+            if let Err(error) = self.refresh_network_source(db, row).await {
+                tracing::warn!(%id, %error, "network policy refresh deferred");
+            }
+        }
+        Ok(())
+    }
+
+    async fn refresh_network_source(
+        &self,
+        db: &Db,
+        row: sandbox_store::intent::PolicyDependency,
+    ) -> Result<(), ControllerError> {
+        let saved = row
+            .sources
+            .filter(|s| s.generation == row.network_policy_generation)
+            .ok_or_else(|| {
+                ControllerError::precondition_failed(
+                    "network policy requires a fresh owner binding",
+                )
+            })?
+            .0;
+        let names =
+            crate::egress_profiles::EgressProfileSelection::from_persisted(row.egress_profiles)
+                .map_err(|e| ControllerError::internal(e.to_string()))?;
+        let selected = self.egress_profiles.available(&names);
+        let Some(sandbox) = sandbox_store::direct::sandbox_listing::by_id(db, row.id)
+            .await
+            .map_err(|e| db_contention_error("read dependent sandbox", &e))?
+        else {
+            return Ok(());
+        };
+        let patch = match saved.tenant {
+            Some(policy) => SandboxNetworkPolicyPatch::Set { policy },
+            None if sandbox.template_network_policy.is_some() => {
+                SandboxNetworkPolicyPatch::InheritTemplateDefault
+            }
+            None => {
+                return Err(ControllerError::precondition_failed(
+                    "missing inherited template",
+                ));
+            }
+        };
+        let generation = u64::try_from(saved.generation)
+            .map_err(|_| ControllerError::internal("invalid policy generation"))?;
+        self.apply_network_policy(db, &sandbox, patch, Some(generation), &selected)
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_network_policy(
         &self,
         db: &Db,
         sandbox: &Sandbox,
         patch: SandboxNetworkPolicyPatch,
         expected_generation: Option<u64>,
+    ) -> Result<u64, ControllerError> {
+        let profiles = crate::egress_profiles::load(db, sandbox.id).await?;
+        let selected = self.egress_profiles.resolve(&profiles)?;
+        self.apply_network_policy(db, sandbox, patch, expected_generation, &selected)
+            .await
+    }
+
+    async fn apply_network_policy(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        patch: SandboxNetworkPolicyPatch,
+        expected_generation: Option<u64>,
+        selected: &crate::egress_profiles::EgressProfiles,
     ) -> Result<u64, ControllerError> {
         let policy_override = match patch {
             SandboxNetworkPolicyPatch::Set { policy } => Some(policy),
@@ -264,9 +374,13 @@ impl SandboxController {
         } else {
             "inherit_template_default"
         };
-        let profiles = crate::egress_profiles::load(db, sandbox.id).await?;
+        let sources = crate::egress_profiles::sources(
+            policy_override.as_ref(),
+            sandbox.template_network_policy_generation,
+            selected,
+        )?;
         let policy_override = crate::egress_profiles::compose_override(
-            &self.egress_profiles.resolve(&profiles)?,
+            selected,
             policy_override,
             sandbox.template_network_policy.as_ref(),
         )?;
@@ -317,7 +431,9 @@ impl SandboxController {
             &mut tx,
             sandbox.id,
             policy_override_json,
+            self.live_network_policy.then_some(&sources),
             expected_generation.map(|generation| generation as i64),
+            self.managed_by(),
         )
         .await
         .map_err(|err| {

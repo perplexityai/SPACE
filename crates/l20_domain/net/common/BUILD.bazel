@@ -44,6 +44,7 @@ space_rust_library(
     aliases = {
         "//crates/l10_foundation/domain/name:lib": "pplx_space_domain_name",
         "//crates/l10_foundation/ip/cidr:lib": "pplx_space_ip_cidr",
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
     },
     compile_data = ["//shim/testdata:srcs"],
     crate_features = [
@@ -58,6 +59,7 @@ space_rust_library(
         ":build_script",  # keep
         "//crates/l10_foundation/domain/name:lib",
         "//crates/l10_foundation/ip/cidr:lib",
+        "//crates/l10_foundation/policy/decision:lib",
         "@crates//:hex-0.4.3",
         "@crates//:http-1.5.0",
         "@crates//:prost-0.14.4",  # keep
@@ -89,6 +91,7 @@ space_rust_test(
     aliases = {
         "//crates/l10_foundation/domain/name:lib": "pplx_space_domain_name",
         "//crates/l10_foundation/ip/cidr:lib": "pplx_space_ip_cidr",
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
     },
     compile_data = ["//shim/testdata:srcs"],
     crate_features = [
@@ -107,6 +110,7 @@ space_rust_test(
         ":build_script",  # keep
         "//crates/l10_foundation/domain/name:lib",
         "//crates/l10_foundation/ip/cidr:lib",
+        "//crates/l10_foundation/policy/decision:lib",
         "@crates//:hex-0.4.3",
         "@crates//:http-1.5.0",
         "@crates//:prost-0.14.4",  # keep

@@ -110,8 +110,11 @@ impl ExecutionService {
         env: &[(String, String)],
     ) -> Result<AttachedCommand, Status> {
         crate::execution::require_running(&self.inner.shutdown)?;
+        let operation = self.inner.lifecycle.admit()?;
         #[cfg(target_os = "linux")]
-        if let Some(rules) = self.active_rules()? {
+        let rules = self.active_rules()?;
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = &rules {
             rules.require_user(&user)?;
         }
         let account = tokio::task::spawn_blocking(move || GuestAccount::resolve(user))
@@ -161,9 +164,15 @@ impl ExecutionService {
         };
         let progress = SpawnProgress::new()
             .map_err(|error| Status::internal(format!("preparing process start: {error}")))?;
-        self.prepare_workload(&mut command, &account, working_dir, &progress)?;
+        self.prepare_workload(
+            &mut command,
+            &account,
+            working_dir,
+            &progress,
+            self.inner.guest_cgroups.as_deref(),
+        )?;
         #[cfg(target_os = "linux")]
-        if let Some(rules) = self.active_rules()? {
+        if let Some(rules) = rules {
             // Attached helpers (including SFTP) have a separate entry point,
             // not the confined filesystem worker protocol.
             if executable.is_some() {
@@ -177,7 +186,7 @@ impl ExecutionService {
             command,
             admission: AttachedSpawn {
                 _executable: executable,
-                _operation: self.inner.lifecycle.admit()?,
+                _operation: operation,
                 _permit: self
                     .inner
                     .start_admission

@@ -461,7 +461,7 @@ impl BridgeGuestMeta for SpacedGuestService {
         Ok(Response::new(ConfigureGuestResponse {
             #[cfg(target_os = "linux")]
             confinement: if installing {
-                self.inner.execution.confinement_ack()
+                self.inner.execution.confinement_ack()?
             } else {
                 None
             },

@@ -500,13 +500,32 @@ impl ForkSandboxOperationExecutor {
             Some(additions) => source_egress_profiles.extend_with(additions),
             None => (source_egress_profiles, Default::default()),
         };
-        let (network_policy, added_egress_profiles) = resolve_target_network_policy_and_profiles(
-            payload.requested_network_policy(),
-            source.network_policy,
-            &egress_profiles,
-            added_egress_profiles,
-        );
+        let binding = if self.controller.live_network_policy
+            && payload.requested_network_policy().is_none()
+        {
+            pplx_space_sandbox_store::intent::fork_sources(
+                self.store.db(),
+                source.id,
+                source.network_policy_generation,
+                self.controller.managed_by(),
+            )
+            .await
+            .map_err(ForkExecutionError::retry_error)?
+        } else {
+            None
+        };
+        let uncomposed_policy = binding.is_some() || payload.requested_network_policy().is_some();
+        let (network_policy, added_egress_profiles) = match binding {
+            Some(saved) => (saved.tenant, egress_profiles.clone()),
+            None => resolve_target_network_policy_and_profiles(
+                payload.requested_network_policy(),
+                source.network_policy,
+                &egress_profiles,
+                added_egress_profiles,
+            ),
+        };
         let target_config = ForkTargetConfig {
+            uncomposed_policy,
             volume_encryption: source.volume_encryption,
             egress_profiles,
             added_egress_profiles,
@@ -1059,7 +1078,8 @@ impl ForkSandboxOperationExecutor {
                         RestoreForkDiskAsNewContext {
                             activating_client: payload.activating_client(),
                             volume_encryption: config.volume_encryption,
-                            added_egress_profiles: &config.added_egress_profiles,
+                            added_egress_profiles: (!config.uncomposed_policy)
+                                .then_some(&config.added_egress_profiles),
                             sandbox_id: target_id,
                             federated,
                             operation_id: operation.id,

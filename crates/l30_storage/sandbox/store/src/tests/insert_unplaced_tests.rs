@@ -324,6 +324,7 @@ async fn insert_pooled_records_the_adopting_client_and_tenant() -> TestResult {
         &inputs.create(id, &egress_profiles),
         None,
         pplx_space_tenant::Tenant::Named(tenant),
+        None,
     )
     .await?;
     tx.commit().await?;
@@ -336,5 +337,94 @@ async fn insert_pooled_records_the_adopting_client_and_tenant() -> TestResult {
     .await?;
     assert_eq!(recorded.as_deref(), Some("client-4"));
     assert_eq!(tenant_id, Some(tenant.as_uuid()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_sources_fence_stale_refresh_even_when_projection_is_unchanged() -> TestResult {
+    use crate::intent::{NetworkSources, set_network_policy_override};
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let inputs = Inputs::new(4)?;
+    let id = SandboxId::new();
+    let mut sources = NetworkSources {
+        tenant: None,
+        template_revision: Some(7),
+        profile_revisions: [("selected".into(), "v1".into())].into(),
+        generation: 1,
+    };
+    crate::create::insert_unplaced_at(
+        &db.pool,
+        &inputs.create(id, &inputs.egress_profiles()),
+        pplx_space_tenant::Tenant::Unset,
+        false,
+        None,
+        0,
+        Some(&sources),
+    )
+    .await?;
+    let projection = Some(inputs.network_policy_override_json.clone());
+    for (replacement, expected, result) in [
+        (false, 1, Some(1)),
+        (true, 1, Some(2)),
+        (false, 1, None),
+        (true, 2, Some(2)),
+    ] {
+        sources.tenant = replacement.then(Default::default);
+        sources.template_revision = (!replacement).then_some(7);
+        assert_eq!(
+            set_network_policy_override(
+                &db.pool,
+                id,
+                projection.clone(),
+                Some(&sources),
+                Some(expected),
+                inputs.managed_by
+            )
+            .await?,
+            result
+        );
+    }
+    let (sqlx::types::Json(saved),): (sqlx::types::Json<NetworkSources>,) = sqlx::query_as(sql!(
+        "SELECT network_policy_sources FROM sandboxes WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(saved.generation, 2);
+    assert!(saved.tenant.is_some());
+    assert_eq!(saved.template_revision, None);
+    use crate::intent::{fork_sources, policy_dependencies};
+    fork_sources(&db.pool, id, 1, "k8s").await.unwrap_err();
+    assert!(fork_sources(&db.pool, id, 2, "k8s").await?.is_some());
+    let other = Inputs::new(5)?;
+    let direct = SandboxId::new();
+    crate::create::insert_unplaced_at(
+        &db.pool,
+        &other.create(direct, &other.egress_profiles()),
+        pplx_space_tenant::Tenant::Unset,
+        false,
+        None,
+        0,
+        Some(&sources),
+    )
+    .await?;
+    let revisions = [("profile-a".to_owned(), "changed".to_owned())].into();
+    for (owner, expected) in [("k8s", id), ("space", direct)] {
+        let rows = policy_dependencies(&db.pool, None, &revisions, owner).await?;
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [expected]);
+    }
+    assert_eq!(
+        set_network_policy_override(&db.pool, id, projection.clone(), None, Some(2), "space")
+            .await?,
+        None
+    );
+    // Disabling provenance invalidates even a byte-identical owner write.
+    assert_eq!(
+        set_network_policy_override(&db.pool, id, projection, None, Some(2), "k8s").await?,
+        Some(3)
+    );
+    assert!(fork_sources(&db.pool, id, 3, "k8s").await?.is_none());
     Ok(())
 }

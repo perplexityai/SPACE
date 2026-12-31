@@ -313,10 +313,18 @@ dependencies = [
  "pplx-space-common-proto-build",
  "pplx-space-domain-name",
  "pplx-space-ip-cidr",
+ "pplx-space-policy-decision",
  "prost",
  "thiserror",
  "tonic-prost-build",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-policy-decision"
+version = "0.8.4"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

@@ -1,54 +1,56 @@
 use super::*;
 use crate::{AttachedProgram, ExecutionServiceConfig, WorkerExecutable};
 use futures_util::StreamExt;
-use nix::sys::signal::{Signal, kill, raise};
-use nix::unistd::Pid;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     ConnectProcessRequest, LaunchConfinement, ListProcessesRequest, ProcessDispatch, ReadRequest,
-    filesystem_server::Filesystem, process_event::Event, process_exit::Outcome,
+    filesystem_server::Filesystem, process_event::Event,
 };
 use tokio_util::sync::CancellationToken;
 
-#[test]
-#[ignore = "invoked only by the read-only launch fixture"]
-fn child() {
-    assert!(!nix::unistd::geteuid().is_root());
-    assert!(rustix::thread::no_new_privs().unwrap());
-    assert_eq!(
-        std::fs::read("/etc/passwd").unwrap_err().kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        std::process::Command::new("/bin/true")
-            .status()
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    raise(Signal::SIGSTOP).unwrap();
-}
-
-// Run the statically linked musl test binary as root in a read-only image.
-// The test binary itself is the trusted native artifact. No interpreter,
-// sandbox environment, shell, stdin, terminal or caller-supplied arguments.
+// Run in a private temporary directory with delegated cgroup v2. The report
+// tool is a separate read-only static executable, not a test-only launch path.
 #[tokio::test]
 #[ignore = "requires read-only static test binary, root and Landlock ABI 3"]
 async fn only_the_selected_child_gets_execute() {
-    let path = std::env::current_exe().unwrap();
+    let path = PathBuf::from(std::env::var_os("SPACE_TEST_REPORT_TOOL").unwrap());
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    let root = Path::new("/sys/fs/cgroup").join(cgroup.trim().strip_prefix("0::/").unwrap());
+    assert!(
+        root.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("space-report-")
+    );
+    let group = |name: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("cgroup.procs"))
+            .unwrap()
+    };
+    let groups = crate::ExecutionCgroups::new(group("workloads"), group("filesystem"));
+    let output = "/tmp/report-export";
+    std::fs::create_dir(output).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o777)).unwrap();
     assert!(
         rustix::fs::statvfs(&path)
             .unwrap()
             .f_flag
             .contains(rustix::fs::StatVfsMountFlags::RDONLY)
     );
-    let pin = WorkerExecutable::open(&path).unwrap();
+    let worker = path.with_file_name("worker");
+    let pin = WorkerExecutable::open(&worker).unwrap();
+    let alias = "/tmp/report-tool";
+    std::os::unix::fs::symlink(&path, alias).unwrap();
     let user = GuestUserName::parse("nobody").unwrap();
     let uid = nix::unistd::User::from_name("nobody")
         .unwrap()
         .unwrap()
         .uid
         .as_raw();
-    let service = ExecutionService::with_config(
+    let service = ExecutionService::with_cgroups(
         CancellationToken::new(),
         ExecutionServiceConfig {
             default_operation_user: user.clone(),
@@ -56,14 +58,19 @@ async fn only_the_selected_child_gets_execute() {
             confinement: ConfinementMode::HostManaged,
             ..Default::default()
         },
+        Some(Arc::new(groups)),
     )
     .unwrap();
+    let input = "/tmp/report-input";
+    std::fs::write(input, "input").unwrap();
     let normal = ConfinementProfile {
-        read_only: vec![path.display().to_string()],
+        read_only: vec![path.display().to_string(), input.into()],
+        execute: vec![worker.display().to_string()],
         ..Default::default()
     };
     let maximum = ConfinementProfile {
-        execute: vec![path.display().to_string()],
+        read_write: vec![output.into()],
+        execute: vec![worker.display().to_string(), alias.into()],
         ..normal.clone()
     };
     let install =
@@ -71,15 +78,77 @@ async fn only_the_selected_child_gets_execute() {
     install(maximum.clone(), normal.clone()).unwrap_err();
     assert_eq!(service.confinement_state(), ConfinementState::Pending);
     install(normal.clone(), maximum.clone()).unwrap();
+    {
+        let _publishing = service.managed_slot().unwrap().write().unwrap();
+        assert_eq!(
+            service.confinement_ack().unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
+    }
     install(normal.clone(), normal.clone()).unwrap_err();
     normal
         .verify_ack(
             Some(&maximum),
-            service.confinement_ack().as_ref(),
+            service.confinement_ack().unwrap().as_ref(),
             1,
             "fixture",
         )
         .unwrap();
+    let read = |path: &str| {
+        let fs = service.filesystem_service();
+        let path = path.to_owned();
+        async move {
+            let mut stream = fs
+                .read(Request::new(ReadRequest {
+                    path,
+                    ..Default::default()
+                }))
+                .await?
+                .into_inner();
+            while let Some(chunk) = stream.next().await {
+                chunk?;
+            }
+            Ok::<_, Status>(())
+        }
+    };
+    read(input).await.unwrap();
+    let workers = root.join("filesystem/cgroup.procs");
+    assert!(!std::fs::read_to_string(&workers).unwrap().is_empty());
+    let mut reduced = normal.clone();
+    reduced.read_only.pop();
+    let busy = service.admit_external_operation().unwrap();
+    assert_eq!(
+        service
+            .install_confinement(reduced.clone(), Some(maximum.clone()), 2, "fixture".into())
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
+    );
+    drop(busy);
+    service.admit_external_operation().unwrap_err();
+    drop(service.admit_drain().unwrap());
+    install(normal.clone(), maximum.clone()).unwrap_err();
+    service.admit_external_operation().unwrap_err();
+    let owner = service.clone();
+    let ceiling = maximum.clone();
+    tokio::task::spawn_blocking(move || {
+        owner.install_confinement(reduced, Some(ceiling), 2, "fixture".into())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(std::fs::read_to_string(&workers).unwrap().is_empty());
+    drop(service.admit_external_operation().unwrap());
+    // An alias change must not change which pinned artifact runs, even when
+    // the replacement is itself an ordinary executable.
+    std::fs::remove_file(alias).unwrap();
+    std::os::unix::fs::symlink(&worker, alias).unwrap();
+    install(normal.clone(), maximum.clone()).unwrap_err();
+    assert_eq!(
+        read(input).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    read(path.to_str().unwrap()).await.unwrap();
     let ordinary = |key: &'static str| {
         let service = &service;
         let path = path.display().to_string();
@@ -124,20 +193,12 @@ async fn only_the_selected_child_gets_execute() {
         }
     };
     ordinary("before").await;
-    let program = path.clone();
-    let active = service.managed_slot().unwrap().get().unwrap();
-    assert_eq!(
-        active
-            .rules
-            .policy
-            .matching_decision(Action::Execute, &path),
-        Ok(None)
-    );
-    let mut profile = Confinement::from(active.profile.clone());
-    profile.execute.push(program.clone());
-    let rules = profile
-        .compile_from(user.clone(), Source::Wire(&active.anchors))
-        .unwrap();
+    let digest = {
+        let active = service.managed_slot().unwrap().read().unwrap();
+        let tool = active.as_ref().unwrap().selected.as_ref().unwrap();
+        assert!(tool.rules.write(output).is_err());
+        tool.digest
+    };
     let now = std::time::SystemTime::now();
     let binding = ProcessDispatch {
         process_id: pplx_space_guest_process::ProcessId::new().to_string(),
@@ -145,39 +206,30 @@ async fn only_the_selected_child_gets_execute() {
         operation_id: vec![2; 16],
         activation_id: vec![3; 16],
         execution_generation: 1,
-        policy_revision: 1,
+        policy_revision: 2,
         daemon_id: "fixture".into(),
-        launch_digest: vec![4; 32],
+        launch_digest: digest.to_vec(),
         start_by: Some((now + std::time::Duration::from_secs(30)).into()),
         withdraw_by: Some((now + std::time::Duration::from_secs(60)).into()),
     };
     let launch = |binding: &ProcessDispatch| {
-        let mut request = Request::new(StartRequest {
+        Request::new(StartRequest {
             confinement: Some(LaunchConfinement {
-                expected: service.confinement_ack(),
+                expected: service.confinement_ack().unwrap(),
                 limits: None,
                 dispatch: Some(binding.clone()),
             }),
             ..Default::default()
-        });
-        request.extensions_mut().insert(VerifiedLaunch {
-            binding: binding.clone(),
-            rules: rules.clone(),
-            command: vec![
-                program.display().to_string(),
-                "--ignored".into(),
-                "--exact".into(),
-                "confinement::tests::child".into(),
-            ],
-        });
-        request
+        })
     };
     let mut mixed = launch(&binding);
     mixed.get_mut().command.push("/bin/true".into());
     assert!(
         matches!(service.start(mixed).await, Err(e) if e.code() == tonic::Code::InvalidArgument)
     );
-    let bare = Request::new(launch(&binding).into_inner());
+    let mut altered = binding.clone();
+    altered.launch_digest = vec![4; 32];
+    let bare = launch(&altered);
     assert!(
         matches!(service.start(bare).await, Err(e) if e.code() == tonic::Code::PermissionDenied)
     );
@@ -198,22 +250,28 @@ async fn only_the_selected_child_gets_execute() {
     assert!(
         matches!(service.start(launch(&cancelled)).await, Err(e) if e.code() == tonic::Code::FailedPrecondition)
     );
-    let mut stream = service.start(launch(&binding)).await.unwrap().into_inner();
-    let pid = stream.next().await.unwrap().unwrap().pid.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !std::fs::read_to_string(format!("/proc/{pid}/status"))
-            .unwrap()
-            .contains("State:\tT")
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    for withdraw in [true, false] {
+        let mut binding = binding.clone();
+        if !withdraw {
+            binding.process_id = pplx_space_guest_process::ProcessId::new().to_string();
+            binding.dispatch_id = vec![7; 16];
+            binding.operation_id = vec![8; 16];
         }
+        let mut stream = service.start(launch(&binding)).await.unwrap().into_inner();
+        let pid = stream.next().await.unwrap().unwrap().pid.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let status = loop {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            if status.contains("State:\tT") {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        assert_ne!(uid, 0);
+        assert!(status.lines().any(|line| line == format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}")));
+        assert!(status.lines().any(|line| line == "NoNewPrivs:\t1"));
         ordinary("during").await;
-        let closed = service
-            .close_dispatch(Request::new(binding.clone()))
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(closed.admission_closed && !closed.tree_drained);
+        assert!(!Path::new("/tmp/report-export/result").try_exists().unwrap());
         for (id, visible) in [
             (None, false),
             (Some(vec![0; 16]), false),
@@ -243,10 +301,33 @@ async fn only_the_selected_child_gets_execute() {
                 .await;
             assert_eq!(connected.is_ok(), visible);
         }
-        kill(Pid::from_raw(pid.try_into().unwrap()), Signal::SIGCONT).unwrap();
+        let close = || service.close_dispatch(Request::new(binding.clone()));
+        if withdraw {
+            let leaf = root.join("workloads").join(format!("dispatch-{}", uuid::Uuid::from_slice(&binding.dispatch_id).unwrap()));
+            assert!(std::fs::read_to_string(leaf.join("cgroup.procs")).unwrap().lines().any(|p| p == pid.to_string()));
+            // Close now actively kills the tree. Linux can finish before the
+            // first reply; in either ordering drainage requires actual removal.
+            loop {
+                let closed = close().await.unwrap().into_inner();
+                assert!(closed.admission_closed);
+                if closed.tree_drained {
+                    assert!(!leaf.try_exists().unwrap());
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(close().await.unwrap().into_inner().admission_closed);
+        } else {
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid.try_into().unwrap()), nix::sys::signal::Signal::SIGCONT).unwrap();
+        }
         while let Some(event) = stream.next().await {
             if let Some(Event::Exit(exit)) = event.unwrap().event {
-                assert!(matches!(exit.outcome, Some(Outcome::Exited(e)) if e.exit_code == 0));
+                use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_exit::Outcome;
+                if withdraw {
+                    assert!(matches!(exit.outcome, Some(Outcome::Signaled(signal)) if signal.signal == Some(libc::SIGKILL)));
+                } else {
+                    assert!(matches!(exit.outcome, Some(Outcome::Exited(e)) if e.exit_code == 0));
+                }
                 return;
             }
         }
@@ -254,5 +335,7 @@ async fn only_the_selected_child_gets_execute() {
     })
     .await
     .unwrap();
+    }
     ordinary("after").await;
+    assert!(!Path::new("/tmp/report-export/result").try_exists().unwrap());
 }

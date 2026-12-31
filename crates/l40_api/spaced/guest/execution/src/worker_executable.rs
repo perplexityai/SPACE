@@ -64,12 +64,17 @@ impl WorkerExecutable {
             {
                 return Err(OpenWorkerExecutableError::InvalidExecutable);
             }
-            Ok(Self {
-                file: Arc::new(file),
-            })
+            Ok(Self::from_verified(file))
         }
         #[cfg(not(target_os = "linux"))]
         Err(OpenWorkerExecutableError::UnsupportedPlatform)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_verified(file: File) -> Self {
+        Self {
+            file: Arc::new(file),
+        }
     }
 
     #[cfg(target_os = "linux")]

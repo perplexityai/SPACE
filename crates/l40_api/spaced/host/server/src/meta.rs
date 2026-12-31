@@ -8,6 +8,7 @@ use crate::protocol::*;
 pub(super) struct ConfigFence {
     access_generation: u64,
     managed: Option<(u64, Vec<u8>)>,
+    ceiling: Option<proto::ConfinementProfile>,
 }
 
 impl ConfigFence {
@@ -25,10 +26,12 @@ impl ConfigFence {
                 ));
             }
             if let Some((installed, current)) = &self.managed
-                && (*installed != generation || current != profile)
+                && (generation < *installed
+                    || (generation == *installed && current != profile)
+                    || (generation > *installed && self.ceiling.is_none()))
             {
                 return Err(Status::failed_precondition(
-                    "sandbox profile is immutable; recreate the sandbox",
+                    "stale or conflicting profile revision",
                 ));
             }
             return Ok(None);
@@ -179,6 +182,9 @@ impl Meta for SpacedHostService {
         };
         let privilege_elevation = access.privilege_elevation;
         let mut fence = self.inner.guest_config.lock().await;
+        if confinement.is_some() && fence.managed.is_some() && fence.ceiling != maximum {
+            return Err(Status::failed_precondition("confinement ceiling changed"));
+        }
         let mut update = fence.begin(
             &self.inner.ssh_grant,
             request.generation,
@@ -238,6 +244,7 @@ impl Meta for SpacedHostService {
                 &response.service_generation,
             )?;
             fence.managed = digest.map(|digest| (generation, digest));
+            fence.ceiling = maximum;
         }
         if let Some(refused) = refused {
             return Err(refused);
@@ -521,4 +528,9 @@ fn profile_retries_neither_revoke_ssh_nor_compete_with_access_generations() {
         Err(status) if status.code() == tonic::Code::FailedPrecondition));
     assert!(fence.begin(&grants, 8, None, None).is_err());
     assert!(fence.begin(&grants, 8, None, Some(&profile)).is_err());
+    fence.ceiling = Some(proto::ConfinementProfile::default());
+    fence.begin(&grants, 8, None, Some(&profile)).unwrap();
+    fence.begin(&grants, 8, None, Some(&[1; 32])).unwrap();
+    assert!(fence.begin(&grants, 6, None, Some(&profile)).is_err());
+    assert!(fence.begin(&grants, 7, None, Some(&[1; 32])).is_err());
 }
