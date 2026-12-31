@@ -745,8 +745,12 @@ impl ClusterApiService {
     /// ([`ClusterApiService::finalize_artifact_backup`]) rejects anything
     /// else before calling this.
     ///
-    /// Only the attempt's source node may close it; the check precedes the
-    /// transaction so a refused caller writes nothing.
+    /// Only the attempt's source node may close it; the check precedes every
+    /// write, so a refused caller writes nothing.
+    ///
+    /// The whole call, including the cohort-restore `NOTIFY`, runs on the one
+    /// connection held across commit: under pool pressure it waits for a
+    /// connection once rather than once per statement group.
     ///
     /// A READY suspend backup projects the sandbox `suspended` unless
     /// `suspend_uncommitted` says the source node may still hold the runtime,
@@ -764,13 +768,23 @@ impl ClusterApiService {
             artifact_digests,
             suspend_uncommitted,
         } = finalization;
-        let attempt = self
-            .registered_backup_attempt(snapshot_id)
-            .await?
+        let mut connection =
+            self.db.acquire().await.map_err(|e| {
+                Status::internal(format!("acquire finalize snapshot connection: {e}"))
+            })?;
+        let mut tx = connection
+            .begin()
+            .await
+            .map_err(|e| Status::internal(format!("begin finalize snapshot tx: {e}")))?;
+        // Plain reads that take no row locks, so running them first in the
+        // transaction does not lengthen any lock hold.
+        let attempt = snapshot_store::get(&mut tx, snapshot_id)
+            .await
+            .map_err(|e| Status::internal(format!("snapshot lookup: {e}")))?
             .ok_or_else(|| Status::not_found(format!("snapshot {snapshot_id} not found")))?;
         let source_node = self
             .authorize_backup_source_node(
-                &self.db,
+                &mut tx,
                 attempt.source_node_id(),
                 remote_addr,
                 "backup attempt",
@@ -787,12 +801,6 @@ impl ClusterApiService {
         } else {
             failure_reason.map(str::trim).filter(|s| !s.is_empty())
         };
-
-        let mut tx = self
-            .db
-            .begin()
-            .await
-            .map_err(|e| Status::internal(format!("begin finalize snapshot tx: {e}")))?;
 
         // `RETURNING` the sandbox so a READY transition can wake the
         // cohort-restore listener without a second lookup, and the node and
@@ -893,18 +901,29 @@ impl ClusterApiService {
             );
         }
 
-        // Every backup upload finalizes `ready` here, so this is the primary
-        // wake point for the controller's event-driven cohort restore.
-        if target_state.is_ready() {
-            self.notify_evacuation_restore_ready(sandbox_id).await;
-            if let Some((projected_sandbox_id, source_node_id, from_lifecycle)) = suspend_projection
-            {
-                emit_ready_suspend_projection_event(
-                    projected_sandbox_id,
-                    source_node_id,
-                    &from_lifecycle,
-                );
-            }
+        if let Some((projected_sandbox_id, source_node_id, from_lifecycle)) = suspend_projection {
+            emit_ready_suspend_projection_event(
+                projected_sandbox_id,
+                source_node_id,
+                &from_lifecycle,
+            );
+        }
+
+        // A full NOTIFY queue can reject a commit. Keep the advisory wake-up
+        // outside the transaction so it cannot undo a durable backup.
+        if target_state.is_ready()
+            && let Err(err) =
+                pplx_space_cluster_trigger_queue::signal::notify_evacuation_restore_ready(
+                    &mut connection,
+                    sandbox_id,
+                )
+                .await
+        {
+            tracing::warn!(
+                error = %err,
+                sandbox_id = %sandbox_id,
+                "failed to NOTIFY cohort-restore listener; the periodic restore sweep will still pick it up"
+            );
         }
 
         Ok(())
@@ -1012,7 +1031,14 @@ impl ClusterApiService {
         // the capturing execution's; it fences either way.
         let capture_generation =
             execution_generation.filter(|_| req.execution_generation_names_capture);
-        let sandbox = self.lookup_snapshot_sandbox(sandbox_id).await?;
+        // One connection for the whole call: the sandbox read takes no row
+        // locks, so running it in the transaction lengthens no lock hold.
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| Status::internal(format!("begin tx: {e}")))?;
+        let sandbox = lookup_snapshot_sandbox(&mut tx, sandbox_id).await?;
         let snapshot = new_snapshot_from_sandbox(
             &sandbox,
             snapshot_id,
@@ -1024,11 +1050,6 @@ impl ClusterApiService {
         .with_artifact(artifact)
         .with_execution_metadata(execution_metadata)
         .with_generation(capture_generation);
-        let mut tx = self
-            .db
-            .begin()
-            .await
-            .map_err(|e| Status::internal(format!("begin tx: {e}")))?;
 
         let (persisted, outcome) = snapshot_store::insert(&mut tx, &snapshot)
             .await
@@ -1286,42 +1307,6 @@ impl ClusterApiService {
         }))
     }
 
-    /// Wake the cluster-controller's node-drain loop so it drives the cohort
-    /// restore of a drain-evacuated sandbox the moment its suspend snapshot is
-    /// durable on S3 (`ready`), instead of waiting for the next periodic
-    /// sweep. Best-effort and unconditional: the controller's sweep re-derives
-    /// the restore-pending set (only marker-carrying evacuations are
-    /// restored), and the periodic sweep is the correctness fallback, so a
-    /// failed or spurious NOTIFY only affects latency.
-    async fn notify_evacuation_restore_ready(&self, sandbox_id: SandboxId) {
-        if let Err(err) = pplx_space_cluster_trigger_queue::signal::notify_evacuation_restore_ready(
-            &self.db, sandbox_id,
-        )
-        .await
-        {
-            tracing::warn!(
-                error = %err,
-                sandbox_id = %sandbox_id,
-                "failed to NOTIFY cohort-restore listener; the periodic restore sweep \
-                 will still pick it up"
-            );
-        }
-    }
-
-    /// Shared sandbox lookup for the artifact-backup write path. Fetches
-    /// the org-scoped, capture-time fields that the `snapshots` row inherits
-    /// from the source sandbox (org_id, active_node_id, vcpu, memory_mib,
-    /// template_id, content_hash).
-    async fn lookup_snapshot_sandbox(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<SnapshotSandboxRow, Status> {
-        snapshot_capture_fields::get(&self.db, sandbox_id)
-            .await
-            .map_err(|e| Status::internal(format!("sandbox lookup: {e}")))?
-            .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))
-    }
-
     pub(crate) async fn get_sandbox_snapshot_storage_uri(
         &self,
         request: Request<GetSandboxSnapshotStorageUriRequest>,
@@ -1515,15 +1500,6 @@ impl ClusterApiService {
         Ok(origin)
     }
 
-    async fn registered_backup_attempt(
-        &self,
-        snapshot_id: SnapshotId,
-    ) -> Result<Option<snapshot_store::SnapshotRecord>, Status> {
-        snapshot_store::get(&self.db, snapshot_id)
-            .await
-            .map_err(|e| Status::internal(format!("snapshot lookup: {e}")))
-    }
-
     /// Admit a backup RPC only from the attempt's source node: the caller's
     /// address must be that node's registered address, as for the RPCs that
     /// name a node. No source node fails closed. Returns the admitted node.
@@ -1543,6 +1519,20 @@ impl ClusterApiService {
         validate_origin_remote_addr(&origin, remote_addr)?;
         Ok(node_id)
     }
+}
+
+/// Sandbox lookup for the artifact-backup write path, on `executor`. Fetches
+/// the org-scoped, capture-time fields that the `snapshots` row inherits
+/// from the source sandbox (org_id, active_node_id, vcpu, memory_mib,
+/// template_id, content_hash).
+async fn lookup_snapshot_sandbox(
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<SnapshotSandboxRow, Status> {
+    snapshot_capture_fields::get(executor, sandbox_id)
+        .await
+        .map_err(|e| Status::internal(format!("sandbox lookup: {e}")))?
+        .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))
 }
 
 /// Look up a registered node by ID on `executor`, so a caller holding a

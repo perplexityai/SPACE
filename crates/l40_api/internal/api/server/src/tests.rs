@@ -5607,7 +5607,7 @@ async fn seed_suspend_snapshot_with_identity(
     let storage_uri = ExactStorageUri::parse(&storage_uri)
         .map_err(|e| tonic::Status::invalid_argument(format!("invalid storage_uri: {e}")))?;
     let execution_metadata = snapshot_execution_metadata(Some(&execution))?;
-    let sandbox = service.lookup_snapshot_sandbox(sandbox_id).await?;
+    let sandbox = crate::lookup_snapshot_sandbox(&service.db, sandbox_id).await?;
     let snapshot = new_snapshot_from_sandbox(
         &sandbox,
         snapshot_id,
@@ -7092,17 +7092,58 @@ async fn concurrent_begin_artifact_backup_is_idempotent() -> TestResult {
     Ok(())
 }
 
-// The insert holds its transaction open while authorizing the source node.
-// Concurrent callers each hold a pooled connection, so the authorization
-// lookup must not need a second one; one connection makes that deterministic.
+/// A service over a one-connection pool that counts checkouts, so a test can
+/// assert how many times one call queued for a connection: under pool
+/// pressure, each is a separate wait. The pool is warmed and never retires
+/// its connection, so every checkout reuses it through `before_acquire`,
+/// which counts before the checkout returns.
+async fn service_counting_pool_checkouts(
+    fixture: &ClusterFixture,
+) -> TestResult<(
+    ClusterApiService,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+)> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let checkouts = Arc::new(AtomicUsize::new(0));
+    let pool = {
+        let checkouts = Arc::clone(&checkouts);
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .before_acquire(move |_, _| {
+                checkouts.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(true) })
+            })
+            .connect_lazy_with((*fixture.db.pool.connect_options()).clone())
+    };
+    sqlx::query(sql!("SELECT 1")).execute(&pool).await?;
+    checkouts.store(0, Ordering::SeqCst);
+    let service = ClusterApiService::with_security_state(
+        Db::from(pool),
+        Some(test_route_ed25519_authority()),
+        std::sync::Arc::new(test_ecw_credential_keyring()),
+    )
+    .with_template_visibility_cache(disabled_visibility_cache());
+    Ok((service, checkouts))
+}
+
+// Beginning a backup takes one pooled connection: the sandbox read, the
+// insert and the source-node authorization all run in its transaction, so a
+// caller queues for the pool once.
 #[tokio::test(flavor = "current_thread")]
-async fn begin_artifact_backup_completes_on_a_single_pooled_connection() -> TestResult {
-    let Some(fixture) = cluster_fixture_with_max_connections(1).await? else {
+async fn begin_artifact_backup_checks_out_one_pooled_connection() -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
     let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
+    let (service, checkouts) = service_counting_pool_checkouts(&fixture).await?;
     begin_artifact_backup(
-        &fixture.service,
+        &service,
         sandbox_id,
         LocalArtifactId::new(),
         SnapshotId::from_uuid(Uuid::now_v7()),
@@ -7110,6 +7151,92 @@ async fn begin_artifact_backup_completes_on_a_single_pooled_connection() -> Test
         pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend,
     )
     .await?;
+    assert_eq!(checkouts.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+// Finalizing a backup `ready` takes one pooled connection, cohort-restore
+// `NOTIFY` included, and the listener still hears it only once the row it
+// announces is visible.
+#[tokio::test(flavor = "current_thread")]
+async fn finalize_artifact_backup_checks_out_one_pooled_connection() -> TestResult {
+    use pplx_space_rpc_contracts::node_drain_signals::EVACUATION_RESTORE_READY_CHANNEL;
+    use std::sync::atomic::Ordering;
+
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
+    let backup_attempt_id = SnapshotId::from_uuid(Uuid::now_v7());
+    begin_artifact_backup(
+        &fixture.service,
+        sandbox_id,
+        LocalArtifactId::new(),
+        backup_attempt_id,
+        pplx_space_sbx_mgr_client::proto::ArtifactKind::Full,
+        pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend,
+    )
+    .await?;
+    let mut listener = sqlx::postgres::PgListener::connect_with(&fixture.db.pool).await?;
+    listener.listen(EVACUATION_RESTORE_READY_CHANNEL).await?;
+
+    let (service, checkouts) = service_counting_pool_checkouts(&fixture).await?;
+    finalize_artifact_backup(&service, backup_attempt_id).await?;
+    assert_eq!(checkouts.load(Ordering::SeqCst), 1);
+
+    let notification =
+        tokio::time::timeout(std::time::Duration::from_secs(10), listener.recv()).await??;
+    assert_eq!(notification.payload(), sandbox_id.to_string());
+    assert_eq!(
+        snapshot_state(&fixture.db.pool, backup_attempt_id).await?,
+        "ready"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finalize_artifact_backup_keeps_ready_when_notify_fails() -> TestResult {
+    let Some(fixture) = cluster_fixture_with_max_connections(1).await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let sandbox_id = seed_sandbox(pool).await?;
+    let attempt = SnapshotId::new();
+    begin_artifact_backup(
+        &fixture.service,
+        sandbox_id,
+        LocalArtifactId::new(),
+        attempt,
+        pplx_space_sbx_mgr_client::proto::ArtifactKind::Full,
+        pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend,
+    )
+    .await?;
+
+    // Shadow pg_notify only on this fixture's single connection. Sequence
+    // advances survive rollback, so we can prove the failing call ran.
+    sqlx::query(sql!("CREATE SEQUENCE notify_attempts"))
+        .execute(pool)
+        .await?;
+    sqlx::query(sql!(
+        "CREATE FUNCTION public.pg_notify(text, text) RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM nextval('notify_attempts');
+             RAISE EXCEPTION 'notification unavailable';
+         END $$"
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!("SET search_path = public, pg_catalog"))
+        .execute(pool)
+        .await?;
+
+    finalize_artifact_backup(&fixture.service, attempt).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(sql!("SELECT is_called FROM notify_attempts"))
+            .fetch_one(pool)
+            .await?
+    );
+    assert_eq!(snapshot_state(pool, attempt).await?, "ready");
     Ok(())
 }
 
