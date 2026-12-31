@@ -42,7 +42,7 @@ struct Types {
     fields: BTreeMap<String, Vec<Type>>,
 }
 
-pub(super) fn scan(ctx: &Context, krate: &Crate) -> Scanned {
+pub(super) fn scan(ctx: &Context, krate: &Crate, free_calls: bool) -> Scanned {
     let src = if krate.member.is_empty() {
         "src/".to_owned()
     } else {
@@ -53,7 +53,7 @@ pub(super) fn scan(ctx: &Context, krate: &Crate) -> Scanned {
         .iter()
         .filter(|file| file.path.starts_with(&src))
         .collect();
-    let mut scanned = scan_sources(&files);
+    let mut scanned = scan_sources(&files, free_calls);
     if !scanned.policies.is_empty() {
         let dir = ctx.root.join(&krate.member);
         for part in ["src", "tests"] {
@@ -63,7 +63,7 @@ pub(super) fn scan(ctx: &Context, krate: &Crate) -> Scanned {
     scanned
 }
 
-pub(super) fn scan_sources(files: &[&ProductionFile]) -> Scanned {
+fn scan_sources(files: &[&ProductionFile], free_calls: bool) -> Scanned {
     let mut scanned = Scanned::default();
     let mut parsed = Vec::new();
     for file in files {
@@ -80,6 +80,7 @@ pub(super) fn scan_sources(files: &[&ProductionFile]) -> Scanned {
         let mut walk = Walk {
             file: path,
             types: &types,
+            free_calls,
             scanned: &mut scanned,
         };
         walk.items(&file.items, &mut Vec::new());
@@ -153,6 +154,8 @@ fn collect_types(items: &[Item], types: &mut Types) {
 struct Walk<'a> {
     file: &'a str,
     types: &'a Types,
+    /// Whether `pub` free functions are judged.
+    free_calls: bool,
     scanned: &'a mut Scanned,
 }
 
@@ -201,6 +204,9 @@ impl Walk<'_> {
                 }
                 Item::Fn(item) if !is_test_only(&item.attrs) => {
                     self.signature_policies(&item.sig, &[&item.sig.generics]);
+                    if self.free_calls && matches!(item.vis, Visibility::Public(_)) {
+                        self.free_call(&item.sig, modules);
+                    }
                 }
                 Item::Struct(item) if !is_test_only(&item.attrs) => {
                     self.field_policies(&item.fields, &item.generics);
@@ -231,24 +237,38 @@ impl Walk<'_> {
         if !by_value && !makes {
             return;
         }
-        let unguarded =
-            sig.asyncness.is_some() || output.is_some_and(|ty| self.unguarded_future(ty, owner));
-        if !unguarded {
-            return;
+        let why = if by_value {
+            "takes self"
+        } else {
+            "returns Self"
+        };
+        if self.is_unguarded(sig, owner) {
+            self.hit(sig, modules, Some(owner), why);
         }
+    }
+
+    /// A free function has no `self` to own, so its future is enough.
+    fn free_call(&mut self, sig: &Signature, modules: &[String]) {
+        if self.is_unguarded(sig, "") {
+            self.hit(sig, modules, None, "is a free function");
+        }
+    }
+
+    fn is_unguarded(&self, sig: &Signature, owner: &str) -> bool {
+        sig.asyncness.is_some()
+            || matches!(&sig.output, ReturnType::Type(_, ty) if self.unguarded_future(ty, owner))
+    }
+
+    fn hit(&mut self, sig: &Signature, modules: &[String], owner: Option<&str>, why: &'static str) {
         let mut function: Vec<&str> = modules.iter().map(String::as_str).collect();
-        function.push(owner);
+        function.extend(owner);
         let name = sig.ident.to_string();
         function.push(&name);
         self.scanned.hits.push(Hit {
             file: self.file.to_owned(),
             function: function.join("::"),
             line: sig.ident.span().start().line,
-            why: if by_value {
-                "takes self"
-            } else {
-                "returns Self"
-            },
+            why,
         });
     }
 

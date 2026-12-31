@@ -334,9 +334,13 @@ struct PolicyRules {
     crate_names: Option<PolicyTable>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MustFinishConfig {
+    /// The directories whose crates also have their `pub` free functions
+    /// judged.
+    #[serde(default)]
+    pub free_calls_in: BTreeSet<String>,
     pub guarded_calls: BehaviourConfig,
     pub drop_sweeps: BehaviourConfig,
     pub stale_entries: BehaviourConfig,
@@ -362,7 +366,7 @@ pub struct BasePolicies {
     pub pattern_ratchet: BasePolicy<BTreeSet<String>>,
     /// Whether it has `[rules.must_finish]`: without it, the base branch's
     /// allowlist is being made.
-    pub must_finish: BasePolicy<()>,
+    pub must_finish: BasePolicy<BTreeSet<String>>,
 }
 
 /// One rule's table of the base branch's copy: `Ok(None)` when the copy has
@@ -409,7 +413,9 @@ fn pattern_ratchet_instances(text: &str) -> Result<Option<BTreeSet<String>>, tom
         .map(|instances| instances.into_keys().collect()))
 }
 
-fn must_finish_table(text: &str) -> Result<Option<()>, toml::de::Error> {
+/// The `free_calls_in` of `text`'s `[rules.must_finish]`, or `None` without the
+/// table. Its other keys are not read.
+fn must_finish_table(text: &str) -> Result<Option<BTreeSet<String>>, toml::de::Error> {
     #[derive(Deserialize)]
     struct File {
         #[serde(default)]
@@ -417,10 +423,15 @@ fn must_finish_table(text: &str) -> Result<Option<()>, toml::de::Error> {
     }
     #[derive(Default, Deserialize)]
     struct Rules {
-        must_finish: Option<toml::Table>,
+        must_finish: Option<Table>,
+    }
+    #[derive(Deserialize)]
+    struct Table {
+        #[serde(default)]
+        free_calls_in: BTreeSet<String>,
     }
     let file: File = toml::from_str(text)?;
-    Ok(file.rules.must_finish.map(|_| ()))
+    Ok(file.rules.must_finish.map(|table| table.free_calls_in))
 }
 
 /// `flatten` and `untagged` would lose the spans, so each behaviour is a

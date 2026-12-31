@@ -152,6 +152,150 @@ owner = "crates/l10_foundation/connection"
 fix_by = "2027-02-15"
 
 [[allow]]
+file = "crates/l10_foundation/disk/device/end/src/caller.rs"
+function = "end_volume_device"
+line = 19
+crate = "pplx-space-disk-device-end"
+resource = "running device end command and its answer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/helper.rs"
+function = "create_mappings_from_sparse"
+line = 490
+crate = "pplx-space-disk-engine"
+resource = "read of the sparse file extent map"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/helper.rs"
+function = "read_rw_parent_uuid"
+line = 219
+crate = "pplx-space-disk-engine"
+resource = "read of a layer header or trailer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/helper.rs"
+function = "read_seal_proof"
+line = 241
+crate = "pplx-space-disk-engine"
+resource = "read of a layer header or trailer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/helper.rs"
+function = "read_sealed_parent_uuid"
+line = 230
+crate = "pplx-space-disk-engine"
+resource = "read of a layer header or trailer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/io/local_try.rs"
+function = "local_only"
+line = 23
+crate = "pplx-space-disk-engine"
+resource = "note of a read that would have left the node"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/io/vfile_io.rs"
+function = "read_exact"
+line = 162
+crate = "pplx-space-disk-engine"
+resource = "partly filled read buffer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/io/vfile_io.rs"
+function = "write_exact"
+line = 128
+crate = "pplx-space-disk-engine"
+resource = "partly written file range"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/io/vfile_io.rs"
+function = "write_exact_bytes"
+line = 143
+crate = "pplx-space-disk-engine"
+resource = "partly written file range"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/layer_digest.rs"
+function = "meta_sha256"
+line = 30
+crate = "pplx-space-disk-engine"
+resource = "read of a layer header or trailer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/merge/copy.rs"
+function = "copy_pieces"
+line = 201
+crate = "pplx-space-disk-engine"
+resource = "partly copied layer data"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/merge/copy.rs"
+function = "copy_pieces_ahead"
+line = 237
+crate = "pplx-space-disk-engine"
+resource = "partly copied layer data"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/merge/copy.rs"
+function = "copy_pieces_in_flight"
+line = 275
+crate = "pplx-space-disk-engine"
+resource = "partly copied layer data"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/merge/write.rs"
+function = "write_merged_layer"
+line = 50
+crate = "pplx-space-disk-engine"
+resource = "partly written merged layer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/merge/write.rs"
+function = "write_merged_layer_ahead"
+line = 73
+crate = "pplx-space-disk-engine"
+resource = "partly written merged layer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/merge/write.rs"
+function = "write_merged_layer_in_flight"
+line = 101
+crate = "pplx-space-disk-engine"
+resource = "partly written merged layer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
 file = "crates/l10_foundation/disk/engine/src/lsmt_file/readonly.rs"
 function = "LSMTReadOnlyFile::open"
 line = 58
@@ -166,6 +310,231 @@ function = "LSMTFile::create"
 line = 1715
 crate = "pplx-space-disk-engine"
 resource = "new layer files being written"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/readwrite.rs"
+function = "read_rw_header"
+line = 538
+crate = "pplx-space-disk-engine"
+resource = "read of the write file header"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/readwrite.rs"
+function = "undo_unfinished_seal"
+line = 759
+crate = "pplx-space-disk-engine"
+resource = "partly undone seal of the write file"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "create_file_rw"
+line = 23
+crate = "pplx-space-disk-engine"
+resource = "new write file and its hold"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "is_lsmt"
+line = 783
+crate = "pplx-space-disk-engine"
+resource = "read of a layer header or trailer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "open_file_index"
+line = 772
+crate = "pplx-space-disk-engine"
+resource = "partly loaded layer index"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "open_file_ro"
+line = 47
+crate = "pplx-space-disk-engine"
+resource = "layer files being opened and their index being built"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "open_file_ro_sealed_now"
+line = 52
+crate = "pplx-space-disk-engine"
+resource = "layer files being opened and their index being built"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "open_file_rw"
+line = 39
+crate = "pplx-space-disk-engine"
+resource = "write file being opened and mended"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "open_files_ro"
+line = 452
+crate = "pplx-space-disk-engine"
+resource = "layer files being opened and their index being built"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "open_files_ro_counted"
+line = 458
+crate = "pplx-space-disk-engine"
+resource = "layer files being opened and their index being built"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "open_files_ro_unchecked"
+line = 471
+crate = "pplx-space-disk-engine"
+resource = "layer files being opened and their index being built"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "open_files_ro_within"
+line = 303
+crate = "pplx-space-disk-engine"
+resource = "layer files being opened and their index being built"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "open_files_ro_within_counted"
+line = 312
+crate = "pplx-space-disk-engine"
+resource = "layer files being opened and their index being built"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "stack_files"
+line = 600
+crate = "pplx-space-disk-engine"
+resource = "write file being stacked on lower layers, with its marks and holds"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "stack_files_from"
+line = 626
+crate = "pplx-space-disk-engine"
+resource = "write file being stacked on lower layers, with its marks and holds"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "stack_files_owned"
+line = 726
+crate = "pplx-space-disk-engine"
+resource = "write file being stacked on lower layers, with its marks and holds"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "stack_files_owned_unchecked"
+line = 743
+crate = "pplx-space-disk-engine"
+resource = "write file being stacked on lower layers, with its marks and holds"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "stack_files_unchecked"
+line = 646
+crate = "pplx-space-disk-engine"
+resource = "write file being stacked on lower layers, with its marks and holds"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "stack_on_files_ro"
+line = 354
+crate = "pplx-space-disk-engine"
+resource = "layer files being opened and their index being built"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "stack_on_files_ro_sealed_now"
+line = 61
+crate = "pplx-space-disk-engine"
+resource = "layer files being opened and their index being built"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "stack_on_files_ro_sealed_now_counted"
+line = 72
+crate = "pplx-space-disk-engine"
+resource = "layer files being opened and their index being built"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stack.rs"
+function = "stack_on_files_ro_unchecked"
+line = 404
+crate = "pplx-space-disk-engine"
+resource = "layer files being opened and their index being built"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/lsmt_file/stand_ins.rs"
+function = "read_stand_ins"
+line = 153
+crate = "pplx-space-disk-engine"
+resource = "read of a layer header or trailer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/engine/src/ranged_read.rs"
+function = "read_at"
+line = 384
+crate = "pplx-space-disk-engine"
+resource = "partly filled read buffer"
+owner = "crates/l10_foundation/disk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/disk/fetch/src/lib.rs"
+function = "fetch_layers"
+line = 294
+crate = "pplx-space-disk-fetch"
+resource = "layer files being written into the volume folder by a fetch thread"
 owner = "crates/l10_foundation/disk"
 fix_by = "2027-01-15"
 
@@ -265,6 +634,60 @@ function = "UVMUblkDevBuilder::recover"
 line = 640
 crate = "pplx-space-ublk-transport"
 resource = "ublk device being added or recovered"
+owner = "crates/l10_foundation/ublk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/ublk/transport/src/end_device.rs"
+function = "end_device"
+line = 180
+crate = "pplx-space-ublk-transport"
+resource = "ublk device being ended, its claim and its unstored writes"
+owner = "crates/l10_foundation/ublk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/ublk/transport/src/end_device.rs"
+function = "end_device_after_stop"
+line = 212
+crate = "pplx-space-ublk-transport"
+resource = "ublk device being ended, its claim and its unstored writes"
+owner = "crates/l10_foundation/ublk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/ublk/transport/src/end_device.rs"
+function = "give_up_device"
+line = 262
+crate = "pplx-space-ublk-transport"
+resource = "ublk device being ended, its claim and its unstored writes"
+owner = "crates/l10_foundation/ublk"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l10_foundation/ublk/transport/src/end_device/reading.rs"
+function = "read_device"
+line = 64
+crate = "pplx-space-ublk-transport"
+resource = "ublk control ring read in flight"
+owner = "crates/l10_foundation/ublk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/ublk/transport/src/probe.rs"
+function = "probe_control_device"
+line = 43
+crate = "pplx-space-ublk-transport"
+resource = "ublk control ring read in flight"
+owner = "crates/l10_foundation/ublk"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l10_foundation/ublk/transport/src/slot.rs"
+function = "run_slots"
+line = 355
+crate = "pplx-space-ublk-transport"
+resource = "ublk queue serving loop and its in-flight IO"
 owner = "crates/l10_foundation/ublk"
 fix_by = "2027-01-15"
 
@@ -395,6 +818,339 @@ owner = "crates/l30_storage/sandbox"
 fix_by = "2027-01-15"
 
 [[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/conditions.rs"
+function = "clear_apply_failed"
+line = 52
+crate = "pplx-space-sandbox-teardown"
+resource = "facet condition and failure episode writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/conditions.rs"
+function = "clear_sandbox_apply_failed"
+line = 116
+crate = "pplx-space-sandbox-teardown"
+resource = "facet condition and failure episode writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/conditions.rs"
+function = "clear_template_apply_failed"
+line = 78
+crate = "pplx-space-sandbox-teardown"
+resource = "facet condition and failure episode writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/conditions.rs"
+function = "record_apply_failed"
+line = 14
+crate = "pplx-space-sandbox-teardown"
+resource = "facet condition and failure episode writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/direct.rs"
+function = "clear_failure_episodes"
+line = 114
+crate = "pplx-space-sandbox-teardown"
+resource = "facet condition and failure episode writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/direct.rs"
+function = "record_failure_episodes"
+line = 46
+crate = "pplx-space-sandbox-teardown"
+resource = "facet condition and failure episode writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/direct/observed_publication.rs"
+function = "write_degraded_observed_states"
+line = 50
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/direct/observed_publication.rs"
+function = "write_published_observed_states"
+line = 200
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/direct/observed_reads.rs"
+function = "observed_only"
+line = 214
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/direct/observed_reads.rs"
+function = "observed_states"
+line = 123
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/lib.rs"
+function = "delete_reconcile_state_for_elements"
+line = 68
+crate = "pplx-space-sandbox-teardown"
+resource = "reconcile queue and observed row deletes"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_gc.rs"
+function = "delete_orphaned"
+line = 121
+crate = "pplx-space-sandbox-teardown"
+resource = "reconcile queue and observed row deletes"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_gc.rs"
+function = "delete_stale_suspended"
+line = 32
+crate = "pplx-space-sandbox-teardown"
+resource = "reconcile queue and observed row deletes"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_states.rs"
+function = "clear_failed_observation"
+line = 200
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_states.rs"
+function = "delete"
+line = 169
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_states.rs"
+function = "delete_absent_on_node"
+line = 131
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_states.rs"
+function = "get_with_node"
+line = 86
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_states.rs"
+function = "last_published_execution"
+line = 378
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_states.rs"
+function = "newest"
+line = 269
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_states.rs"
+function = "published_stopped_under"
+line = 409
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_states.rs"
+function = "record_network_policy_authority"
+line = 233
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_states.rs"
+function = "rowless_sandbox_ids"
+line = 305
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_states.rs"
+function = "window"
+line = 283
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "clear_quarantine_recovery"
+line = 553
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "clear_quarantine_recovery_and_key"
+line = 517
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "delete_for_element"
+line = 188
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "delete_for_elements"
+line = 210
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "delete_orphaned_in_window"
+line = 68
+crate = "pplx-space-sandbox-teardown"
+resource = "reconcile queue and observed row deletes"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "greatest_key"
+line = 20
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "keys_in_window"
+line = 35
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "record_local_suspend_handoffs"
+line = 309
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "touch"
+line = 164
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "upsert_quarantine_recovery"
+line = 458
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "upsert_sandbox_network_policies"
+line = 385
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/observed_status.rs"
+function = "upsert_template_network_policies"
+line = 236
+crate = "pplx-space-sandbox-teardown"
+resource = "observed state and status writes in the caller database work"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/test_support.rs"
+function = "facet_conditions"
+line = 63
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/sandbox/teardown/src/test_support.rs"
+function = "facet_status"
+line = 41
+crate = "pplx-space-sandbox-teardown"
+resource = "read-only database query"
+owner = "crates/l30_storage/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
 file = "crates/l30_storage/sbx/mgr/store/src/auto_lifecycle.rs"
 function = "LifecycleMutex::lock_owned"
 line = 56
@@ -413,6 +1169,15 @@ owner = "crates/l30_storage/sbx"
 fix_by = "2027-03-31"
 
 [[allow]]
+file = "crates/l30_storage/volmgr/store/src/database.rs"
+function = "migrate"
+line = 19
+crate = "pplx-space-volmgr-store"
+resource = "local database schema migration"
+owner = "crates/l30_storage/volmgr"
+fix_by = "2027-01-15"
+
+[[allow]]
 file = "crates/l30_storage/volmgr/store/src/jobs.rs"
 function = "JobWorker::run_queue_metrics"
 line = 89
@@ -429,6 +1194,240 @@ crate = "pplx-space-volmgr-store"
 resource = "terminal job pruning loop"
 owner = "crates/l30_storage/volmgr"
 fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/bind.rs"
+function = "begin_volume_operation"
+line = 1030
+crate = "pplx-space-volume-store"
+resource = "volume operation and mount rows in the caller transaction"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/bind.rs"
+function = "cancel_volume_attach"
+line = 914
+crate = "pplx-space-volume-store"
+resource = "volume operation and mount rows in the caller transaction"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/bind.rs"
+function = "confirm_volume_attached"
+line = 812
+crate = "pplx-space-volume-store"
+resource = "volume operation and mount rows in the caller transaction"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/bind.rs"
+function = "confirm_volume_formatted"
+line = 766
+crate = "pplx-space-volume-store"
+resource = "volume operation and mount rows in the caller transaction"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/bind.rs"
+function = "end_abandoned_attach"
+line = 1338
+crate = "pplx-space-volume-store"
+resource = "volume operation and mount rows in the caller transaction"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/bind.rs"
+function = "fail_volume_attach"
+line = 860
+crate = "pplx-space-volume-store"
+resource = "volume operation and mount rows in the caller transaction"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/bind.rs"
+function = "mark_node_asked"
+line = 710
+crate = "pplx-space-volume-store"
+resource = "volume operation and mount rows in the caller transaction"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/bind.rs"
+function = "release_volume"
+line = 1136
+crate = "pplx-space-volume-store"
+resource = "volume operation and mount rows in the caller transaction"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/bind.rs"
+function = "release_volume_of_removed_sandbox"
+line = 1165
+crate = "pplx-space-volume-store"
+resource = "volume operation and mount rows in the caller transaction"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/bind.rs"
+function = "reserve_volume"
+line = 467
+crate = "pplx-space-volume-store"
+resource = "volume operation and mount rows in the caller transaction"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/bind.rs"
+function = "volume_binding"
+line = 1552
+crate = "pplx-space-volume-store"
+resource = "read-only database query"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/contract.rs"
+function = "end_attachments_of_sandboxes"
+line = 1819
+crate = "pplx-space-volume-store"
+resource = "contract declaration with no body yet"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/contract.rs"
+function = "give_up_lost_layer"
+line = 1829
+crate = "pplx-space-volume-store"
+resource = "contract declaration with no body yet"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/contract.rs"
+function = "lost_layer_users"
+line = 1811
+crate = "pplx-space-volume-store"
+resource = "contract declaration with no body yet"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/contract.rs"
+function = "next_lost_layer"
+line = 1804
+crate = "pplx-space-volume-store"
+resource = "contract declaration with no body yet"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/contract.rs"
+function = "node_volume_holds"
+line = 1788
+crate = "pplx-space-volume-store"
+resource = "contract declaration with no body yet"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/contract.rs"
+function = "nodes_with_unstored_layers"
+line = 1795
+crate = "pplx-space-volume-store"
+resource = "contract declaration with no body yet"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/contract.rs"
+function = "sandbox_node_volume_need"
+line = 1777
+crate = "pplx-space-volume-store"
+resource = "contract declaration with no body yet"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/lib.rs"
+function = "count_expired_volumes"
+line = 483
+crate = "pplx-space-volume-store"
+resource = "read-only database query"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/lib.rs"
+function = "delete_volume"
+line = 416
+crate = "pplx-space-volume-store"
+resource = "volume row insert, delete or prune"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/lib.rs"
+function = "insert_volume"
+line = 106
+crate = "pplx-space-volume-store"
+resource = "volume row insert, delete or prune"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/lib.rs"
+function = "lock_volume_owner"
+line = 351
+crate = "pplx-space-volume-store"
+resource = "row lock in the caller transaction"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/lib.rs"
+function = "org_volume_rows"
+line = 547
+crate = "pplx-space-volume-store"
+resource = "read-only database query"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/lib.rs"
+function = "prune_expired_volumes"
+line = 453
+crate = "pplx-space-volume-store"
+resource = "volume row insert, delete or prune"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/lib.rs"
+function = "user_volume_rows"
+line = 526
+crate = "pplx-space-volume-store"
+resource = "read-only database query"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l30_storage/volume/store/src/lib.rs"
+function = "volume_by_id"
+line = 223
+crate = "pplx-space-volume-store"
+resource = "read-only database query"
+owner = "crates/l30_storage/volume"
+fix_by = "2027-03-31"
 
 [[allow]]
 file = "crates/l40_api/build/mgr/client/src/lib.rs"
@@ -809,6 +1808,186 @@ owner = "crates/l40_api/rpc"
 fix_by = "2027-03-31"
 
 [[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/drain_gate.rs"
+function = "ensure_access_path_not_blocked_by_drain"
+line = 527
+crate = "pplx-space-sandbox-lifecycle"
+resource = "drain state check before a sandbox action"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/drain_gate.rs"
+function = "ensure_resolved_node_not_draining"
+line = 349
+crate = "pplx-space-sandbox-lifecycle"
+resource = "drain state check before a sandbox action"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/drain_gate.rs"
+function = "ensure_stop_admitted_by_drain"
+line = 401
+crate = "pplx-space-sandbox-lifecycle"
+resource = "drain state check before a sandbox action"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/drain_gate.rs"
+function = "ensure_stop_admitted_by_v2_drain"
+line = 420
+crate = "pplx-space-sandbox-lifecycle"
+resource = "drain state check before a sandbox action"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/drain_gate.rs"
+function = "fetch_active_node_drain_state"
+line = 28
+crate = "pplx-space-sandbox-lifecycle"
+resource = "read-only database query"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "enqueue_node_reconcile_refs"
+line = 143
+crate = "pplx-space-sandbox-lifecycle"
+resource = "reconcile refs queued and their trigger"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "enqueue_node_reconcile_refs_and_trigger"
+line = 303
+crate = "pplx-space-sandbox-lifecycle"
+resource = "reconcile refs queued and their trigger"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "enqueue_node_reconcile_refs_and_trigger_tx"
+line = 316
+crate = "pplx-space-sandbox-lifecycle"
+resource = "reconcile refs queued and their trigger"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "enqueue_node_reconcile_refs_for_nodes"
+line = 176
+crate = "pplx-space-sandbox-lifecycle"
+resource = "reconcile refs queued and their trigger"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "enqueue_node_reconcile_refs_for_nodes_tx"
+line = 192
+crate = "pplx-space-sandbox-lifecycle"
+resource = "reconcile refs queued and their trigger"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "enqueue_node_reconcile_refs_tx"
+line = 159
+crate = "pplx-space-sandbox-lifecycle"
+resource = "reconcile refs queued and their trigger"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "enqueue_sandbox_reconcile"
+line = 330
+crate = "pplx-space-sandbox-lifecycle"
+resource = "reconcile refs queued and their trigger"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "enqueue_sandbox_reconcile_and_trigger"
+line = 368
+crate = "pplx-space-sandbox-lifecycle"
+resource = "reconcile refs queued and their trigger"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "enqueue_sandbox_reconcile_and_trigger_tx"
+line = 384
+crate = "pplx-space-sandbox-lifecycle"
+resource = "reconcile refs queued and their trigger"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "enqueue_sandbox_reconcile_tx"
+line = 344
+crate = "pplx-space-sandbox-lifecycle"
+resource = "reconcile refs queued and their trigger"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "finalize_sandbox_db_delete"
+line = 137
+crate = "pplx-space-sandbox-lifecycle"
+resource = "sandbox delete finalising transaction"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "finalize_sandbox_db_delete_user_initiated"
+line = 103
+crate = "pplx-space-sandbox-lifecycle"
+resource = "sandbox delete finalising transaction"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/reconcile_queue.rs"
+function = "requeue_node_reconcile_refs_for_nodes_tx"
+line = 221
+crate = "pplx-space-sandbox-lifecycle"
+resource = "reconcile refs queued and their trigger"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/stamps.rs"
+function = "maybe_mark_started_after_start"
+line = 118
+crate = "pplx-space-sandbox-lifecycle"
+resource = "sandbox lifecycle stamp write"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/stamps.rs"
+function = "maybe_update_sandbox_lifecycle"
+line = 83
+crate = "pplx-space-sandbox-lifecycle"
+resource = "sandbox lifecycle stamp write"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
+
+[[allow]]
 file = "crates/l40_api/sandbox/lifecycle/src/substrate.rs"
 function = "Substrate::from_env"
 line = 440
@@ -825,6 +2004,15 @@ crate = "pplx-space-sandbox-lifecycle"
 resource = "server state being constructed"
 owner = "crates/l40_api/sandbox"
 fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l40_api/sandbox/lifecycle/src/substrate.rs"
+function = "release_create_rollback_claim"
+line = 60
+crate = "pplx-space-sandbox-lifecycle"
+resource = "create rollback claim release"
+owner = "crates/l40_api/sandbox"
+fix_by = "2027-01-15"
 
 [[allow]]
 file = "crates/l40_api/spaced/guest/client/src/lib.rs"
@@ -896,6 +2084,96 @@ line = 1125
 crate = "pplx-space-substrate-kubernetes"
 resource = "server state being constructed"
 owner = "crates/l40_api/substrate"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l40_api/volmgr/client/src/lib.rs"
+function = "cancel_transfer_scope"
+line = 375
+crate = "pplx-space-volmgr-client"
+resource = "transfer scope cancel request"
+owner = "crates/l40_api/volmgr"
+fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l40_api/volmgr/client/src/lib.rs"
+function = "connect"
+line = 79
+crate = "pplx-space-volmgr-client"
+resource = "connection being dialled"
+owner = "crates/l40_api/volmgr"
+fix_by = "2027-03-31"
+
+[[allow]]
+file = "crates/l40_api/volmgr/client/src/lib.rs"
+function = "ensure_file_replica"
+line = 339
+crate = "pplx-space-volmgr-client"
+resource = "file replica pull and its cancel scope"
+owner = "crates/l40_api/volmgr"
+fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l40_api/volmgr/client/src/lib.rs"
+function = "ensure_file_replica_with_config"
+line = 346
+crate = "pplx-space-volmgr-client"
+resource = "file replica pull and its cancel scope"
+owner = "crates/l40_api/volmgr"
+fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l40_api/volmgr/server/src/credentials.rs"
+function = "exchange_copy_credentials"
+line = 81
+crate = "pplx-space-volmgr"
+resource = "credential exchange or data key request"
+owner = "crates/l40_api/volmgr"
+fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l40_api/volmgr/server/src/credentials.rs"
+function = "exchange_credentials"
+line = 66
+crate = "pplx-space-volmgr"
+resource = "credential exchange or data key request"
+owner = "crates/l40_api/volmgr"
+fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l40_api/volmgr/server/src/credentials.rs"
+function = "issue_dek"
+line = 208
+crate = "pplx-space-volmgr"
+resource = "credential exchange or data key request"
+owner = "crates/l40_api/volmgr"
+fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l40_api/volmgr/server/src/credentials.rs"
+function = "unwrap_dek"
+line = 249
+crate = "pplx-space-volmgr"
+resource = "credential exchange or data key request"
+owner = "crates/l40_api/volmgr"
+fix_by = "2027-02-15"
+
+[[allow]]
+file = "crates/l40_api/volmgr/server/src/run.rs"
+function = "run"
+line = 488
+crate = "pplx-space-volmgr"
+resource = "volume manager server, its transfers and sockets"
+owner = "crates/l40_api/volmgr"
+fix_by = "2027-01-15"
+
+[[allow]]
+file = "crates/l50_app/volmgr/svc/src/credential_probe.rs"
+function = "check"
+line = 8
+crate = "pplx-space-volmgr-svc"
+resource = "health probe request"
+owner = "crates/l50_app/volmgr"
 fix_by = "2027-03-31"
 
 [[allow]]

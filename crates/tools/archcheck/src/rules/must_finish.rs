@@ -6,7 +6,9 @@
 //! it returns `Guarded<_, Policy>`, or a future of the crate with such a
 //! field. A guard in `self` does not count, since a call can let it go on its
 //! way, and neither does one made inside an `async fn`, which does not exist
-//! before the first poll. Every crate of the workspace is checked.
+//! before the first poll. Every crate of the workspace is checked. In the
+//! directories of `free_calls_in`, each `pub` free function that returns a
+//! future needs the same, whatever it takes and returns.
 //!
 //! The calls that do not do this yet are listed in [`ALLOWLIST_FILE`], which
 //! only shrinks.
@@ -47,7 +49,7 @@ impl Rule for MustFinish {
             // Without its table the rule checks nothing, so a table the base
             // branch has stays.
             return match &ctx.base_architecture {
-                BaseArchitecture::Loaded(base) if matches!(base.must_finish, Ok(Some(()))) => {
+                BaseArchitecture::Loaded(base) if matches!(base.must_finish, Ok(Some(_))) => {
                     vec![finding(
                         Mode::Required,
                         "policy_changed",
@@ -62,7 +64,11 @@ impl Rule for MustFinish {
         let mut findings = Vec::new();
         let mut hits: BTreeMap<Key, Vec<(scan::Hit, &Crate)>> = BTreeMap::new();
         for krate in &ctx.crates {
-            let scanned = scan::scan(ctx, krate);
+            let free_calls = config
+                .free_calls_in
+                .iter()
+                .any(|dir| is_under(&krate.member, dir));
+            let scanned = scan::scan(ctx, krate, free_calls);
             for (path, error) in scanned.unparsed {
                 findings.push(finding(
                     config.guarded_calls.mode,
@@ -95,6 +101,7 @@ impl Rule for MustFinish {
             }
         }
         check_allowlist(ctx, config, &hits, &mut findings);
+        check_free_calls_in(ctx, config, &mut findings);
         check_growth(ctx, config, &mut findings);
         findings
     }
@@ -106,6 +113,37 @@ impl Rule for MustFinish {
             )]
         } else {
             Vec::new()
+        }
+    }
+}
+
+/// Whether the directory `path` is `dir` or below it.
+fn is_under(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// A directory the base branch has in `free_calls_in` stays in it, or below
+/// one that is.
+fn check_free_calls_in(ctx: &Context, config: &MustFinishConfig, findings: &mut Vec<Finding>) {
+    let BaseArchitecture::Loaded(base) = &ctx.base_architecture else {
+        return;
+    };
+    let Ok(Some(dirs)) = &base.must_finish else {
+        return;
+    };
+    for dir in dirs {
+        if !config.free_calls_in.iter().any(|kept| is_under(dir, kept)) {
+            findings.push(finding(
+                Mode::Required,
+                "policy_changed",
+                CONFIG_FILE,
+                1,
+                format!(
+                    ": [rules.must_finish] free_calls_in no longer covers `{dir}`, and the base \
+                     branch's does."
+                ),
+            ));
         }
     }
 }

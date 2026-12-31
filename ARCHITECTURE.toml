@@ -1112,6 +1112,21 @@ mode = "required"
 # `pplx_space_must_finish::Guarded`. Every crate is checked; the calls that
 # do not do this yet are in must-finish-allowlist.toml.
 [rules.must_finish]
+# Where `pub` free functions are judged too: the disk, ublk, volume and
+# sandbox lifecycle crates. A directory is not taken back out.
+free_calls_in = [
+    "crates/l10_foundation/block/device",
+    "crates/l10_foundation/disk",
+    "crates/l10_foundation/ublk",
+    "crates/l30_storage/sandbox/teardown",
+    "crates/l30_storage/volmgr",
+    "crates/l30_storage/volume",
+    "crates/l40_api/node/disk",
+    "crates/l40_api/sandbox/lifecycle",
+    "crates/l40_api/volmgr",
+    "crates/l40_api/volume",
+    "crates/l50_app/volmgr",
+]
 guarded_calls = { mode = "required" }
 drop_sweeps = { mode = "required" }
 stale_entries = { mode = "required" }

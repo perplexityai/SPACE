@@ -199,3 +199,58 @@ fn each_policy_needs_a_drop_sweep() {
     let dir = workspace(source, &[("a/tests/sweep.rs", sweep)]);
     assert_eq!(found(&load(&dir)), Vec::<String>::new());
 }
+
+#[test]
+fn free_functions_are_judged_only_in_the_listed_directories() {
+    let source = r#"
+pub struct Armed { guard: MustFinish<Held> }
+impl Future for Armed {}
+pub async fn start() {}
+pub fn opaque() -> impl Future<Output = ()> {}
+pub mod inner {
+    pub fn boxed() -> BoxFuture<'static, ()> {}
+}
+pub fn guarded() -> Guarded<impl Future<Output = ()>, Held> {}
+pub fn armed() -> Armed {}
+pub fn plain() -> u32 {}
+async fn private() {}
+pub(crate) async fn crate_only() {}
+#[cfg(test)]
+pub async fn test_only() {}
+
+drop_sweep! { policy: Held, test: held, dropped_exit: 1, case: |cancel| {} }
+"#;
+    let judged = |dirs: &str| {
+        let table = TABLE.replacen('\n', &format!("\nfree_calls_in = [{dirs}]\n"), 1);
+        let dir = workspace(source, &[("ARCHITECTURE.toml", table.as_str())]);
+        found(&load(&dir))
+    };
+    let all = [
+        "guarded_calls inner::boxed",
+        "guarded_calls opaque",
+        "guarded_calls start",
+    ];
+    assert_eq!(judged("\"a\""), all);
+    // A directory is not a name's prefix.
+    assert_eq!(judged("\"\", \"ab\""), Vec::<String>::new());
+    assert_eq!(judged(""), Vec::<String>::new());
+}
+
+#[test]
+fn a_listed_directory_stays_listed() {
+    let with = |dirs: &str| TABLE.replacen('\n', &format!("\nfree_calls_in = [{dirs}]\n"), 1);
+    let kept = |base: &str, now: &str| {
+        let dir = workspace("", &[("ARCHITECTURE.toml", with(now).as_str())]);
+        let written = workspace("", &[("base.toml", with(base).as_str())]);
+        let mut ctx = load(&dir);
+        ctx.base_architecture =
+            BaseArchitecture::load(&written.path().join("base.toml")).expect("base architecture");
+        found(&ctx)
+    };
+
+    assert_eq!(kept("\"x/y\"", "\"x/y\", \"z\""), Vec::<String>::new());
+    // A wider directory covers it.
+    assert_eq!(kept("\"x/y\"", "\"x\""), Vec::<String>::new());
+    assert_eq!(kept("\"x\"", "\"x/y\""), ["policy_changed x"]);
+    assert_eq!(kept("\"x/y\"", ""), ["policy_changed x/y"]);
+}
