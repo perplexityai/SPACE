@@ -25,10 +25,10 @@ async fn transport_disconnect_does_not_claim_a_guest_restart() {
         let shutdown = CancellationToken::new();
         if end == "guest_disconnect" {
             update
-                .forward_observation(tokio_stream::empty(), sender, &shutdown)
+                .forward_observation(tokio_stream::empty(), &sender, &shutdown)
                 .await;
         } else if end == "manager_backpressure" {
-            let forwarding = update.forward_observation(stream, sender, &shutdown);
+            let forwarding = update.forward_observation(stream, &sender, &shutdown);
             tokio::pin!(forwarding);
             assert!(
                 futures_util::poll!(&mut forwarding).is_pending(),
@@ -40,7 +40,7 @@ async fn transport_disconnect_does_not_claim_a_guest_restart() {
             drop(receiver);
             forwarding.await;
         } else {
-            update.forward_observation(stream, sender, &shutdown).await;
+            update.forward_observation(stream, &sender, &shutdown).await;
         }
         update
             .admit_when_ready(None, &CancellationToken::new())
@@ -359,7 +359,7 @@ async fn observation_adopts_first_generation_and_gates_only_a_replacement() {
             ..Default::default()
         })])
         .chain(tokio_stream::pending());
-        let work = update.forward_observation(stream, sender, &shutdown);
+        let work = update.forward_observation(stream, &sender, &shutdown);
         tokio::pin!(work);
         assert!(futures_util::poll!(&mut work).is_pending());
         assert_eq!(
@@ -655,5 +655,94 @@ async fn maintenance_wait_keeps_the_caller_deadline_across_customer_routes() {
             observed.try_recv().is_err(),
             "cancelled request must never dispatch"
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_rides_out_guest_outages_and_latches_a_returning_guest() {
+    type Guest = futures_util::stream::BoxStream<'static, Result<wire::Status, Status>>;
+    let status = |incarnation: &str| wire::Status {
+        incarnation: incarnation.into(),
+        ..Default::default()
+    };
+    let update = HostUpdate::new();
+    let shutdown = CancellationToken::new();
+    let start = tokio::time::Instant::now();
+    // Each attempt: the guest is down, answers once then drops, or refuses.
+    let mut script = std::collections::VecDeque::from([
+        Some(Ok(status("first"))),
+        None,
+        None,
+        Some(Ok(status("restarted"))),
+        None,
+        Some(Err(Status::unimplemented("legacy guest"))),
+    ]);
+    let attempts = std::sync::Mutex::new(Vec::new());
+    let connect = || {
+        attempts.lock().unwrap().push(start.elapsed());
+        let next = script.pop_front().unwrap();
+        async move {
+            match next {
+                None => Err(Status::unavailable("guest is down")),
+                Some(Err(error)) => Err(error),
+                Some(Ok(status)) => {
+                    let guest: Guest = Box::pin(tokio_stream::iter([Ok(status)]));
+                    Ok((guest, None))
+                }
+            }
+        }
+    };
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+    update.relay(connect, sender, &shutdown).await;
+    let mut relayed = Vec::new();
+    while let Some(item) = receiver.recv().await {
+        relayed.push(
+            item.map(|status| (status.incarnation, status.customer_admission_held))
+                .map_err(|error| error.code()),
+        );
+    }
+    assert_eq!(
+        relayed,
+        [
+            Ok(("first".to_owned(), false)),
+            // The outage reached the observer as silence, not errors, and the
+            // returning guest's first status already holds admission.
+            Ok(("restarted".to_owned(), true)),
+            Err(tonic::Code::Unimplemented),
+        ]
+    );
+    let ms = Duration::from_millis;
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        [ms(0), ms(100), ms(300), ms(700), ms(1500), ms(2500)],
+        "reconnects back off from 100 ms to once per second"
+    );
+    assert!(update.admit_when_ready(None, &shutdown).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_waiting_on_a_down_guest_ends_with_its_observer_capture_or_shutdown() {
+    type Guest = futures_util::stream::BoxStream<'static, Result<wire::Status, Status>>;
+    for end in ["observer_left", "capture", "shutdown"] {
+        let update = HostUpdate::new();
+        let shutdown = CancellationToken::new();
+        let connect = || async { Err::<(Guest, _), _>(Status::unavailable("guest is down")) };
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let relay = update.relay(connect, sender, &shutdown);
+        tokio::pin!(relay);
+        tokio::select! {
+            _ = &mut relay => panic!("{end}: the relay gave up on a down guest"),
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+        let mut receiver = Some(receiver);
+        match end {
+            "observer_left" => drop(receiver.take()),
+            "capture" => update.admission.lock().unwrap().paused = true,
+            _ => shutdown.cancel(),
+        }
+        update.changed.notify_one();
+        tokio::time::timeout(Duration::from_millis(1), relay)
+            .await
+            .unwrap_or_else(|_| panic!("{end}: the relay still holds the subscriber"));
     }
 }

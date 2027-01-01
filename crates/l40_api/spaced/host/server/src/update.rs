@@ -335,12 +335,62 @@ impl HostUpdate {
         }
     }
 
+    /// Relays guest statuses to one observer until it leaves, the host shuts
+    /// down or capture pauses observation. The relay, not the observer,
+    /// reconnects to an unreachable guest, so the observer's stream stays open
+    /// through the outage and the returning guest's first status latches its
+    /// configuration hold before it is relayed.
+    async fn relay<S, F>(
+        &self,
+        mut connect: impl FnMut() -> F,
+        sender: tokio::sync::mpsc::Sender<Result<wire::Status, Status>>,
+        shutdown: &CancellationToken,
+    ) where
+        S: futures_util::Stream<Item = Result<wire::Status, Status>> + Unpin,
+        F: std::future::Future<
+                Output = Result<(S, Option<pplx_space_spaced_client::PinnedConnection>), Status>,
+            >,
+    {
+        // The first attempt is immediate. A guest that keeps failing or
+        // dropping its subscription is retried at most once per second.
+        let mut wait = Duration::ZERO;
+        loop {
+            let attempt = async {
+                tokio::select! {
+                    _ = sender.closed() => None,
+                    result = async {
+                        tokio::time::sleep(wait).await;
+                        connect().await
+                    } => Some(result),
+                }
+            };
+            let attempt = self.until_observation_pauses(attempt, shutdown).await;
+            wait = (wait * 2).clamp(GUEST_RECONNECT_INITIAL, GUEST_RECONNECT_CAP);
+            match attempt {
+                Ok(Some(Ok((stream, _pinned)))) => {
+                    if !self.forward_observation(stream, &sender, shutdown).await {
+                        return;
+                    }
+                }
+                Ok(Some(Err(error))) if guest_unreachable(&error) => {}
+                Ok(Some(Err(error))) => {
+                    let _ = sender.try_send(Err(error));
+                    return;
+                }
+                Ok(None) | Err(_) => return,
+            }
+        }
+    }
+
+    /// Forwards one guest subscription. Returns whether the guest ended it;
+    /// otherwise the observer left, capture paused observation or the host is
+    /// shutting down.
     async fn forward_observation(
         &self,
         mut stream: impl futures_util::Stream<Item = Result<wire::Status, Status>> + Unpin,
-        sender: tokio::sync::mpsc::Sender<Result<wire::Status, Status>>,
+        sender: &tokio::sync::mpsc::Sender<Result<wire::Status, Status>>,
         shutdown: &CancellationToken,
-    ) {
+    ) -> bool {
         loop {
             let changed = self.changed.notified();
             if self
@@ -349,41 +399,34 @@ impl HostUpdate {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .paused
             {
-                break;
+                return false;
             }
             let next = tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => break,
-                _ = sender.closed() => break,
+                _ = shutdown.cancelled() => return false,
+                _ = sender.closed() => return false,
                 _ = changed => continue,
                 value = futures_util::StreamExt::next(&mut stream) => value,
             };
-            match next {
-                Some(Ok(mut value)) => {
-                    {
-                        let mut state = self
-                            .admission
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        state.annotate_status(&mut value, true);
-                    }
-                    value.forward_ports = self.forwarding(&value.forward_ports);
-                    if !self
-                        .until_observation_pauses(sender.send(Ok(value)), shutdown)
-                        .await
-                        .is_ok_and(|sent| sent.is_ok())
-                    {
-                        break;
-                    }
-                }
-                _ => {
-                    // A transport disconnect is not evidence of a guest
-                    // restart. The next observed incarnation decides that.
-                    let _ = sender.try_send(Err(Status::unavailable(
-                        "guest metadata generation disconnected",
-                    )));
-                    break;
-                }
+            // A transport disconnect is not evidence of a guest restart. The
+            // next observed incarnation decides that.
+            let Some(Ok(mut value)) = next else {
+                return true;
+            };
+            {
+                let mut state = self
+                    .admission
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.annotate_status(&mut value, true);
+            }
+            value.forward_ports = self.forwarding(&value.forward_ports);
+            if !self
+                .until_observation_pauses(sender.send(Ok(value)), shutdown)
+                .await
+                .is_ok_and(|sent| sent.is_ok())
+            {
+                return false;
             }
         }
     }
@@ -402,6 +445,19 @@ impl HostUpdate {
             .try_acquire_owned()
             .map_err(|_| Status::unavailable("another maintenance or capture transition is active"))
     }
+}
+
+/// The relay's reconnect waits double from this up to [`GUEST_RECONNECT_CAP`],
+/// the cadence of the observer reconnects they replace.
+const GUEST_RECONNECT_INITIAL: Duration = Duration::from_millis(100);
+const GUEST_RECONNECT_CAP: Duration = Duration::from_secs(1);
+
+/// Whether a guest connection or subscription failed without a guest answer.
+fn guest_unreachable(error: &Status) -> bool {
+    matches!(
+        error.code(),
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+    )
 }
 
 fn admission_refused(message: &'static str) -> Status {
@@ -499,6 +555,28 @@ impl SpacedHostService {
         // have no configuration observer to release a newly latched hold.
         state.annotate_status(&mut result, observe_generation);
         Ok(result)
+    }
+
+    /// Opens the guest's status subscription, which sends the current status
+    /// first.
+    async fn guest_observation(
+        &self,
+    ) -> Result<
+        (
+            tonic::Streaming<wire::Status>,
+            Option<pplx_space_spaced_client::PinnedConnection>,
+        ),
+        Status,
+    > {
+        let (mut client, pinned) = self.update_client().await?;
+        let stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.subscribe(wire::StatusRequest {}),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("guest metadata subscription deadline"))??
+        .into_inner();
+        Ok((stream, pinned))
     }
 
     fn update_owner(&self, attempt: Option<&wire::Attempt>) -> Result<Owner, Status> {
@@ -748,33 +826,26 @@ impl GuestUpdate for SpacedHostService {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("metadata subscriber already connected"))?;
-        let setup = async {
-            let (mut client, pinned) = self.update_client().await?;
-            let initial = tokio::time::timeout(
-                Duration::from_secs(5),
-                client.subscribe(wire::StatusRequest {}),
-            )
-            .await
-            .map_err(|_| Status::deadline_exceeded("guest metadata subscription deadline"))??
-            .into_inner();
-            Ok::<_, Status>((initial, pinned))
-        };
-        let (initial, pinned) = self
-            .inner
+        // Capture refuses new observers. Otherwise the subscription opens
+        // without waiting for the guest, whose outages the relay rides out.
+        self.inner
             .update
-            .until_observation_pauses(setup, &self.inner.shutdown)
-            .await??;
+            .until_observation_pauses(std::future::ready(()), &self.inner.shutdown)
+            .await?;
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
         let service = self.clone();
         // The response receiver owns cancellation; shutdown and PrepareSuspend
         // also end acquisition before bridge invalidation/capture.
         self.inner.update.tasks.spawn(async move {
             let _permit = permit;
-            let _pinned = pinned;
             service
                 .inner
                 .update
-                .forward_observation(initial, sender, &service.inner.shutdown)
+                .relay(
+                    || service.guest_observation(),
+                    sender,
+                    &service.inner.shutdown,
+                )
                 .await;
         });
         Ok(Response::new(Box::pin(

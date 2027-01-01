@@ -10,9 +10,47 @@ use crate::state::SandboxState;
 use pplx_space_accounts::SandboxOwnerKind;
 use pplx_space_spaced_guest_protocol::proto::update as wire;
 use std::time::Duration;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tonic::Status;
+
+const STATUS_RESYNC: Duration = Duration::from_secs(5);
+const STATUS_RESYNC_CAP: Duration = Duration::from_secs(60);
+
+/// Schedules the status reads that back up a subscription. The stream sends
+/// the current status first, so the first read waits a full period. While
+/// reads fail, nothing they could report is actionable, so they slow down
+/// until the stream or a read shows the guest again. A skipped configuration
+/// waits for the next read, so a streamed status also brings a distant read
+/// back to one period away.
+struct Resync {
+    period: Duration,
+    at: Instant,
+}
+
+impl Resync {
+    fn new(now: Instant) -> Self {
+        Self {
+            period: STATUS_RESYNC,
+            at: now + STATUS_RESYNC,
+        }
+    }
+
+    fn streamed(&mut self, now: Instant) {
+        self.period = STATUS_RESYNC;
+        self.at = self.at.min(now + STATUS_RESYNC);
+    }
+
+    fn read(&mut self, succeeded: bool, now: Instant) {
+        self.period = if succeeded {
+            STATUS_RESYNC
+        } else {
+            (self.period * 2).min(STATUS_RESYNC_CAP)
+        };
+        self.at = now + self.period;
+    }
+}
 
 impl SandboxManagerService {
     pub fn start_guest_configuration_observation(
@@ -106,12 +144,27 @@ impl SandboxManagerService {
                     }
                     Err(error) => return Err(error),
                 };
-                let mut resync = tokio::time::interval(Duration::from_secs(5));
+                let mut resync = Resync::new(Instant::now());
                 let mut replayed = None;
                 loop {
                     let seen = tokio::select! {
-                        value = stream.message() => value?.ok_or_else(|| Status::unavailable("metadata stream closed"))?,
-                        _ = resync.tick() => client.get_status(request(wire::StatusRequest {})).await?.into_inner(),
+                        value = stream.message() => {
+                            resync.streamed(Instant::now());
+                            value?.ok_or_else(|| Status::unavailable("metadata stream closed"))?
+                        },
+                        _ = tokio::time::sleep_until(resync.at) => {
+                            let status = client.get_status(request(wire::StatusRequest {})).await;
+                            resync.read(status.is_ok(), Instant::now());
+                            match status {
+                                Ok(status) => status.into_inner(),
+                                // spaced-host keeps the stream open while it
+                                // reconnects to an unreachable guest and relays
+                                // its first status, so the stream, not this
+                                // backstop, owns recovery.
+                                Err(error) if matches!(error.code(), tonic::Code::Unavailable | tonic::Code::DeadlineExceeded) => continue,
+                                Err(error) => return Err(error),
+                            }
+                        },
                     };
                     let current = self.lookup_sandbox(id)?;
                     if !current.state.is_unowned(SandboxState::Started) || current.node_execution_id != Some(execution) { return Ok::<_, Status>(()); }
@@ -191,3 +244,59 @@ impl SandboxManagerService {
 }
 
 pub(super) const SPACED_HOST_RELAUNCH_POLL: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_reads_slow_down_until_the_guest_shows_again() {
+        let start = Instant::now();
+        let mut resync = Resync::new(start);
+        assert_eq!(
+            resync.at,
+            start + STATUS_RESYNC,
+            "the stream's first status is fresh"
+        );
+        let s = Duration::from_secs;
+        let mut deadlines = Vec::new();
+        for (event, now) in [
+            ("fail", 0),
+            ("fail", 10),
+            ("fail", 30),
+            ("fail", 70),
+            ("fail", 130),
+            ("streamed", 136),
+            ("fail", 141),
+            ("streamed", 142),
+            ("ok", 147),
+            ("streamed", 148),
+            ("fail", 152),
+        ] {
+            let now = start + s(now);
+            match event {
+                "streamed" => resync.streamed(now),
+                read => resync.read(read == "ok", now),
+            }
+            deadlines.push(resync.at - start);
+        }
+        assert_eq!(
+            deadlines,
+            [
+                s(10),
+                s(30),
+                s(70),
+                s(130),
+                s(190),
+                // A streamed status brings the distant read forward and
+                // keeps a nearer one.
+                s(141),
+                s(151),
+                s(147),
+                s(152),
+                s(152),
+                s(162),
+            ]
+        );
+    }
+}

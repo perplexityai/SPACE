@@ -93,6 +93,7 @@ pub(super) type Calls = Vec<(&'static str, Option<Phase>)>;
 struct State {
     status: wire::Status,
     silent: bool,
+    subscription: Option<tokio::sync::mpsc::Sender<Result<wire::Status, Status>>>,
     script: HashMap<&'static str, VecDeque<Reply>>,
     phase: Box<dyn Fn() -> Option<Phase> + Send>,
 }
@@ -115,6 +116,7 @@ impl FakeGuest {
             state: Arc::new(Mutex::new(State {
                 status,
                 silent: false,
+                subscription: None,
                 script: HashMap::new(),
                 phase: Box::new(phase),
             })),
@@ -142,11 +144,26 @@ impl FakeGuest {
         self.calls.borrow().clone()
     }
 
-    /// The calls other than status reads.
+    /// The calls other than status reads and subscriptions.
     pub(super) fn mutations(&self) -> Calls {
         let mut calls = self.calls();
-        calls.retain(|(method, _)| *method != "GetStatus");
+        calls.retain(|(method, _)| !matches!(*method, "GetStatus" | "Subscribe"));
         calls
+    }
+
+    /// Sends the current status on the open subscription, as spaced-host
+    /// relays a guest that has just become reachable.
+    pub(super) async fn publish(&self) {
+        let (subscription, status) = {
+            let state = self.state.lock().unwrap();
+            (state.subscription.clone().unwrap(), state.status.clone())
+        };
+        subscription.send(Ok(status)).await.unwrap();
+    }
+
+    /// Changes the guest's status without a call.
+    pub(super) fn update(&self, change: impl FnOnce(&mut wire::Status)) {
+        change(&mut self.state.lock().unwrap().status);
     }
 
     /// Returns once a `method` call has arrived.
@@ -214,7 +231,7 @@ fn new_incarnation(status: &mut wire::Status) {
 
 #[tonic::async_trait]
 impl GuestUpdate for FakeGuest {
-    type SubscribeStream = tokio_stream::Empty<Result<wire::Status, Status>>;
+    type SubscribeStream = tokio_stream::wrappers::ReceiverStream<Result<wire::Status, Status>>;
 
     async fn get_status(
         &self,
@@ -240,11 +257,19 @@ impl GuestUpdate for FakeGuest {
         .await
     }
 
+    /// Opens a subscription that stays silent, as spaced-host's does while the
+    /// guest is unreachable, until the test publishes a status.
     async fn subscribe(
         &self,
         _: Request<wire::StatusRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
-        Err(Status::unimplemented("the driver does not subscribe"))
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let mut state = self.state.lock().unwrap();
+        let phase = (state.phase)();
+        self.calls
+            .send_modify(|calls| calls.push(("Subscribe", phase)));
+        state.subscription = Some(sender);
+        Ok(Response::new(receiver.into()))
     }
 
     async fn hold(&self, _: Request<wire::HoldRequest>) -> Result<Response<wire::Status>, Status> {
