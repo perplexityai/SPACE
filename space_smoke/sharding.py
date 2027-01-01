@@ -69,6 +69,7 @@ _DURATION_SECONDS = {
         "local.console_turns_away_non_operators": 15,
         "local.deferred_btrfs_send_capture_restores_cross_node": 13,
         "local.ecw_template_build_from_oci_boots": 36,
+        "local.egress_forward_rules_label_follows_node_ctl": 82,
         "local.encrypted_disk_forks": 58,
         "local.encrypted_resuspend_preserves_cow": 39,
         "local.forced_drain_evacuates_sandbox": 1,
