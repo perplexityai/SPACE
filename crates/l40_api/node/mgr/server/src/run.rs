@@ -814,6 +814,10 @@ pub async fn run(
     cli: NodeMgrRunConfig,
     shutdown_token: CancellationToken,
 ) -> Result<(), RunNodeMgrError> {
+    // A wrong value of the volume setting stops nothing: see `volume_devices_on`.
+    if let Err(error) = pplx_space_env_vars::volume_devices_from_env() {
+        tracing::error!(%error, "volumes are off on this node");
+    }
     // The file is shared with other node services. Parse it once; only the
     // sections owned by this daemon reject unknown fields.
     let file = read_node_config(&cli.config_path)?;

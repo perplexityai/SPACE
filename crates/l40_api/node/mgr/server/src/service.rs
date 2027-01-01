@@ -470,7 +470,13 @@ impl NodeManagerService {
             })
             .await
             .map_err(crate::slot_pool::PoolOpenError::StartupTask)??;
-        let disk_admission = std::sync::Arc::new(DiskAdmission::new(settings.disk_admission).await);
+        let disk_admission = std::sync::Arc::new(
+            DiskAdmission::new(
+                settings.disk_admission,
+                crate::disk_admission::volume_devices_on(),
+            )
+            .await,
+        );
         let startup_policy = settings.execution_policy;
         let record_path = settings.execution_policy_record;
         let execution_policy = task_tracker

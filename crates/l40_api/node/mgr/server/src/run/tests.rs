@@ -658,3 +658,32 @@ fn guest_egress_exceptions_the_packaged_policy_cannot_take_fail_startup() {
     })
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_wrong_volume_setting_reads_as_off_and_the_start_goes_past_config_parsing() {
+    if !pplx_space_test_env::enter_test_process(&[(
+        pplx_space_env_vars::VOLUME_DEVICES_ENV,
+        Some("True".as_ref()),
+    )]) {
+        return;
+    }
+    assert!(!crate::disk_admission::volume_devices_on());
+    // The config file parses and holds one value out of range on purpose: the
+    // start gets as far as refusing that value.
+    let directory = tempfile::tempdir().unwrap();
+    let mut cli = memory_cli_config(None);
+    cli.config_path = directory.path().join("node.toml");
+    std::fs::write(
+        &cli.config_path,
+        "[sandbox_cgroup]\ncpu_weight_per_vcpu = 0",
+    )
+    .unwrap();
+    let stopped = run(cli, CancellationToken::new()).await.unwrap_err();
+    assert!(
+        matches!(
+            stopped,
+            RunNodeMgrError::SandboxCgroupCpuWeightOutOfRange(0)
+        ),
+        "{stopped}"
+    );
+}

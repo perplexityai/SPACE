@@ -1,4 +1,6 @@
-use super::{env_destructive_gate, env_flag, valid_positive_f64};
+use super::{
+    InvalidVolumeDevices, env_destructive_gate, env_flag, valid_positive_f64, volume_devices,
+};
 
 #[test]
 fn valid_positive_f64_accepts_only_finite_positive() {
@@ -46,5 +48,16 @@ fn unset_empty_and_garbage_fall_back_to_the_default() {
     for raw in [None, Some(""), Some("   "), Some("garbage"), Some("2")] {
         assert!(!env_flag(raw, false), "{raw:?} must keep default false");
         assert!(env_flag(raw, true), "{raw:?} must keep default true");
+    }
+}
+
+#[test]
+fn only_true_false_and_unset_are_values_of_the_volume_setting() {
+    let read = |raw: &str| volume_devices(Some(raw.as_ref()));
+    assert_eq!(volume_devices(None), Ok(false));
+    assert_eq!(read("false"), Ok(false));
+    assert_eq!(read("true"), Ok(true));
+    for bad in ["", "True", "1", "on", " true", "true\n"] {
+        assert_eq!(read(bad), Err(InvalidVolumeDevices), "{bad:?}");
     }
 }

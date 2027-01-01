@@ -39,6 +39,30 @@ pub fn env_flag_var(name: &str, default: bool) -> bool {
     env_flag(std::env::var(name).ok().as_deref(), default)
 }
 
+/// The node programs' setting for the volumes of one machine.
+pub const VOLUME_DEVICES_ENV: &str = "SPACE_VOLUME_DEVICES";
+
+/// [`VOLUME_DEVICES_ENV`] is set to something other than `true` or `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{} must be true, false or unset", VOLUME_DEVICES_ENV)]
+pub struct InvalidVolumeDevices;
+
+/// Whether [`VOLUME_DEVICES_ENV`] turns volumes on. Only `true`, `false` and
+/// unset, which is off, are values. Anything else is [`InvalidVolumeDevices`],
+/// which node-manager logs as an error and reads as off.
+pub fn volume_devices(raw: Option<&std::ffi::OsStr>) -> Result<bool, InvalidVolumeDevices> {
+    match raw.map(std::ffi::OsStr::as_encoded_bytes) {
+        None | Some(b"false") => Ok(false),
+        Some(b"true") => Ok(true),
+        Some(_) => Err(InvalidVolumeDevices),
+    }
+}
+
+/// [`volume_devices`] of this process.
+pub fn volume_devices_from_env() -> Result<bool, InvalidVolumeDevices> {
+    volume_devices(std::env::var_os(VOLUME_DEVICES_ENV).as_deref())
+}
+
 /// Gate for DESTRUCTIVE paths: enabled only when unset or explicitly
 /// truthy. Unlike [`env_flag`], falsy and unrecognized values BOTH read
 /// as disabled — an emergency kill-switch flip with a typo must stop the
