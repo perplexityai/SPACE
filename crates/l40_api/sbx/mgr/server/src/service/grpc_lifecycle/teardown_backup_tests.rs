@@ -1966,7 +1966,7 @@ async fn teardown_resumer_rotates_past_blocked_residents(#[case] backed_resident
             }
             let (pin, job) = stage(later, backed_resident);
             if backed_resident {
-                crate::db::defer_teardown_suspend_retry(&db, &id, generation, "waiting for backup")
+                crate::db::defer_teardown_suspend_retry(&db, job.job_id, "waiting for backup")
                     .unwrap();
                 teardown_suspend_backoff_expired(&db, &id, 60);
                 crate::db::mark_local_artifact_backup_completed(&db, &pin.to_string()).unwrap();

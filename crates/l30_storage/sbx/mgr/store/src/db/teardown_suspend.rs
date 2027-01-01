@@ -9,6 +9,13 @@ pub const PLANNED_TEARDOWN_SUSPEND_OPERATION: &str = "planned_teardown";
 pub(super) const TEARDOWN_SUSPEND_SUPERSEDED_REASON: &str =
     "superseded by a newer local execution lease";
 
+/// The error of a job [`advance_teardown_suspend_lease`] ends at its own
+/// generation. Unlike any other failure, it lets a later request open a new
+/// job once the activation has settled (see
+/// [`teardown_suspend_retry_admissible`]).
+pub(super) const TEARDOWN_SUSPEND_ENDED_BY_ACTIVATION_REASON: &str =
+    "ended by an activation at its generation";
+
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 struct TeardownSuspendJobPayload {
     execution_generation: ExecutionGeneration,
@@ -25,6 +32,17 @@ pub struct TeardownSuspendOperation {
 }
 
 pub type SupersededTeardownGeneration = Option<ExecutionGeneration>;
+
+/// What a request to run a generation's teardown job did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TeardownSuspendClaim {
+    /// The generation's job is running. An older generation's job it replaced
+    /// is named.
+    Running(SupersededTeardownGeneration),
+    /// An activation ended the generation's last job, and the sandbox can't
+    /// take another as it is now. Nothing was written.
+    AwaitingActivation,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TeardownSuspendOperationStatus {
@@ -116,7 +134,7 @@ pub fn bind_suspended_teardown_operation(
     conn: &Connection,
     id: &str,
     execution_generation: ExecutionGeneration,
-) -> Result<SupersededTeardownGeneration> {
+) -> Result<TeardownSuspendClaim> {
     let tx = immediate_transaction(conn)?;
     let has_suspended_artifact = tx.query_row(
         "SELECT EXISTS (
@@ -136,13 +154,57 @@ pub fn bind_suspended_teardown_operation(
         |row| row.get::<_, bool>(0),
     )?;
     if !has_suspended_artifact {
-        return Err(Error::no_rows());
+        return refused_teardown_suspend_claim(&tx, id, execution_generation);
     }
-    let claim = ensure_teardown_suspend_operation(&tx, id, execution_generation)?;
+    run_teardown_suspend_operation(tx, id, execution_generation)
+}
+
+fn run_teardown_suspend_operation(
+    tx: Transaction<'_>,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+) -> Result<TeardownSuspendClaim> {
+    let superseded = match ensure_teardown_suspend_operation(&tx, id, execution_generation) {
+        Err(error) if error.is_no_rows() => {
+            return refused_teardown_suspend_claim(&tx, id, execution_generation);
+        }
+        superseded => superseded?,
+    };
     mark_teardown_suspend_operation_running(&tx, id, execution_generation)?;
     tx.commit()?;
-    emit_teardown_suspend_lease_claim(id, execution_generation, claim);
-    Ok(claim)
+    emit_teardown_suspend_lease_claim(id, execution_generation, superseded);
+    Ok(TeardownSuspendClaim::Running(superseded))
+}
+
+/// Whether the sandbox's runtime or its latest teardown job is of a newer
+/// generation.
+fn newer_generation_owns_teardown(
+    conn: &Connection,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+) -> Result<bool> {
+    let runtime = runtime_execution_generation(conn, id)?;
+    let job = latest_teardown_suspend_operation(conn, id)?.map(|job| job.execution_generation);
+    Ok(runtime
+        .into_iter()
+        .chain(job)
+        .any(|generation| generation > execution_generation))
+}
+
+/// Why the sandbox can't take the generation's job, read in the transaction
+/// that found it can't. A newer generation is an invalid-query error.
+fn refused_teardown_suspend_claim(
+    conn: &Connection,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+) -> Result<TeardownSuspendClaim> {
+    if newer_generation_owns_teardown(conn, id, execution_generation)? {
+        return Err(Error::invalid_query());
+    }
+    if !teardown_suspend_ended_by_activation(conn, id, execution_generation)? {
+        return Err(Error::no_rows());
+    }
+    Ok(TeardownSuspendClaim::AwaitingActivation)
 }
 
 pub(super) fn ensure_teardown_suspend_operation(
@@ -150,13 +212,7 @@ pub(super) fn ensure_teardown_suspend_operation(
     id: &str,
     execution_generation: ExecutionGeneration,
 ) -> Result<SupersededTeardownGeneration> {
-    if runtime_execution_generation(conn, id)?.is_some_and(|current| current > execution_generation)
-    {
-        return Err(Error::invalid_query());
-    }
-    if latest_teardown_suspend_operation(conn, id)?
-        .is_some_and(|latest| latest.execution_generation > execution_generation)
-    {
+    if newer_generation_owns_teardown(conn, id, execution_generation)? {
         return Err(Error::invalid_query());
     }
     if latest_teardown_suspend_operation(conn, id)?.is_some_and(|latest| {
@@ -245,13 +301,9 @@ pub fn begin_teardown_suspend_operation(
     conn: &Connection,
     id: &str,
     execution_generation: ExecutionGeneration,
-) -> Result<SupersededTeardownGeneration> {
+) -> Result<TeardownSuspendClaim> {
     let tx = immediate_transaction(conn)?;
-    let claim = ensure_teardown_suspend_operation(&tx, id, execution_generation)?;
-    mark_teardown_suspend_operation_running(&tx, id, execution_generation)?;
-    tx.commit()?;
-    emit_teardown_suspend_lease_claim(id, execution_generation, claim);
-    Ok(claim)
+    run_teardown_suspend_operation(tx, id, execution_generation)
 }
 
 pub(super) fn mark_teardown_suspend_operation_running(
@@ -309,6 +361,11 @@ pub fn stage_teardown_suspend_artifact(
     Ok(())
 }
 
+/// End the active teardown suspend of the runtime an activation replaces.
+/// Called in the transaction that writes the new runtime, so the job ends only
+/// if that write lands. A job at the activation's own generation ends too,
+/// whichever pod it was opened for. That job isn't returned, since no other
+/// generation took it over.
 pub(super) fn advance_teardown_suspend_lease(
     conn: &Connection,
     sandbox_id: &str,
@@ -329,15 +386,13 @@ pub(super) fn advance_teardown_suspend_lease(
 
     let mut superseded_generation = None;
     if let Some(active) = active_teardown_suspend_operation(conn, sandbox_id)? {
-        if active.execution_generation == execution_generation {
-            return Ok(superseded_generation);
-        }
-        superseded_generation = Some(active.execution_generation);
-        super::store_job_failures::fail_job_permanent(
-            conn,
-            &active.job_id,
-            TEARDOWN_SUSPEND_SUPERSEDED_REASON,
-        )?;
+        let reason = if active.execution_generation == execution_generation {
+            TEARDOWN_SUSPEND_ENDED_BY_ACTIVATION_REASON
+        } else {
+            superseded_generation = Some(active.execution_generation);
+            TEARDOWN_SUSPEND_SUPERSEDED_REASON
+        };
+        super::store_job_failures::fail_job_permanent(conn, &active.job_id, reason)?;
     }
 
     Ok(superseded_generation)

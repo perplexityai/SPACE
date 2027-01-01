@@ -48,17 +48,21 @@ impl std::fmt::Display for TeardownSuspendFailure {
 
 db_private_outside_tests! {
     /// A recovered resident may start a fresh attempt; retained artifacts and
-    /// in-flight cleanup cannot supply that authority, even for the same generation.
+    /// in-flight cleanup cannot supply that authority, even for the same
+    /// generation. A suspended sandbox may start one only if an activation
+    /// ended the generation's last attempt.
     fn teardown_suspend_retry_admissible(
         conn: &Connection,
         id: &str,
         generation: ExecutionGeneration,
     ) -> Result<bool> {
+        let ended = teardown_suspend_ended_by_activation(conn, id, generation)?;
         conn.query_row(
             sql!(
                 "SELECT EXISTS (
                  SELECT 1 FROM sandboxes s
-                  WHERE s.id = ?1 AND s.state IN ('started', 'paused')
+                  WHERE s.id = ?1
+                    AND (s.state IN ('started', 'paused') OR (?3 AND s.state = 'suspended'))
                     AND s.space_api_route_execution_generation = ?2
                     AND s.cleanup_completion IS NULL AND s.cleanup_keep_filesystem IS NULL
                     AND NOT EXISTS (
@@ -66,7 +70,36 @@ db_private_outside_tests! {
                     )
              )"
             ),
-            params![id, generation.get()],
+            params![id, generation.get(), ended],
+            |row| row.get(0),
+        )
+    }
+}
+
+db_private_outside_tests! {
+    /// Whether the newest teardown-suspend job is `generation`'s and an
+    /// activation ended it.
+    fn teardown_suspend_ended_by_activation(
+        conn: &Connection,
+        id: &str,
+        generation: ExecutionGeneration,
+    ) -> Result<bool> {
+        let Some(latest) = super::latest_teardown_suspend_operation(conn, id)? else {
+            return Ok(false);
+        };
+        if latest.execution_generation != generation {
+            return Ok(false);
+        }
+        conn.query_row(
+            sql!(
+                "SELECT EXISTS (
+                 SELECT 1 FROM jobs WHERE job_id = ?1 AND status = 'failed' AND error = ?2
+             )"
+            ),
+            params![
+                latest.job_id,
+                super::TEARDOWN_SUSPEND_ENDED_BY_ACTIVATION_REASON
+            ],
             |row| row.get(0),
         )
     }
@@ -81,10 +114,14 @@ pub fn fail_teardown_suspend_operation(
     fail_operation(conn, id, generation, reason, None)
 }
 
+/// Fail `job_id` because the backup of `failed_artifact` can't complete. A
+/// restored sandbox still pins the artifact it was restored from, so the job
+/// that met the refusal is named: a later job captures its own artifact.
 pub fn fail_teardown_suspend_backup_operation(
     conn: &Connection,
     id: &str,
     generation: ExecutionGeneration,
+    job_id: JobId,
     failed_artifact: LocalArtifactId,
 ) -> Result<bool> {
     fail_operation(
@@ -92,7 +129,7 @@ pub fn fail_teardown_suspend_backup_operation(
         id,
         generation,
         TeardownSuspendFailure::BackupUnavailable,
-        Some(failed_artifact),
+        Some((job_id, failed_artifact)),
     )
 }
 
@@ -101,14 +138,17 @@ fn fail_operation(
     id: &str,
     generation: ExecutionGeneration,
     reason: TeardownSuspendFailure,
-    failed_artifact: Option<LocalArtifactId>,
+    failed_backup: Option<(JobId, LocalArtifactId)>,
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
     let changed = if let Some(operation) = active_teardown_suspend_operation(&tx, id)? {
         if operation.execution_generation == generation {
             // Closing the only driver also closes its opportunity to publish
             // eviction evidence. Keep that evidence atomic with job failure.
-            if let Some(failed_artifact) = failed_artifact {
+            if let Some((job_id, failed_artifact)) = failed_backup {
+                if operation.job_id != job_id {
+                    return Ok(false);
+                }
                 let owns_artifact = super::teardown_suspend_status(&tx, id)?
                     .and_then(|status| status.artifact)
                     .is_some_and(|artifact| artifact.local_artifact_id == failed_artifact);
@@ -191,25 +231,18 @@ pub fn reconcile_terminal_teardown_suspend_jobs(conn: &Connection) -> Result<usi
 
 const TEARDOWN_SUSPEND_RETRY_DELAY_SECS: i64 = 30;
 
-/// Persist retry pacing on the generation's existing job, so daemon restarts
-/// and frequent shim polls cannot turn a blocked backup into a tight loop.
-pub fn defer_teardown_suspend_retry(
-    conn: &Connection,
-    id: &str,
-    generation: ExecutionGeneration,
-    error: &str,
-) -> Result<()> {
-    if let Some(operation) = active_teardown_suspend_operation(conn, id)?
-        && operation.execution_generation == generation
-    {
-        conn.execute(
-            sql!(
-                "UPDATE jobs SET next_attempt_at = datetime('now', '+' || ?3 || ' seconds'), error = ?2
+/// Persist retry pacing on the job a drive worked on, so daemon restarts and
+/// frequent shim polls cannot turn a blocked backup into a tight loop. Does
+/// nothing once that job has ended, even if another is active at its
+/// generation.
+pub fn defer_teardown_suspend_retry(conn: &Connection, job_id: JobId, error: &str) -> Result<()> {
+    conn.execute(
+        sql!(
+            "UPDATE jobs SET next_attempt_at = datetime('now', '+' || ?3 || ' seconds'), error = ?2
               WHERE job_id = ?1 AND status IN ('pending', 'running')"
-            ),
-            params![operation.job_id, error, TEARDOWN_SUSPEND_RETRY_DELAY_SECS],
-        )?;
-    }
+        ),
+        params![job_id, error, TEARDOWN_SUSPEND_RETRY_DELAY_SECS],
+    )?;
     Ok(())
 }
 

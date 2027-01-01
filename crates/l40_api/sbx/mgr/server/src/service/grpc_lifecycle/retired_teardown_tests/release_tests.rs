@@ -26,6 +26,7 @@ async fn backup_refused_for_the_retired_generation_releases_the_teardown() {
                 service.settle_teardown_suspend_driver_failure(
                     refused.sandbox_id,
                     generation(GENERATION),
+                    service.latest_teardown_job(refused.sandbox_id),
                     Err(refused.error.clone()),
                     None,
                     Some(refused.staged),
@@ -96,6 +97,7 @@ async fn backup_refusal_without_a_release_verdict_releases_nothing() {
         .settle_teardown_suspend_driver_failure(
             refused.sandbox_id,
             generation(GENERATION),
+            service.latest_teardown_job(refused.sandbox_id),
             Err(refused.error.clone()),
             Some(&OrgSnapshotConfigResolution::Absent),
             None,
@@ -150,6 +152,7 @@ async fn release_for_a_row_that_moved_on_records_the_drive_failure() {
         .settle_teardown_suspend_driver_failure(
             refused.sandbox_id,
             generation(GENERATION),
+            service.latest_teardown_job(refused.sandbox_id),
             Err(refused.error.clone()),
             Some(&OrgSnapshotConfigResolution::Absent),
             Some(refused.staged),
@@ -194,6 +197,7 @@ async fn held_release_counts_a_skip() {
             .settle_teardown_suspend_driver_failure(
                 refused.sandbox_id,
                 generation(GENERATION),
+                service.latest_teardown_job(refused.sandbox_id),
                 Err(refused.error.clone()),
                 Some(&OrgSnapshotConfigResolution::Absent),
                 Some(refused.staged),
@@ -285,6 +289,7 @@ async fn release_proves_an_unstamped_artifact_backed() {
             service.settle_teardown_suspend_driver_failure(
                 refused.sandbox_id,
                 generation(GENERATION),
+                service.latest_teardown_job(refused.sandbox_id),
                 Err(refused.error.clone()),
                 None,
                 Some(refused.staged),
@@ -332,6 +337,7 @@ async fn release_without_a_backed_copy_is_held() {
                 .settle_teardown_suspend_drive(
                     refused.sandbox_id,
                     generation(GENERATION),
+                    service.latest_teardown_job(refused.sandbox_id),
                     Err(refused.error.clone()),
                 )
                 .await;

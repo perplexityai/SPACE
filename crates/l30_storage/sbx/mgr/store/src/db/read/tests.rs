@@ -803,6 +803,18 @@ fn cases() -> Vec<Case> {
             expected: [T, E, T, T],
         },
         Case {
+            accessor: "teardown.ended_by_activation",
+            view: |s| flag(s.main().teardown().ended_by_activation(generation())),
+            old: |s| {
+                flag(crate::db::teardown_suspend_ended_by_activation(
+                    &s.conn,
+                    s.main_text(),
+                    generation(),
+                ))
+            },
+            expected: [F, E, F, F],
+        },
+        Case {
             accessor: "teardown.retry_admissible",
             view: |s| flag(s.view(&s.paused).teardown().retry_admissible(generation())),
             old: |s| {
