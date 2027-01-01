@@ -126,6 +126,36 @@ async fn insert_cold_create_placed(
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> TestResult {
+    insert_create(pool, sandbox_id, None).await?;
+    pplx_space_sandbox_store::create::record_created_placement(pool, sandbox_id, node_id).await?;
+    Ok(())
+}
+
+/// Insert a fork's `k8s` create, which restores a disk under `operation_id`'s
+/// ten-minute lease, and place it on `node_id` as its pod's schedule does.
+async fn insert_fork_create_placed(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    operation_id: Uuid,
+) -> TestResult {
+    insert_create(pool, sandbox_id, Some((operation_id, 600))).await?;
+    pplx_space_sandbox_store::wake::record_pod_node_placement(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        node_id,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Insert an unplaced `k8s` create: `creating`, or `restoring` under
+/// `restore_lease`'s token for its seconds.
+async fn insert_create(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    restore_lease: Option<(Uuid, i64)>,
+) -> TestResult {
     let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
     pplx_space_sandbox_store::insert_unplaced(
         pool,
@@ -151,11 +181,10 @@ async fn insert_cold_create_placed(
             activating_client_id: None,
         },
         false,
-        None,
-        0,
+        restore_lease.map(|(token, _)| token),
+        restore_lease.map_or(0, |(_, seconds)| seconds),
     )
     .await?;
-    pplx_space_sandbox_store::create::record_created_placement(pool, sandbox_id, node_id).await?;
     Ok(())
 }
 

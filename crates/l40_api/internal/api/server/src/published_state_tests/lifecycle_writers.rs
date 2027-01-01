@@ -51,7 +51,7 @@ use super::support::{
 };
 use super::{
     claim_activation_attempt, finalize_cold_create_started, insert_cold_create_placed,
-    set_activation_attempt,
+    insert_fork_create_placed, set_activation_attempt,
 };
 use crate::proto::PublishedSandboxState;
 use crate::publish_sandbox_states;
@@ -366,6 +366,77 @@ async fn stopped_report_leaves_a_stopped_re_placement_to_the_drain() -> TestResu
             );
         }
     }
+    Ok(())
+}
+
+/// A fork's create restores its disk before it boots the guest, and its node
+/// reports `stopped` in between. While the create's restore lease is live, that
+/// report leaves the row `restoring`, so the create's finalize still wins.
+#[tokio::test(flavor = "current_thread")]
+async fn stopped_report_leaves_a_live_fork_create_to_its_finalize() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let sandbox_id = SandboxId::new();
+    let operation_id = Uuid::now_v7();
+    insert_fork_create_placed(pool, sandbox_id, node_id, operation_id).await?;
+    insert_k8s_execution(pool, sandbox_id, 7, "running", Some("100.64.0.7")).await?;
+    let before = row(pool, sandbox_id).await?;
+    assert_eq!(before.lifecycle, "restoring");
+
+    publish(
+        pool,
+        node_id,
+        published_sandbox_state(sandbox_id, "stopped"),
+    )
+    .await?;
+    assert_eq!(row(pool, sandbox_id).await?, before);
+
+    assert!(
+        pplx_space_sandbox_store::create::finalize_created(
+            pool,
+            sandbox_id,
+            "started",
+            "on_node",
+            Some(node_id),
+            true,
+            Some(operation_id),
+        )
+        .await?,
+        "the create still owns the row it is restoring"
+    );
+    assert_eq!(row(pool, sandbox_id).await?.lifecycle, "started");
+
+    // The finished create protects nothing: a later stop converges.
+    publish(
+        pool,
+        node_id,
+        published_sandbox_state(sandbox_id, "stopped"),
+    )
+    .await?;
+    assert_eq!(row(pool, sandbox_id).await?.lifecycle, "stopped");
+    Ok(())
+}
+
+/// A fork's create whose restore lease ran out has no owner left to finalize
+/// it, so its node's `stopped` report converges the row.
+#[tokio::test(flavor = "current_thread")]
+async fn stopped_report_converges_a_fork_create_whose_lease_lapsed() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let sandbox_id = SandboxId::new();
+    insert_fork_create_placed(pool, sandbox_id, node_id, Uuid::now_v7()).await?;
+    insert_k8s_execution(pool, sandbox_id, 7, "running", Some("100.64.0.7")).await?;
+    pplx_space_sandbox_test_fixtures::aged::restore_lease_lapsed(pool, sandbox_id).await?;
+
+    publish(
+        pool,
+        node_id,
+        published_sandbox_state(sandbox_id, "stopped"),
+    )
+    .await?;
+    assert_eq!(row(pool, sandbox_id).await?.lifecycle, "stopped");
     Ok(())
 }
 
