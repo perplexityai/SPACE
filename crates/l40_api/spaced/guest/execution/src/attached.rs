@@ -128,11 +128,7 @@ impl ExecutionService {
             ));
         }
 
-        // An empty field in the account database means this shell.
-        let shell = match account.shell() {
-            shell if shell.as_os_str().is_empty() => std::path::Path::new("/bin/sh"),
-            shell => shell,
-        };
+        let shell = account.login_shell();
         let (mut command, executable) = match program {
             AttachedProgram::LoginShell => {
                 let mut command = Command::new(shell);

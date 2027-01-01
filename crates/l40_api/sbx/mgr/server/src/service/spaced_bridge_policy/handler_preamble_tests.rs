@@ -404,6 +404,10 @@ fn process_id(payload: Payload) -> String {
 
 dispatch!(ping_guest: spaced_ping_guest(SpacedPingGuestRequest));
 dispatch!(get_status: spaced_get_status(SpacedGetStatusRequest));
+use crate::proto::SpacedDiscoverRequest;
+dispatch!(discover: spaced_discover(SpacedDiscoverRequest), ops::DiscoverRequest::default());
+use crate::proto::SpacedWalkRequest;
+dispatch!(walk: spaced_walk(SpacedWalkRequest), ops::WalkRequest::default());
 dispatch!(stat: spaced_stat(SpacedStatRequest), ops::StatRequest::default());
 dispatch!(list: spaced_list(SpacedListRequest), ops::ListRequest::default());
 dispatch!(read: spaced_read(SpacedReadRequest), ops::ReadRequest::default());
@@ -560,6 +564,8 @@ const MUTATING_WAKE_HANDLERS: &[Handler] = &[
 ];
 
 const READ_ONLY_WAKE_HANDLERS: &[Handler] = &[
+    operator(SpacedRpc::Discover, &[], discover),
+    fenced(operator(SpacedRpc::Walk, &[], walk)),
     operator(SpacedRpc::Stat, &[], stat),
     fenced(operator(SpacedRpc::List, &[], list)),
     fenced(operator(SpacedRpc::Read, &[], read)),

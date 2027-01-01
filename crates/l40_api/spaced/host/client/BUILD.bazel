@@ -12,6 +12,7 @@ space_rust_library(
         "src/process.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/guest/capability:lib": "pplx_space_guest_capability",
         "//crates/l10_foundation/pii:lib": "pplx_space_pii",
         "//crates/l20_domain/guest/config:lib": "pplx_space_guest_config",
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
@@ -26,6 +27,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/guest/capability:lib",
         "//crates/l10_foundation/pii:lib",
         "//crates/l20_domain/guest/config:lib",
         "//crates/l20_domain/guest/process:lib",
@@ -55,6 +57,7 @@ space_rust_test(
         "src/tests.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/guest/capability:lib": "pplx_space_guest_capability",
         "//crates/l10_foundation/pii:lib": "pplx_space_pii",
         "//crates/l20_domain/guest/config:lib": "pplx_space_guest_config",
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
@@ -69,6 +72,7 @@ space_rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/guest/capability:lib",
         "//crates/l10_foundation/pii:lib",
         "//crates/l20_domain/guest/config:lib",
         "//crates/l20_domain/guest/process:lib",

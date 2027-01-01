@@ -94,6 +94,15 @@ impl BridgeGuestMeta for ReadyWaitGuest {
         }))
     }
 
+    async fn discover(
+        &self,
+        _: Request<pplx_space_spaced_guest_protocol::proto::bridge_guest::DiscoverRequest>,
+    ) -> Result<
+        Response<pplx_space_spaced_guest_protocol::proto::bridge_guest::DiscoverResponse>,
+        Status,
+    > {
+        Err(Status::unimplemented("discover"))
+    }
     async fn configure_process_env(
         &self,
         _request: Request<BridgeGuestConfigureProcessEnvRequest>,

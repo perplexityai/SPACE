@@ -11,6 +11,12 @@ pub mod operations {
     pub use pplx_space_spaced_guest_protocol::proto::operations::*;
 }
 
+pub mod platform {
+    pub use pplx_space_spaced_guest_protocol::proto::platform::{
+        GuestOperation, GuestOs, GuestPlatformDescriptor,
+    };
+}
+
 #[allow(clippy::large_enum_variant)]
 pub mod proto {
     tonic::include_proto!("space.sandbox.manager.v1");

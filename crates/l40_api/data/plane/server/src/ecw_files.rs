@@ -555,6 +555,7 @@ pub(super) async fn filesystem_stat(
     let message = SpacedStatRequest {
         sandbox_id: route.sandbox_id.to_string(),
         operation: Some(spaced_ops::StatRequest {
+            resolve: false,
             path,
             user: user.map(|user| user.as_str().to_string()),
         }),
@@ -744,6 +745,7 @@ async fn stat_path(
     let message = SpacedStatRequest {
         sandbox_id: route.sandbox_id.to_string(),
         operation: Some(spaced_ops::StatRequest {
+            resolve: false,
             path,
             user: user.map(|user| user.as_str().to_string()),
         }),

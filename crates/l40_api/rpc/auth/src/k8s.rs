@@ -715,6 +715,8 @@ fn guest_bridge_method(role: NodeRole, path: &str) -> bool {
         method,
         "SpacedGetStatus"
             | "SpacedWaitReady"
+            | "SpacedDiscover"
+            | "SpacedWalk"
             | "SpacedStat"
             | "SpacedList"
             | "SpacedRead"

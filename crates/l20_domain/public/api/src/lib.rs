@@ -958,10 +958,25 @@ pub enum DataPlaneServerFrame {
     Stdout {
         seq: u64,
         data_base64: String,
+        /// Bytes the process wrote to this stream before `data_base64`,
+        /// counted from its start. After a stream skips output, the next
+        /// frame's `offset` tells how many bytes of that stream were lost.
+        /// Omitted by sandboxes that do not report it.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        offset: Option<u64>,
     },
     Stderr {
         seq: u64,
         data_base64: String,
+        /// As on `stdout`, for standard error.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        offset: Option<u64>,
     },
     InputAccepted {
         seq: u64,
@@ -1792,6 +1807,27 @@ pub struct SandboxStatsResponse {
     pub bytes_forwarded: u64,
 }
 
+/// What a command starts with in a sandbox, for one guest user: enough to
+/// choose a shell and write paths without running a probe command. It grants
+/// nothing, and does not promise that the shell can run.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxLaunchContext {
+    /// `linux` or `windows`.
+    pub os: String,
+    /// The guest's CPU architecture, such as `x86_64` or `aarch64`.
+    pub architecture: String,
+    pub home_directory: String,
+    /// Where a command created without `cwd` starts.
+    pub working_directory: String,
+    /// The user's login shell. Absent where accounts have none, as on Windows.
+    pub login_shell: Option<String>,
+    /// How long after a command exits its output can still be read, in SPACE
+    /// compact syntax such as `15m`. Size limits can drop output sooner.
+    /// Absent when the sandbox does not report it.
+    pub output_retention: Option<String>,
+}
+
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PortExposure {
@@ -2116,6 +2152,12 @@ pub struct CreateProtocolSessionRequest {
 pub struct FileStatRequest {
     pub path: String,
     pub user: Option<String>,
+    /// Follow symlinks and describe the target: `entry.path` is its absolute
+    /// path with no symlink, `.` or `..` component. Off by default, which
+    /// describes the path itself and keeps its spelling. A sandbox whose
+    /// runtime cannot resolve paths refuses the request.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub resolve: bool,
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -2123,6 +2165,37 @@ pub struct FileStatRequest {
 pub struct FileListRequest {
     pub path: String,
     pub depth: Option<u32>,
+    pub user: Option<String>,
+}
+
+/// A bounded walk of the tree under `path`. Symbolic links are listed, not
+/// followed.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileWalkRequest {
+    pub path: String,
+    /// Levels below `path`; 1 is its own entries. Absent is unlimited.
+    pub depth: Option<u32>,
+    /// Globs relative to `path`; an entry of any kind is returned when one
+    /// matches it. Empty returns every entry. `*` stops at a path separator:
+    /// `*.rs` matches entries of `path`, and `**/*.rs` entries at any depth.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub include_globs: Vec<String>,
+    /// Globs relative to `path`. A matching entry is left out, and a matching
+    /// directory is not entered, so it costs nothing to examine.
+    /// `**/node_modules` skips that directory at any depth;
+    /// `**/node_modules/**` matches only what is inside one, which is still
+    /// examined.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exclude_globs: Vec<String>,
+    /// The kinds of entry to return. Empty returns every kind. Directories
+    /// are entered whether or not they are returned.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub types: Vec<FileType>,
+    /// The most entries to return and to examine. Absent, or above the
+    /// sandbox's own bound, uses that bound.
+    pub max_results: Option<u32>,
+    pub max_scanned: Option<u32>,
     pub user: Option<String>,
 }
 
@@ -2140,7 +2213,13 @@ pub struct FileReadRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileWriteRequest {
     pub path: String,
-    pub data_base64: String,
+    /// What an ordinary write writes. A request carries this or `publish`,
+    /// never both.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub data_base64: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub append: bool,
     pub user: Option<String>,
@@ -2148,6 +2227,30 @@ pub struct FileWriteRequest {
     /// `files:mkdir` does. Off by default: a missing parent is not found.
     #[cfg_attr(feature = "serde", serde(default))]
     pub parents: bool,
+    /// Content published with explicit permission bits. It takes the place
+    /// of `data_base64`, which a server that predates it requires: that
+    /// server refuses the write instead of publishing the file with other
+    /// permissions. Refused with `append`, and by a sandbox whose runtime
+    /// cannot apply the mode.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub publish: Option<FilePublish>,
+    /// Never accepted: permission bits travel in `publish`. Read so that a
+    /// request carrying it here is refused, where it would be ignored.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing))]
+    pub mode: Option<u32>,
+}
+
+/// A write's content and the permission bits (0 to 0o777) it is published
+/// with. Both are required, and no other field is accepted.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FilePublish {
+    pub data_base64: String,
+    pub mode: u32,
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -2297,12 +2400,32 @@ pub struct FileInfo {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileStatResponse {
     pub entry: FileInfo,
+    /// `entry` describes the target a `resolve` request asked for. A caller
+    /// that asked refuses an answer without it: a server that predates
+    /// `resolve` ignores the field and describes the path itself.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub resolved: bool,
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileListResponse {
     pub entries: Vec<FileInfo>,
+}
+
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileWalkResponse {
+    pub entries: Vec<FileInfo>,
+    /// A bound ended the walk before it had seen every entry.
+    pub truncated: bool,
+    /// Entries examined, matched or not.
+    pub scanned: u64,
+    /// Directories left out because the user cannot read them.
+    pub unreadable: u64,
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]

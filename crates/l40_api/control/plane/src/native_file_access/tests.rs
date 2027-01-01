@@ -161,8 +161,15 @@ fn header<'a>(refused: &'a NativeHttpResponse, name: &str) -> Option<&'a [u8]> {
 }
 
 fn fingerprint(data: &[u8]) -> RequestFingerprint {
-    pplx_space_native_files::write_fingerprint("/workspace/a", false, false, None, &[data.to_vec()])
-        .unwrap()
+    pplx_space_native_files::write_fingerprint(
+        "/workspace/a",
+        false,
+        false,
+        None,
+        None,
+        &[data.to_vec()],
+    )
+    .unwrap()
 }
 
 fn is_idempotency_conflict(outcome: &Prepared) -> bool {

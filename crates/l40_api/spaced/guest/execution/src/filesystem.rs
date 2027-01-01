@@ -1,4 +1,5 @@
 mod compat;
+mod discovery;
 mod list;
 mod metadata;
 mod ownership;
@@ -24,7 +25,7 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     GetModifiedFilesRequest, GetModifiedFilesResponse, GetWatcherEventsRequest,
     GetWatcherEventsResponse, ListRequest, MkdirRequest, MkdirResponse, NormalizeWatchRootRequest,
     NormalizeWatchRootResponse, ReadRequest, RemoveRequest, RemoveResponse, RemoveWatcherRequest,
-    RemoveWatcherResponse, RenameResponse, StatRequest, StatResponse, WatchRequest,
+    RemoveWatcherResponse, RenameResponse, StatRequest, StatResponse, WalkRequest, WatchRequest,
     WriteBatchRequest,
 };
 use pplx_space_spaced_guest_protocol::proto::worker::worker_filesystem_server::WorkerFilesystem;
@@ -89,7 +90,7 @@ pub(super) struct FilesystemWorkerService {
 }
 
 const MAX_CONCURRENT_FILE_OPERATIONS: usize = 8;
-pub(super) const WORKER_PROTOCOL_VERSION: u32 = 4;
+pub(super) const WORKER_PROTOCOL_VERSION: u32 = 6;
 
 impl FilesystemWorkerService {
     pub(super) fn new(default_user: GuestUserName, shutdown: CancellationToken) -> Self {
@@ -268,6 +269,19 @@ impl WorkerFilesystem for FilesystemWorkerService {
 
     async fn stat(&self, request: Request<StatRequest>) -> Result<Response<StatResponse>, Status> {
         let request = request.into_inner();
+        if request.resolve {
+            let (account, slot) = self.account(request.user, None).await?;
+            // Preserve .. and symlinks until the filesystem resolves them.
+            // Lexical cleanup would incorrectly turn missing/.. into success.
+            pplx_space_guest_process::validate_linux_guest_path_input(&request.path)
+                .map_err(pplx_space_spaced_guest_protocol::invalid_argument_status)?;
+            let path = metadata::path_to_string(&account.home().join(&request.path))?;
+            let path = pplx_space_guest_process::GuestPath::parse(path)
+                .map_err(pplx_space_spaced_guest_protocol::invalid_argument_status)?;
+            return discovery::canonicalize(path, slot, &self.tasks)
+                .await
+                .map(Response::new);
+        }
         // Stat echoes the requested path, including relative spelling, as the
         // legacy host adapter does. List entries instead carry resolved paths.
         let response_path = request.path.clone();
@@ -294,6 +308,7 @@ impl WorkerFilesystem for FilesystemWorkerService {
             "spaced bridge guest command succeeded"
         );
         Ok(Response::new(StatResponse {
+            resolved: false,
             info: Some(FileInfo {
                 windows_metadata: None,
                 path: response_path,
@@ -471,6 +486,20 @@ impl WorkerFilesystem for FilesystemWorkerService {
             Ok(mutation_result::Outcome::Rename(RenameResponse {}))
         })
         .await
+    }
+
+    type WalkStream = crate::GuestWalkStream;
+
+    async fn walk(
+        &self,
+        request: Request<WalkRequest>,
+    ) -> Result<Response<Self::WalkStream>, Status> {
+        let mut request = request.into_inner();
+        let (account, slot) = self.account(request.user.take(), None).await?;
+        let root = guest_path::normalize_for_account(&request.root, &account)?;
+        discovery::walk(root, &request, slot, &self.tasks, self.shutdown.clone())
+            .await
+            .map(Response::new)
     }
 
     async fn normalize_watch_root(

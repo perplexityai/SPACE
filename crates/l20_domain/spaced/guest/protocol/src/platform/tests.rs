@@ -98,6 +98,19 @@ fn oversized_descriptor_is_a_terminal_contract_refusal() {
 }
 
 #[test]
+fn file_and_discovery_capabilities_use_the_published_wire_numbers() {
+    let linux = GuestPlatform::linux();
+    for (number, operation) in [
+        (12, GuestOperation::FileDiscovery),
+        (13, GuestOperation::FileMode),
+        (14, GuestOperation::Discover),
+    ] {
+        assert_eq!(GuestOperation::try_from(number), Ok(operation));
+        assert!(linux.supports(operation));
+    }
+}
+
+#[test]
 fn volume_mount_is_granted_only_by_an_explicit_claim() {
     assert_eq!(GuestOperation::VolumeMount as i32, 10);
     let mut wire = GuestPlatform::linux().wire();

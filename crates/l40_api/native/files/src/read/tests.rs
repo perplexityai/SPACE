@@ -6,6 +6,20 @@ use super::*;
 
 const BUDGET: Duration = Duration::from_secs(30);
 
+#[tokio::test(start_paused = true)]
+async fn metadata_does_not_renew_the_deadline_after_open_or_progress() {
+    let start = tokio::time::Instant::now();
+    let result: Result<(), PublicApiError> = metadata_response(BUDGET, async {
+        tokio::time::sleep(BUDGET / 2).await;
+        let mut entries = stream::iter([1]).chain(stream::pending());
+        while entries.next().await.is_some() {}
+        Ok(())
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(start.elapsed(), BUDGET);
+}
+
 #[tokio::test]
 async fn a_read_refused_before_its_first_chunk_is_answered_with_the_refusal() {
     let refused = stream::iter([

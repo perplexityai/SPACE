@@ -6,13 +6,14 @@
 //! a regular file with one link and no access ACL, owned by the writer, that
 //! the writer can open for writing, in a directory where the writer can create
 //! the temporary file. Anything else, and every append, is written in place as
-//! before.
+//! before, unless an explicit mode requires replacement.
 //!
 //! The temporary file's writes complete before the rename, which publishes
 //! it atomically. Neither the file nor the rename is synced; see
 //! [`Replacement::commit`].
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,6 +36,7 @@ pub(super) struct Replacement {
     // RPC-only paths refer to /proc/self/fd/N. Every blocking operation
     // using either name must hold the directory, even after cancellation.
     parent: Option<Arc<std::fs::File>>,
+    mode: Option<u32>,
     temporary: PathBuf,
     destination: PathBuf,
     /// The existing destination, opened for writing: the proof that it may be
@@ -43,11 +45,20 @@ pub(super) struct Replacement {
     /// The temporary file the upload writes, kept open so that the fallback
     /// copies the uploaded inode. Another user who may write the directory
     /// can replace the temporary name, but not this descriptor.
-    upload: std::fs::File,
+    upload: Arc<std::fs::File>,
     /// Committed or discarded, so there is nothing left to remove.
     settled: bool,
     tasks: tokio_util::task::TaskTracker,
     _ownership: tokio_util::task::task_tracker::TaskTrackerToken,
+}
+
+fn uploaded_file(upload: &std::fs::File, name: &Path) -> io::Result<std::fs::Metadata> {
+    let pinned = upload.metadata()?;
+    let named = std::fs::symlink_metadata(name)?;
+    if (named.dev(), named.ino()) != (pinned.dev(), pinned.ino()) {
+        return Err(io::Error::other("upload identity changed"));
+    }
+    Ok(named)
 }
 
 impl Drop for Replacement {
@@ -56,12 +67,15 @@ impl Drop for Replacement {
             return;
         }
         let temporary = std::mem::take(&mut self.temporary);
+        let upload = Arc::clone(&self.upload);
         let parent = self.parent.take();
         let operation = self.tasks.token();
         let remove = move || {
             let _parent = parent;
             let _operation = operation;
-            if let Err(error) = std::fs::remove_file(&temporary) {
+            if let Err(error) =
+                uploaded_file(&upload, &temporary).and_then(|_| std::fs::remove_file(&temporary))
+            {
                 tracing::debug!(%error, "failed to remove an abandoned write's temporary file");
             }
         };
@@ -76,11 +90,13 @@ impl Replacement {
     /// Remove the temporary file before returning. Dropping only schedules
     /// the removal, which a caller that lists the directory could outrun.
     pub(super) async fn discard(mut self) {
+        let upload = Arc::clone(&self.upload);
         self.settled = true;
         let temporary = std::mem::take(&mut self.temporary);
         let parent = self.parent.take();
         let removed = tokio::task::spawn_blocking(move || {
             let _parent = parent;
+            uploaded_file(&upload, &temporary)?;
             std::fs::remove_file(&temporary)
         })
         .await;
@@ -98,10 +114,27 @@ impl Replacement {
             .map(std::fs::File::try_clone)
             .transpose()
             .map_err(map_io_error)?;
-        let upload = self.upload.try_clone().map_err(map_io_error)?;
+        let upload = Arc::clone(&self.upload);
         let parent = self.parent.clone();
+        let mode = self.mode;
         let replaced = tokio::task::spawn_blocking(move || {
             let _parent = parent;
+            if let Some(mode) = mode {
+                use std::os::unix::fs::PermissionsExt;
+                if uploaded_file(&upload, &temporary)?.nlink() != 1 {
+                    return Err(io::Error::other("upload has additional links"));
+                }
+                // The last byte is in place before anyone else gains access.
+                upload.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                std::fs::rename(&temporary, &destination)?;
+                // The staging name can change between inspection and rename.
+                // Never acknowledge a different inode or mode as this upload.
+                let published = uploaded_file(&upload, &destination)?;
+                if published.mode() & 0o7777 != mode || published.nlink() != 1 {
+                    return Err(io::Error::other("published upload metadata changed"));
+                }
+                return Ok(());
+            }
             match std::fs::rename(&temporary, &destination) {
                 // Neither the temporary file nor the rename is synced: the
                 // rename publishes the complete file atomically, and the
@@ -146,7 +179,6 @@ fn copy_upload_in_place(
     temporary: &Path,
 ) -> io::Result<()> {
     use std::io::Seek;
-    use std::os::unix::fs::MetadataExt;
     // The upload may have left O_DIRECT on the file description it shares
     // with this descriptor, which would constrain the copy's reads. Its
     // writer is gone, so the shared offset is this copy's to rewind.
@@ -159,12 +191,9 @@ fn copy_upload_in_place(
     // buffer to allocate after the destination is already truncated.
     io::copy(&mut source, &mut target)?;
     target.sync_all()?;
-    let uploaded = upload.metadata()?;
-    match std::fs::symlink_metadata(temporary) {
-        Ok(named) if (named.dev(), named.ino()) == (uploaded.dev(), uploaded.ino()) => {
-            std::fs::remove_file(temporary)
-        }
-        Ok(_) | Err(_) => {
+    match uploaded_file(upload, temporary) {
+        Ok(_) => std::fs::remove_file(temporary),
+        Err(_) => {
             tracing::warn!(
                 path = %temporary.display(),
                 "a write's temporary name no longer names its upload; leaving it"
@@ -179,10 +208,12 @@ fn copy_upload_in_place(
 pub(super) async fn open_write_target(
     destination: PathBuf,
     append: bool,
+    mode: Option<u32>,
     owner_uid: u32,
     tasks: tokio_util::task::TaskTracker,
     resolution: crate::filesystem::Resolution,
 ) -> Result<WriteTarget, Status> {
+    pplx_space_spaced_guest_protocol::validate_file_mode(mode, append)?;
     #[cfg(target_os = "linux")]
     use crate::filesystem::Resolution;
     use std::os::unix::fs::OpenOptionsExt;
@@ -209,12 +240,15 @@ pub(super) async fn open_write_target(
         };
         if !append
             && let Some((file, replacement)) =
-                open_replacement(destination.clone(), owner_uid, tasks, parent.clone())?
+                open_replacement(destination.clone(), mode, owner_uid, tasks, parent.clone())?
         {
-            return Ok(WriteTarget {
+            return Ok(Some(WriteTarget {
                 file: tokio::fs::File::from_std(file),
                 replacement: Some(replacement),
-            });
+            }));
+        }
+        if mode.is_some() {
+            return Ok(None);
         }
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -223,14 +257,15 @@ pub(super) async fn open_write_target(
             .truncate(!append)
             .custom_flags(libc::O_NOFOLLOW)
             .open(destination)?;
-        Ok(WriteTarget {
+        Ok(Some(WriteTarget {
             file: tokio::fs::File::from_std(file),
             replacement: None,
-        })
+        }))
     })
     .await
     .map_err(|error| Status::internal(format!("file open task failed: {error}")))?
-    .map_err(map_io_error)
+    .map_err(map_io_error)?
+    .ok_or_else(|| Status::failed_precondition("setting permissions requires file replacement"))
 }
 
 /// Create the temporary file for an overwrite, or `None` to write in place.
@@ -240,6 +275,7 @@ pub(super) async fn open_write_target(
 /// exists to prevent.
 fn open_replacement(
     destination: PathBuf,
+    mode: Option<u32>,
     owner_uid: u32,
     tasks: tokio_util::task::TaskTracker,
     pinned_parent: Option<Arc<std::fs::File>>,
@@ -290,7 +326,11 @@ fn open_replacement(
     // A replacement for an existing one starts owner-only, so nobody gains
     // access the destination denies before it takes the destination's group
     // and mode: a descriptor opened meanwhile would outlive any later chmod.
-    let creation_mode = if metadata.is_some() { 0o600 } else { 0o666 };
+    let creation_mode = if metadata.is_some() || mode.is_some() {
+        0o600
+    } else {
+        0o666
+    };
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -307,15 +347,19 @@ fn open_replacement(
     // that every failure from here on removes it.
     let replacement = Replacement {
         parent: pinned_parent,
+        mode,
         temporary,
         destination,
         existing,
-        upload: file,
+        upload: Arc::new(file),
         settled: false,
         _ownership: tasks.token(),
         tasks,
     };
     let file = replacement.upload.try_clone()?;
+    if mode.is_some() && metadata.is_none() {
+        remove_access_acl(&file)?;
+    }
     if let Some(metadata) = metadata {
         // Group first, ACL next and mode last, so that the mode is never in
         // force with another group or an ACL, and a group change cannot clear
@@ -329,6 +373,9 @@ fn open_replacement(
             // none, or it is written in place). With the destination's mode
             // applied, its named entries would take effect.
             remove_access_acl(&file)?;
+            if mode.is_some() {
+                return Ok(());
+            }
             file.set_permissions(std::fs::Permissions::from_mode(metadata.mode() & 0o7777))
         })();
         match keeps_metadata {

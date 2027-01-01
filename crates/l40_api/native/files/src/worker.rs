@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use pplx_space_guest_process::{GuestUserName, IdempotencyKey};
 use pplx_space_public_api::{
-    FileEventKind, FileInfo, FileModifiedEntry, FileModifiedResponse, FileType,
+    FileEventKind, FileInfo, FileModifiedEntry, FileModifiedResponse, FileType, FileWalkRequest,
+    FileWalkResponse,
 };
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_protocol::operations as spaced_ops;
@@ -13,11 +14,14 @@ use pplx_space_sbx_mgr_protocol::proto::{
     SpacedDisableFileChangesRequest, SpacedEnableFileChangesRequest, SpacedFileEventKind,
     SpacedFileInfo, SpacedFileType, SpacedGetModifiedFilesRequest, SpacedGetModifiedFilesResponse,
     SpacedListRequest, SpacedMkdirRequest, SpacedReadRequest, SpacedRemoveRequest,
-    SpacedRenameRequest, SpacedStatRequest, SpacedWriteBatchEntry, SpacedWriteBatchRequest,
-    SpacedWriteOpen, SpacedWriteRequest, spaced_write_request,
+    SpacedRenameRequest, SpacedStatRequest, SpacedStatResponse, SpacedWalkRequest,
+    SpacedWriteBatchEntry, SpacedWriteBatchRequest, SpacedWriteOpen, SpacedWriteRequest,
+    spaced_write_request,
 };
 use time::{Duration as TimeDuration, OffsetDateTime, format_description::well_known::Rfc3339};
 
+use crate::failure::{FileCallError, FileCallErrorKind};
+use crate::limits::MAX_FILE_LIST_ENTRIES;
 use crate::request::FileRequestError;
 
 fn user_name(user: Option<&GuestUserName>) -> Option<String> {
@@ -28,10 +32,12 @@ pub fn stat_request(
     sandbox_id: SandboxId,
     path: String,
     user: Option<&GuestUserName>,
+    resolve: bool,
 ) -> SpacedStatRequest {
     SpacedStatRequest {
         sandbox_id: sandbox_id.to_string(),
         operation: Some(spaced_ops::StatRequest {
+            resolve,
             path,
             user: user_name(user),
         }),
@@ -52,6 +58,76 @@ pub fn list_request(
             user: user_name(user),
         }),
     }
+}
+
+/// The walk a `files:walk` asks for, with its `path` and `user` already
+/// checked. The answer is one JSON body, so a walk returns at most as many
+/// entries as a listing and reports the rest as truncated.
+pub fn walk_request(
+    sandbox_id: SandboxId,
+    request: FileWalkRequest,
+    user: Option<&GuestUserName>,
+) -> SpacedWalkRequest {
+    let most = u32::try_from(MAX_FILE_LIST_ENTRIES).unwrap_or(u32::MAX);
+    SpacedWalkRequest {
+        sandbox_id: sandbox_id.to_string(),
+        operation: Some(spaced_ops::WalkRequest {
+            root: request.path,
+            user: user_name(user),
+            depth: request.depth,
+            include_globs: request.include_globs,
+            exclude_globs: request.exclude_globs,
+            types: request.types.into_iter().map(spaced_file_type).collect(),
+            max_results: Some(request.max_results.map_or(most, |asked| asked.min(most))),
+            max_scanned: request.max_scanned,
+        }),
+    }
+}
+
+/// A `files:walk` answer as the walk's events arrive: entries, then the
+/// summary that says the walk completed.
+#[derive(Default)]
+pub struct WalkAnswer {
+    entries: Vec<FileInfo>,
+    summary: Option<spaced_ops::WalkSummary>,
+}
+
+impl WalkAnswer {
+    pub fn take(&mut self, event: spaced_ops::WalkEvent) -> Result<(), FileCallError> {
+        use spaced_ops::walk_event::Event;
+        match event.event {
+            Some(Event::Entry(entry))
+                if self.summary.is_none() && self.entries.len() < MAX_FILE_LIST_ENTRIES =>
+            {
+                self.entries.push(public_file_info(entry));
+            }
+            Some(Event::Summary(summary)) if self.summary.is_none() => {
+                self.summary = Some(summary);
+            }
+            _ => return Err(FileCallErrorKind::Internal.into()),
+        }
+        Ok(())
+    }
+
+    /// The answer once the stream ended. A walk without its summary was cut
+    /// off, so its entries are not an answer.
+    pub fn finish(self) -> Result<FileWalkResponse, FileCallError> {
+        let summary = self.summary.ok_or(FileCallErrorKind::Internal)?;
+        Ok(FileWalkResponse {
+            entries: self.entries,
+            truncated: summary.truncated,
+            scanned: summary.scanned,
+            unreadable: summary.unreadable,
+        })
+    }
+}
+
+/// The refusal of a `files:walk` to a sandbox whose runtime has no walk.
+pub fn walk_unsupported() -> FileCallError {
+    FileCallErrorKind::FailedPrecondition(
+        "this sandbox's runtime does not walk directories".to_string(),
+    )
+    .into()
 }
 
 pub fn read_request(
@@ -79,17 +155,29 @@ pub fn spaced_write_requests(
     idempotency_key: IdempotencyKey,
     chunks: Vec<Vec<u8>>,
     user: Option<GuestUserName>,
+    mode: Option<u32>,
 ) -> Vec<SpacedWriteRequest> {
+    let open = SpacedWriteOpen {
+        path,
+        append,
+        idempotency_key: Some(idempotency_key.as_str().to_string()),
+        user: user.map(|user| user.as_str().to_string()),
+    };
+    // A mode travels in an opener of its own: a node or runtime that predates
+    // it finds no opener and refuses the write, where it would drop a field
+    // it does not know and publish the file with default permissions.
+    let open = match mode {
+        None => spaced_write_request::Message::Open(open),
+        Some(mode) => spaced_write_request::Message::OpenWithMode(spaced_ops::WriteOpenWithMode {
+            open: Some(open),
+            mode,
+        }),
+    };
     let mut requests = Vec::with_capacity(1 + chunks.len());
     requests.push(SpacedWriteRequest {
         sandbox_id: sandbox_id.to_string(),
         operation: Some(spaced_ops::WriteRequest {
-            message: Some(spaced_write_request::Message::Open(SpacedWriteOpen {
-                path,
-                append,
-                idempotency_key: Some(idempotency_key.as_str().to_string()),
-                user: user.map(|user| user.as_str().to_string()),
-            })),
+            message: Some(open),
         }),
     });
     requests.extend(
@@ -118,8 +206,17 @@ pub fn shared_spaced_write_requests(
     idempotency_key: IdempotencyKey,
     chunks: Arc<[Vec<u8>]>,
     user: Option<GuestUserName>,
+    mode: Option<u32>,
 ) -> impl Iterator<Item = SpacedWriteRequest> + Send + 'static {
-    let open = spaced_write_requests(sandbox_id, path, append, idempotency_key, Vec::new(), user);
+    let open = spaced_write_requests(
+        sandbox_id,
+        path,
+        append,
+        idempotency_key,
+        Vec::new(),
+        user,
+        mode,
+    );
     open.into_iter()
         .chain((0..chunks.len()).filter_map(move |index| {
             chunks
@@ -273,6 +370,22 @@ pub fn modified_files_response(response: SpacedGetModifiedFilesResponse) -> File
     }
 }
 
+/// The entry a `files:stat` answers with. A request that asked to resolve
+/// the path accepts only a resolved answer: a runtime that predates
+/// resolution describes the link instead, which would read as the target.
+pub fn stat_entry(response: SpacedStatResponse, resolve: bool) -> Result<FileInfo, FileCallError> {
+    if resolve && !response.resolved {
+        return Err(FileCallErrorKind::FailedPrecondition(
+            "this sandbox's runtime does not resolve paths".to_string(),
+        )
+        .into());
+    }
+    response
+        .info
+        .map(public_file_info)
+        .ok_or_else(|| FileCallErrorKind::Internal.into())
+}
+
 pub fn public_file_info(info: SpacedFileInfo) -> FileInfo {
     FileInfo {
         path: info.path.clone(),
@@ -288,6 +401,16 @@ pub fn public_file_info(info: SpacedFileInfo) -> FileInfo {
         symlink_target: info.symlink_target,
         link_count: info.link_count,
     }
+}
+
+fn spaced_file_type(file_type: FileType) -> i32 {
+    let file_type = match file_type {
+        FileType::File => SpacedFileType::File,
+        FileType::Directory => SpacedFileType::Directory,
+        FileType::Symlink => SpacedFileType::Symlink,
+        FileType::Other => SpacedFileType::Other,
+    };
+    file_type as i32
 }
 
 pub fn public_file_type(file_type: i32) -> FileType {

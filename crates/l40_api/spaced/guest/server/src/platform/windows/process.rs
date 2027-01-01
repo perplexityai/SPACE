@@ -622,6 +622,8 @@ impl process_server::Process for Processes {
                         .name("windows-process-output".into())
                         .spawn(move || {
                             let mut buffer = [0; OUTPUT_CHUNK_BYTES];
+                            // This thread is the only reader of its stream.
+                            let mut produced = 0_u64;
                             loop {
                                 match file.read(&mut buffer) {
                                     Ok(0) => break,
@@ -631,7 +633,9 @@ impl process_server::Process for Processes {
                                                 .get(..n)
                                                 .expect("read count bounded by buffer")
                                                 .to_vec(),
+                                            offset: Some(produced),
                                         };
+                                        produced += n as u64;
                                         record.output(if stderr {
                                             process_event::Event::Stderr(output)
                                         } else {

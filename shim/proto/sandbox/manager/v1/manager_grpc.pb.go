@@ -72,6 +72,8 @@ const (
 	SandboxManager_SpacedPingGuest_FullMethodName                        = "/space.sandbox.manager.v1.SandboxManager/SpacedPingGuest"
 	SandboxManager_SpacedGetStatus_FullMethodName                        = "/space.sandbox.manager.v1.SandboxManager/SpacedGetStatus"
 	SandboxManager_SpacedWaitReady_FullMethodName                        = "/space.sandbox.manager.v1.SandboxManager/SpacedWaitReady"
+	SandboxManager_SpacedDiscover_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/SpacedDiscover"
+	SandboxManager_SpacedWalk_FullMethodName                             = "/space.sandbox.manager.v1.SandboxManager/SpacedWalk"
 	SandboxManager_SpacedStat_FullMethodName                             = "/space.sandbox.manager.v1.SandboxManager/SpacedStat"
 	SandboxManager_SpacedList_FullMethodName                             = "/space.sandbox.manager.v1.SandboxManager/SpacedList"
 	SandboxManager_SpacedRead_FullMethodName                             = "/space.sandbox.manager.v1.SandboxManager/SpacedRead"
@@ -347,6 +349,8 @@ type SandboxManagerClient interface {
 	SpacedPingGuest(ctx context.Context, in *SpacedPingGuestRequest, opts ...grpc.CallOption) (*SpacedPingGuestResponse, error)
 	SpacedGetStatus(ctx context.Context, in *SpacedGetStatusRequest, opts ...grpc.CallOption) (*SpacedGetStatusResponse, error)
 	SpacedWaitReady(ctx context.Context, in *SpacedWaitReadyRequest, opts ...grpc.CallOption) (*SpacedWaitReadyResponse, error)
+	SpacedDiscover(ctx context.Context, in *SpacedDiscoverRequest, opts ...grpc.CallOption) (*v1.DiscoverResponse, error)
+	SpacedWalk(ctx context.Context, in *SpacedWalkRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.WalkEvent], error)
 	SpacedStat(ctx context.Context, in *SpacedStatRequest, opts ...grpc.CallOption) (*v1.StatResponse, error)
 	SpacedList(ctx context.Context, in *SpacedListRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.FileInfo], error)
 	SpacedRead(ctx context.Context, in *SpacedReadRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.FileChunk], error)
@@ -913,6 +917,35 @@ func (c *sandboxManagerClient) SpacedWaitReady(ctx context.Context, in *SpacedWa
 	return out, nil
 }
 
+func (c *sandboxManagerClient) SpacedDiscover(ctx context.Context, in *SpacedDiscoverRequest, opts ...grpc.CallOption) (*v1.DiscoverResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(v1.DiscoverResponse)
+	err := c.cc.Invoke(ctx, SandboxManager_SpacedDiscover_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxManagerClient) SpacedWalk(ctx context.Context, in *SpacedWalkRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.WalkEvent], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[1], SandboxManager_SpacedWalk_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[SpacedWalkRequest, v1.WalkEvent]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxManager_SpacedWalkClient = grpc.ServerStreamingClient[v1.WalkEvent]
+
 func (c *sandboxManagerClient) SpacedStat(ctx context.Context, in *SpacedStatRequest, opts ...grpc.CallOption) (*v1.StatResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(v1.StatResponse)
@@ -925,7 +958,7 @@ func (c *sandboxManagerClient) SpacedStat(ctx context.Context, in *SpacedStatReq
 
 func (c *sandboxManagerClient) SpacedList(ctx context.Context, in *SpacedListRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.FileInfo], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[1], SandboxManager_SpacedList_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[2], SandboxManager_SpacedList_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -944,7 +977,7 @@ type SandboxManager_SpacedListClient = grpc.ServerStreamingClient[v1.FileInfo]
 
 func (c *sandboxManagerClient) SpacedRead(ctx context.Context, in *SpacedReadRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.FileChunk], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[2], SandboxManager_SpacedRead_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[3], SandboxManager_SpacedRead_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -963,7 +996,7 @@ type SandboxManager_SpacedReadClient = grpc.ServerStreamingClient[v1.FileChunk]
 
 func (c *sandboxManagerClient) SpacedWrite(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SpacedWriteRequest, v1.WriteResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[3], SandboxManager_SpacedWrite_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[4], SandboxManager_SpacedWrite_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1026,7 +1059,7 @@ func (c *sandboxManagerClient) SpacedNormalizeWatchRoot(ctx context.Context, in 
 
 func (c *sandboxManagerClient) SpacedWatch(ctx context.Context, in *SpacedWatchRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.FileEvent], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[4], SandboxManager_SpacedWatch_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[5], SandboxManager_SpacedWatch_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1105,7 +1138,7 @@ func (c *sandboxManagerClient) SpacedGetModifiedFiles(ctx context.Context, in *S
 
 func (c *sandboxManagerClient) SpacedStartProcess(ctx context.Context, in *SpacedStartProcessRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.ProcessEvent], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[5], SandboxManager_SpacedStartProcess_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[6], SandboxManager_SpacedStartProcess_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1124,7 +1157,7 @@ type SandboxManager_SpacedStartProcessClient = grpc.ServerStreamingClient[v1.Pro
 
 func (c *sandboxManagerClient) SpacedConnectProcess(ctx context.Context, in *SpacedConnectProcessRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.ProcessEvent], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[6], SandboxManager_SpacedConnectProcess_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[7], SandboxManager_SpacedConnectProcess_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1223,7 +1256,7 @@ func (c *sandboxManagerClient) SpacedCloseLoopbackBridge(ctx context.Context, in
 
 func (c *sandboxManagerClient) ServicePortIngress(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[v11.ServicePortIngressFrame, v11.ServicePortIngressFrame], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[7], SandboxManager_ServicePortIngress_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[8], SandboxManager_ServicePortIngress_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1507,6 +1540,8 @@ type SandboxManagerServer interface {
 	SpacedPingGuest(context.Context, *SpacedPingGuestRequest) (*SpacedPingGuestResponse, error)
 	SpacedGetStatus(context.Context, *SpacedGetStatusRequest) (*SpacedGetStatusResponse, error)
 	SpacedWaitReady(context.Context, *SpacedWaitReadyRequest) (*SpacedWaitReadyResponse, error)
+	SpacedDiscover(context.Context, *SpacedDiscoverRequest) (*v1.DiscoverResponse, error)
+	SpacedWalk(*SpacedWalkRequest, grpc.ServerStreamingServer[v1.WalkEvent]) error
 	SpacedStat(context.Context, *SpacedStatRequest) (*v1.StatResponse, error)
 	SpacedList(*SpacedListRequest, grpc.ServerStreamingServer[v1.FileInfo]) error
 	SpacedRead(*SpacedReadRequest, grpc.ServerStreamingServer[v1.FileChunk]) error
@@ -1706,6 +1741,12 @@ func (UnimplementedSandboxManagerServer) SpacedGetStatus(context.Context, *Space
 }
 func (UnimplementedSandboxManagerServer) SpacedWaitReady(context.Context, *SpacedWaitReadyRequest) (*SpacedWaitReadyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SpacedWaitReady not implemented")
+}
+func (UnimplementedSandboxManagerServer) SpacedDiscover(context.Context, *SpacedDiscoverRequest) (*v1.DiscoverResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SpacedDiscover not implemented")
+}
+func (UnimplementedSandboxManagerServer) SpacedWalk(*SpacedWalkRequest, grpc.ServerStreamingServer[v1.WalkEvent]) error {
+	return status.Error(codes.Unimplemented, "method SpacedWalk not implemented")
 }
 func (UnimplementedSandboxManagerServer) SpacedStat(context.Context, *SpacedStatRequest) (*v1.StatResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SpacedStat not implemented")
@@ -2729,6 +2770,35 @@ func _SandboxManager_SpacedWaitReady_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SandboxManager_SpacedDiscover_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SpacedDiscoverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxManagerServer).SpacedDiscover(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxManager_SpacedDiscover_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxManagerServer).SpacedDiscover(ctx, req.(*SpacedDiscoverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxManager_SpacedWalk_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(SpacedWalkRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(SandboxManagerServer).SpacedWalk(m, &grpc.GenericServerStream[SpacedWalkRequest, v1.WalkEvent]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxManager_SpacedWalkServer = grpc.ServerStreamingServer[v1.WalkEvent]
+
 func _SandboxManager_SpacedStat_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SpacedStatRequest)
 	if err := dec(in); err != nil {
@@ -3420,6 +3490,10 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _SandboxManager_SpacedWaitReady_Handler,
 		},
 		{
+			MethodName: "SpacedDiscover",
+			Handler:    _SandboxManager_SpacedDiscover_Handler,
+		},
+		{
 			MethodName: "SpacedStat",
 			Handler:    _SandboxManager_SpacedStat_Handler,
 		},
@@ -3516,6 +3590,11 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "ScanCleanupTargets",
 			Handler:       _SandboxManager_ScanCleanupTargets_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "SpacedWalk",
+			Handler:       _SandboxManager_SpacedWalk_Handler,
 			ServerStreams: true,
 		},
 		{

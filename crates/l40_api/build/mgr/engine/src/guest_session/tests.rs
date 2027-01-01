@@ -314,6 +314,7 @@ fn exchange_refuses_failed_commands_and_output_over_its_limit() {
     let mut stdout = Vec::new();
     let output = Event::Stdout(proto::ProcessOutput {
         data: b"four".to_vec(),
+        offset: None,
     });
     assert!(matches!(
         handle_exchange_event(Some(output.clone()), &mut stdout, 4),

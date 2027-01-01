@@ -11,6 +11,28 @@ The guest bridge and worker schemas live in `pplx-space-spaced-guest-protocol`.
 This service is distinct from `execution/common`, which describes portable
 sandbox runtimes and execution metadata.
 
+## Embedding without the guest daemon
+
+An authorized Unix caller can construct one `ExecutionService` per isolation
+boundary with `ExecutionService::with_config`. Keep that instance across
+transport reconnects: a new instance has no record of the old commands.
+This path needs no guest server, listener, SSH setup or guest provisioning.
+It still uses the generated traits in
+`pplx_space_spaced_guest_protocol::proto::bridge_guest` and Tonic messages.
+
+| Caller needs | In-process call | What the caller still owns |
+| --- | --- | --- |
+| Account and launch defaults | `launch_defaults` or `discover` | Authorize the account and choose the shell and arguments. The embedding supplies platform capabilities. |
+| A command and its output | `Process::start`, then `Process::connect_process` with the original process ID and journal cursor | Persist the handle and delivery cursor. Per-stream byte offsets are not reconnect cursors. A missing record is not permission to launch again. |
+| File-only browsing | `filesystem_service()`, then `Filesystem::stat_info` with `resolve` or `Filesystem::walk` | Check `resolved`, consume the terminal walk summary and enforce access at open time. A resolved name is not an authorization token. |
+| A streamed upload with permissions | `write_file` with `write_opener(open, Some(mode))` | Select a supported mode and replacement semantics. Appending cannot set a new mode. |
+
+The caller authenticates requests and supplies isolation for both children
+and file operations. Direct file access uses the embedding process's rights;
+restricting a child alone does not restrict its parent. Linux restricted
+mode requires identity workers. Close admission with `close` and await
+`drain` when retiring the instance, not on a client disconnect.
+
 ## Rust API compatibility
 
 This embedding API is experimental and has no Rust source-compatibility promise
@@ -299,6 +321,9 @@ or its file handle.
   neither policy restricts reachable paths or replaces caller-provided isolation.
   Changing policy requires constructing a new execution service. Use a worker
   built with the same library: older worker protocols are rejected before dispatch.
+- Native callers can use `launch_defaults` for an authorized account's home,
+  default working directory and login shell. These are account facts, not a
+  check that the executable exists or that a launch is permitted.
 - Native callers use the generated `Process` trait and the owned, cloneable
   `FilesystemHandle` returned by `filesystem_service()`, which implements the
   generated `Filesystem` trait and has an inherent `write_file`. Unary calls
@@ -409,9 +434,15 @@ or its file handle.
   processes only. A list request can name one `process_id`. The window is
   measured on the guest's monotonic clock, so time the sandbox spends suspended
   does not count. Starts beyond the 128-record limit evict the oldest completed
-  records first, which can end it early. The record keeps its output only for
-  the start idempotency window (60 seconds), then just its command and exit,
-  dropping its environment with the output. It closes its stdin and terminal
+  records first, which can end it early. By default the record drops output
+  and environment after the start replay window (60 seconds). A service with
+  `OutputRetention::ExitRecord` keeps bounded output with the exit instead.
+  Set `SPACE_SPACED_RETAIN_OUTPUT_WITH_EXIT=1` on the standalone Unix guest
+  service to select this policy. Check `Discover.output_retention` before
+  relying on a longer window. This is an age limit, not reserved capacity.
+  It still drops the environment after 60 seconds. Long-lived journals can
+  hold shared capacity longer; the per-record floor and total byte cap do
+  not change. A missing cursor range still reports a gap. It closes its stdin and terminal
   descriptors when the process exits; a write still in flight then closes them
   when it returns. A caller-assigned process id stays in use for the whole
   window, even when its record is evicted early: a start that reuses it is

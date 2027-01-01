@@ -3,6 +3,7 @@ package space.spaced.operations.v1;
 
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
+import "spaced/platform/v1/platform.proto";
 
 // Canonical data-plane operation payloads forwarded across sandbox routing,
 // spaced-host-svc, and spaced-guest-svc.
@@ -10,9 +11,18 @@ import "google/protobuf/timestamp.proto";
 message StatRequest {
   string path = 1;
   optional string user = 2;
+  // Follow symlinks and describe the target: `info.path` is its absolute
+  // path with no symlink, `.` or `..` component. False keeps no-follow
+  // metadata and the caller's path spelling. Older guests ignore it: check
+  // GUEST_OPERATION_FILE_DISCOVERY.
+  bool resolve = 3;
 }
 message StatResponse {
   FileInfo info = 1;
+  // `info` describes the resolved target, as `StatRequest.resolve` asked.
+  // A caller that set `resolve` must check this: a responder that predates
+  // the field answers for the link and leaves it false.
+  bool resolved = 2;
 }
 
 enum FileType {
@@ -61,6 +71,11 @@ message WriteRequest {
   oneof message {
     WriteOpen open = 1;
     bytes data = 2;
+    // Opens a write that sets the file's permissions. A variant of its own,
+    // not a field of `open`: a hop or guest that predates it sees no opener
+    // and refuses the write, where it would drop an unknown field and publish
+    // the file with default permissions.
+    WriteOpenWithMode open_with_mode = 3;
   }
 }
 
@@ -69,6 +84,14 @@ message WriteOpen {
   bool append = 2;
   optional string idempotency_key = 3;
   optional string user = 4;
+}
+message WriteOpenWithMode {
+  // `append` is refused: an appended file keeps its permissions.
+  WriteOpen open = 1;
+  // POSIX permission bits (0 to 0777) for the written file, applied before it
+  // is published in place of any existing file. Guests that cannot apply
+  // them refuse the write: check GUEST_OPERATION_FILE_MODE.
+  uint32 mode = 2;
 }
 message WriteResponse { uint64 bytes_written = 1; }
 
@@ -107,6 +130,48 @@ message RenameRequest {
   optional string user = 4;
 }
 message RenameResponse {}
+
+
+// Walks a tree without following symlinks, within explicit bounds. Entries
+// arrive in no specified order and a walk cannot be continued: a truncated
+// walk returned an arbitrary part of the tree, so narrow the request instead.
+// The walk reports what the user can list. It is not an authorization check.
+message WalkRequest {
+  string root = 1;
+  optional string user = 2;
+  // Levels below root; 1 is root's own entries. Absent is unlimited.
+  optional uint32 depth = 3;
+  // Globs relative to root, in the syntax of `WatchRequest.include_globs`.
+  // An entry is returned when it matches one. Empty matches every entry.
+  // `*` stops at a path separator: `*.rs` matches entries of root, and
+  // `**/*.rs` entries at any depth.
+  repeated string include_globs = 4;
+  // Globs relative to root. A matching entry is not returned and a matching
+  // directory is not entered, so its subtree costs no scan budget.
+  // `**/node_modules` prunes that directory at any depth. `**/node_modules/**`
+  // matches only what is inside one, so the walk still reads it.
+  repeated string exclude_globs = 5;
+  // Kinds of entry to return. Empty returns every kind. Directories are
+  // entered whether or not they are returned.
+  repeated FileType types = 6;
+  // Absent or above the guest's bound uses the guest's bound.
+  optional uint32 max_results = 7;
+  optional uint32 max_scanned = 8;
+}
+message WalkEvent {
+  oneof event {
+    FileInfo entry = 1;
+    // Always the last message of a completed walk.
+    WalkSummary summary = 2;
+  }
+}
+message WalkSummary {
+  // A bound ended the walk before it had seen every entry.
+  bool truncated = 1;
+  uint64 scanned = 2;
+  // Directories left out because the user cannot read them.
+  uint64 unreadable = 3;
+}
 
 message NormalizeWatchRootRequest {
   string path = 1;
@@ -335,7 +400,14 @@ message ProcessConnected {
   // Unset by older guests.
   optional uint64 output_cursor = 1;
 }
-message ProcessOutput { bytes data = 1; }
+message ProcessOutput {
+  bytes data = 1;
+  // Bytes this stream (stdout or stderr) produced before `data`, counted from
+  // the start of the process. After a replay skips evicted output, the next
+  // event of a stream tells how much of that stream was lost. A stream with
+  // no later event reports nothing here. Unset by older guests.
+  optional uint64 offset = 2;
+}
 message ProcessExit {
   oneof outcome {
     ProcessExited exited = 1;
@@ -351,6 +423,23 @@ message ProcessSignaled { optional int32 signal = 1; }
 // Linux signal numbering; absent when timeout termination has no POSIX signal.
 message ProcessTimedOut { optional int32 signal = 1; }
 message ProcessUnknown {}
+
+message DiscoverRequest {
+  // Whose home directory and shell to report. Absent is the default user.
+  optional string user = 1;
+}
+message DiscoverResponse {
+  string architecture = 1;
+  string home_directory = 2;
+  string default_working_directory = 3;
+  // The account's login shell. Absent where accounts have none (Windows).
+  optional string login_shell = 4;
+  // Maximum age after exit, not a reservation. Byte and record limits can
+  // evict output sooner. Absent means unknown.
+  google.protobuf.Duration output_retention = 5;
+  // The OS and supported operations are in this descriptor.
+  space.spaced.platform.v1.GuestPlatformDescriptor platform = 6;
+}
 
 message OpenLoopbackBridgeRequest {
   uint32 port = 1;

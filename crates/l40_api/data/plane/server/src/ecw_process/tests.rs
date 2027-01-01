@@ -53,6 +53,7 @@ fn stdout_process_event(process_id: &ProcessId, data: &[u8]) -> SpacedProcessEve
         event: Some(spaced_ops::process_event::Event::Stdout(
             spaced_ops::ProcessOutput {
                 data: data.to_vec(),
+                offset: None,
             },
         )),
     }
@@ -65,6 +66,7 @@ fn stderr_process_event(process_id: &ProcessId, data: &[u8]) -> SpacedProcessEve
         event: Some(spaced_ops::process_event::Event::Stderr(
             spaced_ops::ProcessOutput {
                 data: data.to_vec(),
+                offset: None,
             },
         )),
     }

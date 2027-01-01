@@ -297,6 +297,8 @@ service SandboxManager {
   rpc SpacedGetStatus(SpacedGetStatusRequest) returns (SpacedGetStatusResponse);
   rpc SpacedWaitReady(SpacedWaitReadyRequest) returns (SpacedWaitReadyResponse);
 
+  rpc SpacedDiscover(SpacedDiscoverRequest) returns (space.spaced.operations.v1.DiscoverResponse);
+  rpc SpacedWalk(SpacedWalkRequest) returns (stream space.spaced.operations.v1.WalkEvent);
   rpc SpacedStat(SpacedStatRequest) returns (space.spaced.operations.v1.StatResponse);
   rpc SpacedList(SpacedListRequest) returns (stream space.spaced.operations.v1.FileInfo);
   rpc SpacedRead(SpacedReadRequest) returns (stream space.spaced.operations.v1.FileChunk);
@@ -1819,6 +1821,16 @@ message SpacedWaitReadyRequest {
 message SpacedWaitReadyResponse {
   optional google.protobuf.Duration guest_uptime = 1;
   SandboxEffectiveShape effective_shape = 2;
+}
+
+message SpacedDiscoverRequest {
+  string sandbox_id = 1;
+  space.spaced.operations.v1.DiscoverRequest operation = 2;
+}
+
+message SpacedWalkRequest {
+  string sandbox_id = 1;
+  space.spaced.operations.v1.WalkRequest operation = 2;
 }
 
 message SpacedStatRequest {

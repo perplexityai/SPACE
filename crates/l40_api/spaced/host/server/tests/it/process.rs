@@ -518,3 +518,26 @@ async fn operation_connection_does_not_inherit_readiness_capabilities() {
     fixture.stop().await;
     task.abort();
 }
+
+#[tokio::test]
+async fn mode_aware_write_requires_file_mode() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("bridge.sock");
+    let task =
+        start_mock_bridge_guest_with_service(socket.clone(), MockBridgeGuest::default()).await;
+    let fixture = HostFixture::start(Some(socket)).await;
+    let client = fixture.client().await;
+    let write = |mode| {
+        let data = futures_util::stream::iter([Ok(b"hello".to_vec())]);
+        client.write_stream_with_idempotency("/tmp/test-file".into(), false, None, None, mode, data)
+    };
+    write(None).await.expect("a write without a mode");
+    let refused = write(Some(0o600))
+        .await
+        .as_ref()
+        .err()
+        .and_then(pplx_space_guest_capability::GuestCapabilityUnsupported::from_status);
+    assert!(refused.is_some());
+    fixture.stop().await;
+    task.abort();
+}

@@ -15,8 +15,8 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     GetModifiedFilesRequest, GetModifiedFilesResponse, GetWatcherEventsRequest,
     GetWatcherEventsResponse, ListRequest, MkdirRequest, MkdirResponse, NormalizeWatchRootRequest,
     NormalizeWatchRootResponse, ReadRequest, RemoveRequest, RemoveResponse, RemoveWatcherRequest,
-    RemoveWatcherResponse, RenameRequest, RenameResponse, StatRequest, StatResponse, WatchRequest,
-    WriteBatchRequest, WriteBatchResponse, WriteRequest, WriteResponse,
+    RemoveWatcherResponse, RenameRequest, RenameResponse, StatRequest, StatResponse, WalkRequest,
+    WatchRequest, WriteBatchRequest, WriteBatchResponse, WriteRequest, WriteResponse,
 };
 #[cfg(target_os = "linux")]
 use tokio::sync::Mutex;
@@ -186,6 +186,7 @@ impl FilesystemHandle {
         }
         let response = self
             .stat_info(Request::new(StatRequest {
+                resolve: false,
                 path: "/".into(),
                 user: None,
             }))
@@ -506,9 +507,7 @@ impl FilesystemHandle {
         .transpose()?
         .ok_or_else(|| Status::invalid_argument("write requires open"))?;
         crate::payload::check_message(&first, filesystem_limits::MAX_MESSAGE_BYTES)?;
-        let Some(Message::Open(open)) = first.message else {
-            return Err(Status::invalid_argument("first write message must be open"));
-        };
+        let (open, mode) = pplx_space_spaced_guest_protocol::parse_write_opener(first.message)?;
         let direct_owner = open
             .user
             .clone()
@@ -546,6 +545,7 @@ impl FilesystemHandle {
                 execution_id: uuid::Uuid::now_v7().to_string(),
                 path: open.path,
                 append: open.append,
+                mode,
             })),
         })
         .map_err(|_| Status::internal("new worker stream unavailable"))?;
@@ -1383,6 +1383,7 @@ impl Filesystem for FilesystemHandle {
             use pplx_space_spaced_guest_protocol::proto::bridge_guest::FileType;
             let request = request.into_inner();
             let stat = StatRequest {
+                resolve: false,
                 path: request.path,
                 user: request.user,
             };
@@ -1467,6 +1468,35 @@ impl Filesystem for FilesystemHandle {
         )? {
             mutation_result::Outcome::Rename(response) => Ok(Response::new(response)),
             _ => Err(operations::unknown_outcome()),
+        }
+    }
+
+    type WalkStream = crate::GuestWalkStream;
+
+    async fn walk(
+        &self,
+        request: Request<WalkRequest>,
+    ) -> Result<Response<Self::WalkStream>, Status> {
+        self.require_metadata_access()?;
+        let _operation = self.lifecycle.admit()?;
+        crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
+        match &self.backend {
+            Backend::Direct(service) => {
+                service
+                    .owned(move |service| async move { service.walk(request).await })
+                    .await
+            }
+            #[cfg(target_os = "linux")]
+            Backend::Workers(_) => {
+                let mut request = request.into_inner();
+                self.stream(
+                    request.user.take(),
+                    request,
+                    self.shutdown.clone(),
+                    FilesystemClient::walk,
+                )
+                .await
+            }
         }
     }
 

@@ -21,7 +21,7 @@ use pplx_space_native_files::{
     list_depth, parse_guest_path, parse_guest_user, public_file_info,
     resend_while_sandbox_manager_hands_over, shared_spaced_write_requests, start_read,
     validate_modified_filters, validate_read_length, validate_tracking_enabled,
-    validate_write_batch_shape, write_creating_parents,
+    validate_write_batch_shape, write_content, write_creating_parents,
 };
 use pplx_space_node_api_client::NodeApiOperationBudget;
 use pplx_space_public_api::routes::{
@@ -31,7 +31,8 @@ use pplx_space_public_api::{
     FileChangeTrackingRequest, FileChangeTrackingResponse, FileListRequest, FileListResponse,
     FileMkdirRequest, FileModifiedRequest, FileModifiedResponse, FileMutationResponse,
     FileReadRequest, FileRemoveRequest, FileRenameRequest, FileStatRequest, FileStatResponse,
-    FileWriteBatchRequest, FileWriteBatchResponse, FileWriteRequest, FileWriteResponse,
+    FileWalkRequest, FileWalkResponse, FileWriteBatchRequest, FileWriteBatchResponse,
+    FileWriteRequest, FileWriteResponse,
 };
 use pplx_space_sbx_mgr_client::proto::{
     SpacedFileChunk, SpacedMkdirRequest, SpacedWriteBatchEntry,
@@ -68,17 +69,15 @@ pub async fn stat_file(
             &state.pool,
             &sandbox,
             SandboxApiMetricIdentity::native("files_stat"),
-            sandbox.id,
             path,
             user,
+            request.resolve,
         )
         .await
         .map_err(controller_error)?;
-    let entry = response
-        .info
-        .map(public_file_info)
-        .ok_or_else(PublicApiError::internal)?;
-    Ok(Json(FileStatResponse { entry }))
+    let resolved = request.resolve;
+    let entry = pplx_space_native_files::stat_entry(response, resolved)?;
+    Ok(Json(FileStatResponse { entry, resolved }))
 }
 
 pub async fn list_files(
@@ -92,31 +91,81 @@ pub async fn list_files(
     let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
     let user = parse_guest_user(request.user)?;
     let path = parse_guest_path(request.path)?;
-    let mut stream = state
-        .sandbox_controller
-        .spaced_list(
-            &state.pool,
-            &sandbox,
-            SandboxApiMetricIdentity::native("files_list"),
-            sandbox.id,
-            crate::controllers::sandbox::SpacedListOptions {
-                path,
-                depth: Some(depth),
-                user,
-            },
-        )
-        .await
-        .map_err(controller_error)?;
+    pplx_space_native_files::metadata_response(
+        NodeApiOperationBudget::FilesystemMetadata.timeout(),
+        async {
+            let mut stream = state
+                .sandbox_controller
+                .spaced_list(
+                    &state.pool,
+                    &sandbox,
+                    SandboxApiMetricIdentity::native("files_list"),
+                    sandbox.id,
+                    crate::controllers::sandbox::SpacedListOptions {
+                        path,
+                        depth: Some(depth),
+                        user,
+                    },
+                )
+                .await
+                .map_err(controller_error)?;
 
-    let mut entries = Vec::new();
-    while let Some(entry) = stream.next().await {
-        admit_list_entry(entries.len())?;
-        let entry = entry
-            .map_err(ControllerError::from)
-            .map_err(controller_error)?;
-        entries.push(public_file_info(entry));
-    }
-    Ok(Json(FileListResponse { entries }))
+            let mut entries = Vec::new();
+            while let Some(entry) = stream.next().await {
+                admit_list_entry(entries.len())?;
+                let entry = entry
+                    .map_err(ControllerError::from)
+                    .map_err(controller_error)?;
+                entries.push(public_file_info(entry));
+            }
+            Ok(Json(FileListResponse { entries }))
+        },
+    )
+    .await
+}
+
+pub async fn walk_files(
+    State(state): State<AppState>,
+    Extension(AuthOrg(org)): Extension<AuthOrg>,
+    authorized: Option<Extension<AuthorizedSandbox>>,
+    Path(sandbox_id): Path<String>,
+    PublicJson(mut request): PublicJson<FileWalkRequest>,
+) -> Result<Json<FileWalkResponse>, PublicApiError> {
+    let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let user = parse_guest_user(request.user.take())?;
+    request.path = parse_guest_path(request.path)?;
+    pplx_space_native_files::metadata_response(
+        NodeApiOperationBudget::FilesystemMetadata.timeout(),
+        async {
+            let mut stream = state
+                .sandbox_controller
+                .spaced_walk(
+                    &state.pool,
+                    &sandbox,
+                    SandboxApiMetricIdentity::native("files_walk"),
+                    pplx_space_native_files::walk_request(sandbox.id, request, user.as_ref()),
+                )
+                .await
+                .map_err(|error| {
+                    // A node or sandbox runtime that predates the walk has no such
+                    // method.
+                    if error.status() == StatusCode::NOT_IMPLEMENTED {
+                        pplx_space_native_files::walk_unsupported().into()
+                    } else {
+                        controller_error(error)
+                    }
+                })?;
+            let mut answer = pplx_space_native_files::WalkAnswer::default();
+            while let Some(event) = stream.next().await {
+                let event = event
+                    .map_err(ControllerError::from)
+                    .map_err(controller_error)?;
+                answer.take(event)?;
+            }
+            Ok(Json(answer.finish()?))
+        },
+    )
+    .await
 }
 
 pub async fn read_file(
@@ -188,16 +237,17 @@ pub async fn write_file(
     authorized: Option<Extension<AuthorizedSandbox>>,
     headers: HeaderMap,
     Path(sandbox_id): Path<String>,
-    PublicJson(request): PublicJson<FileWriteRequest>,
+    PublicJson(mut request): PublicJson<FileWriteRequest>,
 ) -> Result<Json<FileWriteResponse>, PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
     let sandbox = ensure_sandbox_owner(authorized, &state.pool, org.id, &sandbox_id).await?;
+    let (data_base64, mode) = write_content(&mut request)?;
     let FileWriteRequest {
         path,
-        data_base64,
         append,
         user,
         parents,
+        ..
     } = request;
     let user = parse_guest_user(user)?;
     let path = parse_guest_path(path)?;
@@ -205,8 +255,14 @@ pub async fn write_file(
     // The decoded chunks are all the RPC needs; don't hold the encoded copy
     // for the rest of the request.
     drop(data_base64);
-    let fingerprint =
-        pplx_space_native_files::write_fingerprint(&path, append, parents, user.as_ref(), &chunks)?;
+    let fingerprint = pplx_space_native_files::write_fingerprint(
+        &path,
+        append,
+        parents,
+        user.as_ref(),
+        mode,
+        &chunks,
+    )?;
     let guest_key = guest_key(WRITE_FILE, &idempotency_key, &fingerprint)?;
     bind_request_key(&state, &sandbox, WRITE_FILE, &idempotency_key, &fingerprint).await?;
     let metric = SandboxApiMetricIdentity::native("files_write");
@@ -227,6 +283,7 @@ pub async fn write_file(
                 key.clone(),
                 Arc::clone(chunks_ref),
                 user_ref.clone(),
+                mode,
             ));
             let sent_before = sent_ref.swap(true, Ordering::Relaxed);
             async move {

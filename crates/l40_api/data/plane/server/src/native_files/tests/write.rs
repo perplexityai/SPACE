@@ -39,6 +39,7 @@ fn written(
     for message in messages {
         match message.operation.clone().unwrap().message.unwrap() {
             spaced_write_request::Message::Open(opened) => open = Some(opened),
+            spaced_write_request::Message::OpenWithMode(opened) => open = opened.open,
             spaced_write_request::Message::Data(chunk) => data.extend_from_slice(&chunk),
         }
     }
@@ -54,6 +55,74 @@ impl Harness {
             .map(|call| call.fingerprint)
             .collect()
     }
+}
+
+// A mode travels in `publish`, and from there in an opener that a node or
+// runtime without it cannot read as a write, so the file is never published
+// with other permissions. Any other way to ask for one is refused before the
+// request's key is bound or its sandbox reached.
+#[tokio::test]
+async fn a_publish_write_opens_with_its_mode() {
+    if !test_process() {
+        return;
+    }
+    let harness = Harness::start().await;
+    let data = BASE64.encode(b"hello");
+    let publish = json!({ "data_base64": data, "mode": 0o600 });
+    let (shape, field) = (StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY);
+    for (refused, status) in [
+        (json!({ "data_base64": data, "mode": 0o600 }), shape),
+        (json!({ "data_base64": data, "publish": publish }), shape),
+        (json!({ "publish": publish, "append": true }), shape),
+        (
+            json!({ "publish": { "data_base64": data, "mode": 0o1000 } }),
+            shape,
+        ),
+        (json!({}), shape),
+        (json!({ "publish": { "data_base64": data } }), field),
+        (
+            json!({ "publish": { "data_base64": data, "mode": 0o600, "owner": "root" } }),
+            field,
+        ),
+    ] {
+        let mut body = refused.clone();
+        body["path"] = json!("/workspace/a");
+        let response = harness.send(harness.post_keyed("write", "k-bad", body));
+        assert_eq!(response.await.status(), status, "{refused}");
+    }
+    assert!(harness.fingerprints().is_empty() && harness.worker.calls().is_empty());
+    let write = |key: &'static str| {
+        let body = json!({ "path": "/workspace/a", "publish": publish });
+        harness.post_keyed("write", key, body)
+    };
+    harness
+        .worker
+        .reply(Reply::Write(Ok(WriteResponse { bytes_written: 5 })));
+    let (status, _, body) = read_body(harness.send(write("k-new")).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({ "bytes_written": 5 })
+    );
+    harness
+        .worker
+        .reply(Reply::Write(Err(Status::failed_precondition(
+            "guest cannot set file modes",
+        ))));
+    let (status, _, _) = read_body(harness.send(write("k-old")).await).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let calls = harness.worker.calls();
+    let WorkerRequest::Write(messages) = &calls[0].request else {
+        panic!("expected a write, got {:?}", calls[0].request);
+    };
+    let opener = messages[0].operation.clone().unwrap().message;
+    assert!(
+        matches!(
+            &opener,
+            Some(spaced_write_request::Message::OpenWithMode(open)) if open.mode == 0o600
+        ),
+        "{opener:?}"
+    );
 }
 
 #[tokio::test]
@@ -108,7 +177,8 @@ async fn writes_answer_through_the_granted_route_in_the_apis_shapes() {
     // Prepared with the fingerprints the API's handlers compute.
     let user = GuestUserName::parse("sandbox").unwrap();
     let chunks = decode_write_chunks(&data).unwrap();
-    let write = write_fingerprint("/workspace/a", false, false, Some(&user), &chunks).unwrap();
+    let write =
+        write_fingerprint("/workspace/a", false, false, Some(&user), None, &chunks).unwrap();
     let batch = write_batch_fingerprint(
         false,
         None,

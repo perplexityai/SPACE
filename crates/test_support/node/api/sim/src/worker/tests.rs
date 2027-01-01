@@ -399,6 +399,7 @@ async fn spaced_mkdir_write_read_stat_rename_remove_round_trip() {
         .spaced_stat(Request::new(sbx::SpacedStatRequest {
             sandbox_id: "sbx-fs".into(),
             operation: Some(ops::StatRequest {
+                resolve: false,
                 path: "/home/user/data/hello.txt".into(),
                 user: None,
             }),
@@ -446,6 +447,7 @@ async fn spaced_mkdir_write_read_stat_rename_remove_round_trip() {
         .spaced_stat(Request::new(sbx::SpacedStatRequest {
             sandbox_id: "sbx-fs".into(),
             operation: Some(ops::StatRequest {
+                resolve: false,
                 path: "/home/user/data/hello.txt".into(),
                 user: None,
             }),

@@ -10,11 +10,11 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_server::{
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     CloseStdinRequest, CloseStdinResponse, ConfigureProcessEnvRequest, ConfigureProcessEnvResponse,
     ConnectProcessRequest, CreateWatcherRequest, CreateWatcherResponse, DisableFileChangesRequest,
-    DisableFileChangesResponse, EnableFileChangesRequest, EnableFileChangesResponse, FileChunk,
-    FileEvent, FileType, FlushFilesystemsRequest, FlushFilesystemsResponse,
-    GetModifiedFilesRequest, GetModifiedFilesResponse, GetWatcherEventsRequest,
-    GetWatcherEventsResponse, LegacyDirEntry, LegacyStatResponse, ListProcessesRequest,
-    ListRequest, MkdirRequest, MkdirResponse, NormalizeWatchRootRequest,
+    DisableFileChangesResponse, DiscoverRequest, DiscoverResponse, EnableFileChangesRequest,
+    EnableFileChangesResponse, FileChunk, FileEvent, FileType, FlushFilesystemsRequest,
+    FlushFilesystemsResponse, GetModifiedFilesRequest, GetModifiedFilesResponse,
+    GetWatcherEventsRequest, GetWatcherEventsResponse, LegacyDirEntry, LegacyStatResponse,
+    ListProcessesRequest, ListRequest, MkdirRequest, MkdirResponse, NormalizeWatchRootRequest,
     NormalizeWatchRootResponse, NotifyResumeRequest, NotifyResumeResponse, PingRequest,
     PingResponse, ProcessEvent, ProcessInfo, ReadRequest, RemoveRequest, RemoveResponse,
     RemoveWatcherRequest, RemoveWatcherResponse, RenameRequest, RenameResponse, ResizePtyRequest,
@@ -33,6 +33,7 @@ use tonic::{Request, Response, Status};
 
 #[derive(Clone)]
 pub(crate) struct MockBridgeGuest {
+    pub(crate) walk_events: Vec<pplx_space_spaced_guest_protocol::proto::bridge_guest::WalkEvent>,
     pub(crate) platform:
         Option<pplx_space_spaced_guest_protocol::proto::platform::GuestPlatformDescriptor>,
     pub(crate) platform_withdrawn: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -67,6 +68,7 @@ impl Default for MockBridgeGuest {
             flush_calls: Arc::default(),
             lost_reply_calls: None,
             env_reply_failure: None,
+            walk_events: Vec::new(),
         }
     }
 }
@@ -111,6 +113,7 @@ impl Filesystem for MockBridgeGuest {
         }
         Ok(Response::new(
             pplx_space_spaced_guest_protocol::proto::operations::StatResponse {
+                resolved: false,
                 info: Some(
                     pplx_space_spaced_guest_protocol::proto::operations::FileInfo {
                         path: request.into_inner().path,
@@ -328,6 +331,27 @@ impl Filesystem for MockBridgeGuest {
         }))
     }
 
+    type WalkStream = std::pin::Pin<
+        Box<
+            dyn futures_util::Stream<
+                    Item = Result<
+                        pplx_space_spaced_guest_protocol::proto::bridge_guest::WalkEvent,
+                        Status,
+                    >,
+                > + Send,
+        >,
+    >;
+
+    async fn walk(
+        &self,
+        _request: Request<pplx_space_spaced_guest_protocol::proto::bridge_guest::WalkRequest>,
+    ) -> Result<Response<Self::WalkStream>, Status> {
+        let events = self.walk_events.clone();
+        Ok(Response::new(Box::pin(tokio_stream::iter(
+            events.into_iter().map(Ok),
+        ))))
+    }
+
     async fn normalize_watch_root(
         &self,
         request: Request<NormalizeWatchRootRequest>,
@@ -451,6 +475,7 @@ impl Process for MockBridgeGuest {
                     pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event::Stdout(
                         pplx_space_spaced_guest_protocol::proto::bridge_guest::ProcessOutput {
                             data: b"hello\n".to_vec(),
+                            offset: None,
                         },
                     ),
                 ),
@@ -614,6 +639,16 @@ impl Meta for MockBridgeGuest {
                 .expect("test version is valid SemVer"),
             mem_total_bytes: None,
             vcpu_count: None,
+        }))
+    }
+
+    async fn discover(
+        &self,
+        _request: Request<DiscoverRequest>,
+    ) -> Result<Response<DiscoverResponse>, Status> {
+        Ok(Response::new(DiscoverResponse {
+            platform: self.platform.clone(),
+            ..Default::default()
         }))
     }
 

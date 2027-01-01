@@ -12,6 +12,15 @@ pub(crate) fn require_running(shutdown: &CancellationToken) -> Result<(), Status
     Ok(())
 }
 
+/// Lifetime of bounded output after exit. Neither option extends the lifetime
+/// of the process environment, idempotency key or exit record.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OutputRetention {
+    #[default]
+    StartReplay,
+    ExitRecord,
+}
+
 /// Configuration for process execution and the filesystem backend.
 ///
 /// # Defaults
@@ -46,6 +55,8 @@ pub struct ExecutionServiceConfig {
     pub native_upload_idle_timeout: Duration,
     /// Guest memory used to size retained process output; None uses the fallback budget.
     pub guest_memory_bytes: Option<u64>,
+    /// Applies to every launch in this service, subject to the same byte limits.
+    pub output_retention: OutputRetention,
 }
 
 impl Default for ExecutionServiceConfig {
@@ -62,6 +73,7 @@ impl Default for ExecutionServiceConfig {
             cancellation_grace: filesystem::router::DEFAULT_CANCELLATION_GRACE,
             native_upload_idle_timeout: DEFAULT_NATIVE_UPLOAD_IDLE_TIMEOUT,
             guest_memory_bytes: None,
+            output_retention: OutputRetention::default(),
             worker_executable: None,
             #[cfg(target_os = "linux")]
             confinement: crate::ConfinementMode::Disabled,
@@ -99,7 +111,15 @@ pub struct ExecutionService {
     pub(super) inner: Arc<ExecutionServiceInner>,
 }
 
+/// Account defaults, not a grant to use the paths or launch a command.
+pub struct LaunchDefaults {
+    pub home: std::path::PathBuf,
+    pub working_directory: std::path::PathBuf,
+    pub login_shell: std::path::PathBuf,
+}
+
 pub(super) struct ExecutionServiceInner {
+    account_lookups: Arc<Semaphore>,
     pub(super) shutdown: CancellationToken,
     pub(super) lifecycle: crate::lifecycle::Lifecycle,
     drain_gate: Mutex<()>,
@@ -125,6 +145,78 @@ pub(super) struct ExecutionServiceInner {
 }
 
 impl ExecutionService {
+    /// Return launch facts without executing a probe. The server supplies its
+    /// negotiated platform descriptor.
+    pub async fn discover(
+        &self,
+        user: Option<String>,
+    ) -> Result<pplx_space_spaced_guest_protocol::proto::bridge_guest::DiscoverResponse, Status>
+    {
+        use pplx_space_spaced_guest_protocol::proto::bridge_guest::DiscoverResponse;
+        let user = user
+            .map(GuestUserName::parse)
+            .transpose()
+            .map_err(invalid_argument_status)?;
+        let defaults = self.launch_defaults(user).await?;
+        let path = |p: std::path::PathBuf| {
+            p.into_os_string()
+                .into_string()
+                .map_err(|_| Status::failed_precondition("account path is not UTF-8"))
+        };
+        Ok(DiscoverResponse {
+            output_retention: Some(pplx_space_spaced_guest_protocol::duration_to_proto(
+                self.inner.processes.output_retention(),
+            )?),
+            architecture: std::env::consts::ARCH.to_owned(),
+            home_directory: path(defaults.home)?,
+            default_working_directory: path(defaults.working_directory)?,
+            login_shell: Some(path(defaults.login_shell)?),
+            platform: None,
+        })
+    }
+
+    /// Read defaults for an account authorized by the embedding caller.
+    /// Does not spawn a process, inspect the environment or scan executables.
+    ///
+    /// # Errors
+    /// Returns a status if closed, at capacity, or unable to resolve the account.
+    pub async fn launch_defaults(
+        &self,
+        user: Option<GuestUserName>,
+    ) -> Result<LaunchDefaults, Status> {
+        let admission = self.inner.lifecycle.admit()?;
+        // A slow account provider must not consume the entire blocking pool.
+        let slot = self
+            .inner
+            .account_lookups
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("account lookup capacity exhausted"))?;
+        let user = user.unwrap_or_else(|| self.inner.default_operation_user.clone());
+        let configured = self.inner.default_working_dir.clone();
+        #[cfg(target_os = "linux")]
+        let policy = self.inner.identity_policy;
+        tokio::task::spawn_blocking(move || {
+            let _held = (admission, slot);
+            let account =
+                crate::identity::GuestAccount::resolve(user).map_err(|e| e.into_status())?;
+            #[cfg(target_os = "linux")]
+            account.validate_policy(policy)?;
+            let cwd = crate::guest_path::launch_directory(None, configured.as_deref(), &account)?;
+            Ok(LaunchDefaults {
+                home: account.home().to_owned(),
+                working_directory: cwd
+                    .as_ref()
+                    .map(|path| std::path::Path::new(path.expose()))
+                    .unwrap_or(account.home())
+                    .to_owned(),
+                login_shell: account.login_shell().to_owned(),
+            })
+        })
+        .await
+        .map_err(|_| Status::internal("account lookup task failed"))?
+    }
+
     /// Extend the same admission lifetime to daemon-owned forwarding operations.
     pub fn admit_external_operation(
         &self,
@@ -243,6 +335,7 @@ impl ExecutionService {
         };
         Ok(Self {
             inner: Arc::new(ExecutionServiceInner {
+                account_lookups: Arc::new(Semaphore::new(4)),
                 lifecycle: filesystem.lifecycle.clone(),
                 drain_gate: Mutex::new(()),
                 shutdown,
@@ -260,9 +353,10 @@ impl ExecutionService {
                 #[cfg(target_os = "linux")]
                 confinement,
                 process_env: RwLock::new(EnvMap::empty()),
-                processes: ProcessRegistry::new(process::ProcessOutputBudget::for_guest_memory(
-                    config.guest_memory_bytes,
-                )),
+                processes: ProcessRegistry::new(
+                    process::ProcessOutputBudget::for_guest_memory(config.guest_memory_bytes),
+                    config.output_retention,
+                ),
                 idempotency: IdempotencyStore::new("process"),
                 filesystem,
                 guest_cgroups,

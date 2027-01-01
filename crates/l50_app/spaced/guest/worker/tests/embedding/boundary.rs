@@ -177,6 +177,7 @@ impl Boundary {
         service
             .filesystem_service()
             .stat_info(tonic::Request::new(StatRequest {
+                resolve: false,
                 path: "/".into(),
                 user: None,
             }))

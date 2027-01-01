@@ -77,6 +77,8 @@ async fn data_plane_identity_cannot_reuse_guest_authority_for_control_or_transfe
         for (method, allowed) in [
             ("/space.node.api.v1.WorkerApi/DeleteSandbox", false),
             ("/space.node.api.v1.WorkerApi/SpacedStartProcess", true),
+            ("/space.node.api.v1.WorkerApi/SpacedDiscover", true),
+            ("/space.node.api.v1.WorkerApi/SpacedWalk", true),
             ("/space.node.api.v1.WorkerApi/SpacedRead", true),
             ("/space.node.api.v1.WorkerApi/SpacedWaitReady", true),
             ("/space.node.api.v1.WorkerApi/ServicePortIngress", true),

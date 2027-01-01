@@ -26,13 +26,19 @@ impl SpacedHostService {
             .map_err(invalid_argument_status)?;
         self.call_bridge_guest_filesystem(
             "bridge_guest_stat",
-            Requirement::Operations(&[GuestOperation::Files]),
+            Requirement::Operations(if request.resolve {
+                &[GuestOperation::Files, GuestOperation::FileDiscovery]
+            } else {
+                &[GuestOperation::Files]
+            }),
             BridgeGuestOperationBudget::FilesystemMetadata,
             move |mut client| {
                 let request = request.clone();
                 async move {
                     match client.stat_info(request.clone()).await {
-                        Err(status) if status.code() == tonic::Code::Unimplemented => {
+                        Err(status)
+                            if status.code() == tonic::Code::Unimplemented && !request.resolve =>
+                        {
                             let path = request.path.clone();
                             let legacy = client.stat(request).await?.into_inner();
                             Ok(Response::new(legacy_bridge_stat_to_host(path, legacy)?))
@@ -87,6 +93,7 @@ pub(super) fn legacy_bridge_stat_to_host(
     response: pplx_space_spaced_guest_protocol::proto::bridge_guest::LegacyStatResponse,
 ) -> Result<StatResponse, Status> {
     Ok(StatResponse {
+        resolved: false,
         info: Some(FileInfo {
             windows_metadata: None,
             path,

@@ -147,6 +147,7 @@ fn file_operation(operation: i32) -> Result<FileOperation, Status> {
     match NativeFileOperation::try_from(operation) {
         Ok(NativeFileOperation::Stat) => Ok(FileOperation::Stat),
         Ok(NativeFileOperation::List) => Ok(FileOperation::List),
+        Ok(NativeFileOperation::Walk) => Ok(FileOperation::Walk),
         Ok(NativeFileOperation::Read) => Ok(FileOperation::Read),
         Ok(NativeFileOperation::Write) => Ok(FileOperation::Write),
         Ok(NativeFileOperation::WriteBatch) => Ok(FileOperation::WriteBatch),
