@@ -1,0 +1,33 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- Non-partial B-tree index on `data_plane_sessions.actor_user_id` backing the
+-- `data_plane_sessions_actor_user_id_fkey` (`ON DELETE SET NULL`) foreign key.
+-- Without this index, deleting a row from `users` forces a full sequential scan
+-- of `data_plane_sessions` in the RI trigger. `actor_user_id` is immutable
+-- after INSERT, so existing HOT updates on `data_plane_sessions` are unaffected.
+--
+-- Non-partial by design: the migration guard forbids partial indexes (see
+-- db/README.md). B-tree deduplication stores NULL entries compactly as posting
+-- lists.
+--
+-- CONCURRENTLY avoids blocking concurrent session writes during the index
+-- build. That makes this a single-statement `-- no-transaction` migration,
+-- which the migrator does not retry. A failed build can leave an INVALID index
+-- behind with no history row. There is no IF NOT EXISTS so that a rerun fails
+-- on that index instead of skipping it and recording the migration as applied.
+-- To recover, first make sure that no run of the migrator is going (no
+-- migration Job is active), then look for this version in `_sqlx_migrations`
+-- (see db/README.md): `SELECT version FROM _sqlx_migrations WHERE version =
+-- 20270101054502;`. When the row is there, the migration is applied and these
+-- steps end here: do not drop the index. When there is no row, read the
+-- migrator's report of INVALID indexes (see db/README.md). While it shows
+-- `in_progress` true for this index, a build may still be running: do not drop
+-- the index, wait for it to end, then check again. Then run this migration's
+-- down statement by hand (`DROP INDEX CONCURRENTLY IF EXISTS
+-- public.idx_data_plane_sessions_actor_user_id;`), whether the index is INVALID
+-- or valid, and rerun `space-db-migrator control-plane up`. Don't run
+-- `space-db-migrator control-plane down` after a failed up: this migration has
+-- no history row, so `down` would roll back the previous recorded migration.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY idx_data_plane_sessions_actor_user_id
+    ON public.data_plane_sessions USING btree (actor_user_id);
