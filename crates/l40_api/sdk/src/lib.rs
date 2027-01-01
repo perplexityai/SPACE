@@ -152,7 +152,10 @@ impl Embedded {
     }
 
     pub fn build(self) -> Result<Space, CreateError> {
-        let mut config = Config::new();
+        self.build_with_config(Config::new())
+    }
+
+    fn build_with_config(self, mut config: Config) -> Result<Space, CreateError> {
         config.consume_fuel(true);
         let engine = Engine::new(&config).map_err(ExecutionError::from)?;
         Ok(Space(Arc::new(Client {

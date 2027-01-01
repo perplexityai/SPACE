@@ -13,7 +13,17 @@ pub struct Limits {
     pub memory: MemorySize,
     pub fuel: u64,
     pub deadline: Duration,
+    // Interpreter experiments only. The byte limit applies to each memory.
+    #[cfg(test)]
+    pub(super) memories: usize,
+    #[cfg(test)]
+    pub(super) instances: usize,
+    #[cfg(test)]
+    pub(super) startup_fuel: Option<u64>,
 }
+
+const MEMORIES: usize = 1;
+const INSTANCES: usize = 16;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -21,6 +31,12 @@ impl Default for Limits {
             memory: MemorySize::mib(64).expect("valid memory size"),
             fuel: 10_000_000,
             deadline: Duration::from_secs(5),
+            #[cfg(test)]
+            memories: MEMORIES,
+            #[cfg(test)]
+            instances: INSTANCES,
+            #[cfg(test)]
+            startup_fuel: None,
         }
     }
 }
@@ -76,12 +92,20 @@ impl Guest {
                 Ok((result,))
             })
         })?;
+        #[cfg(not(test))]
+        let (memories, instances, startup) = (MEMORIES, INSTANCES, limits.fuel);
+        #[cfg(test)]
+        let (memories, instances, startup) = (
+            limits.memories,
+            limits.instances,
+            limits.startup_fuel.unwrap_or(limits.fuel),
+        );
         let resources = StoreLimitsBuilder::new()
             .memory_size(
                 usize::try_from(limits.memory.as_bytes()).map_err(|_| ExecutionError::Memory)?,
             )
-            .memories(1)
-            .instances(16)
+            .memories(memories)
+            .instances(instances)
             .tables(4)
             .table_elements(16_384)
             .trap_on_grow_failure(true)
@@ -94,7 +118,7 @@ impl Guest {
             },
         );
         store.limiter(|host| &mut host.resources);
-        store.set_fuel(limits.fuel)?;
+        store.set_fuel(startup)?;
         store.fuel_async_yield_interval(Some(32_768))?;
         let instance = timeout(
             limits.deadline,

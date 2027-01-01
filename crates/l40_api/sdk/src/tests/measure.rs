@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use super::*;
 
-fn report(name: &str, mut samples: Vec<Duration>) -> Result<()> {
+pub(super) fn report(name: &str, mut samples: Vec<Duration>) -> Result<()> {
     samples.sort_unstable();
     let n = samples.len();
     anyhow::ensure!(n > 0, "empty run");

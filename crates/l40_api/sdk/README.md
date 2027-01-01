@@ -90,7 +90,23 @@ Run `cargo test --locked -p pplx-space-sdk` for the lifecycle, resource and
 policy tests. The revocation test uses a loopback TLS server with an
 ephemeral certificate and counts requests at the receiving end.
 
-## Measure locally
+## Compare Rust, JavaScript and Python
+
+Run the [session example](examples/sessions/README.md) from the repository
+root with the Rust `wasm32-unknown-unknown` target, Python 3, uv, Node.js
+and pnpm installed:
+
+```sh
+python3 crates/l40_api/sdk/examples/sessions/run.py
+```
+
+Each guest keeps three carts separate while the host revokes one session's
+access to a local HTTPS catalog. The interpreter guests use test-only
+limits. On Linux, add `--bench` to compare the cost of keeping 300 sessions
+resident with serving the same number in groups of 15. The copy-on-write
+control alone needs more than 4 GiB of free memory.
+
+## Measure a minimal component
 
 On macOS or Linux with `ps`, run the opt-in test by itself:
 

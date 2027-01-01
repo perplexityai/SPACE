@@ -1,5 +1,8 @@
 load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
+# The example builds a separate wasm32 guest, not a host workspace crate.
+# gazelle:exclude examples/sessions/rust
+
 space_rust_library(
     name = "lib",
     srcs = [
@@ -40,6 +43,7 @@ space_rust_test(
         "src/runtime.rs",
         "src/tests.rs",
         "src/tests/measure.rs",
+        "src/tests/sessions.rs",
     ],
     aliases = {
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",

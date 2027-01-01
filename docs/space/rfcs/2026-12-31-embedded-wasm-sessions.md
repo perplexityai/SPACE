@@ -168,8 +168,8 @@ the session count would give a misleading estimate for another kernel.
 
 ## Evidence limits and next test
 
-The experiment used the SDK at `5fddb0cd25ee` with a separate test fixture.
-The fixture raised client capacity from 64 to 300. Rust ran with the
+The original measurements used the SDK at `5fddb0cd25ee`. The test
+raised client capacity from 64 to 300. Rust ran with the
 default guest limits. QuickJS needed three linear memories instead of one.
 Python needed 38 core instances instead of 16. These are internal Wasm
 resources within one sandbox. The no-sharing control also raised Python
@@ -179,8 +179,9 @@ per memory, so increasing the memory count alone would weaken the bound.
 
 The interpreter builds stubbed WASI. This demonstrates the selected
 handlers, not compatibility with arbitrary Python packages, Node.js APIs
-or a complete framework. The [in-tree benchmark](../../../crates/l40_api/sdk/src/tests/measure.rs)
-exercises a smaller counter and cannot reproduce these language results.
+or a complete framework. The [session example](../../../crates/l40_api/sdk/examples/sessions/README.md)
+now includes all three guests and the native control. Its interpreter
+overrides are confined to the test binary.
 
 The next comparison should replay a representative agent turn and a
 connector request through both the native service and the isolated
@@ -192,6 +193,14 @@ accounts for enough of the latency budget to justify retaining idle
 instances.
 
 ### Measurement method
+
+To repeat the comparison on Linux, run from the repository root with
+more than 4 GiB free and the example's build tools installed:
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  python3 crates/l40_api/sdk/examples/sessions/run.py --bench --small-pages
+```
 
 The host was an Apple M5 Max running an ARM64 Linux 7.0.14 VM with 18
 vCPUs. The release build used Rust 1.100.1, Wasmtime 52.0.1, four Tokio

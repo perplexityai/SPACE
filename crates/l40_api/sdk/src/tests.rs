@@ -10,6 +10,8 @@ use tokio_rustls::TlsAcceptor;
 
 #[cfg(unix)]
 mod measure;
+#[cfg(unix)]
+mod sessions;
 
 // A real component, including canonical lowering of the host result. Byte 0
 // selects count, GET, loop, grow or trap. Return count plus a two-byte status.
@@ -167,11 +169,18 @@ impl Drop for Origin {
 
 impl Origin {
     async fn start() -> Result<Self> {
+        Self::serve(b"X", Space::embedded(), Config::new()).await
+    }
+
+    async fn serve(body: &'static [u8], mut builder: Embedded, config: Config) -> Result<Self> {
         let key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
         let cert = reqwest::Certificate::from_der(key.cert.der())?;
-        let mut builder = Space::embedded();
         builder.http = builder.http.tls_certs_only([cert]);
-        let space = builder.build()?;
+        let space = builder.build_with_config(config)?;
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -198,17 +207,13 @@ impl Origin {
                     }
                     anyhow::ensure!(request.starts_with(b"GET /allowed HTTP/1.1\r\n"));
                     let n = calls.fetch_add(1, Ordering::SeqCst);
-                    stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
-                        )
-                        .await?;
+                    stream.write_all(headers.as_bytes()).await?;
                     stream.flush().await?;
                     if n == 0 {
                         received.notify_one();
                         release.notified().await;
                     }
-                    stream.write_all(b"X").await?;
+                    stream.write_all(body).await?;
                     stream.shutdown().await?;
                 }
             }
