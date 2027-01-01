@@ -2195,3 +2195,78 @@ fn a_restoring_upgrade_pod_is_kept_whatever_the_resume_renders() {
         );
     }
 }
+
+/// An existing Pod is kept whatever policy reference it carries: an
+/// older generation of the sandbox's policy, other content at its
+/// generation, a newer generation than the sandbox's row, a template's
+/// reference, or none. The Pod's policy is the sandbox's to update, so a
+/// row read before a later policy write doesn't replace a Pod built from
+/// that write.
+#[test]
+fn an_existing_pod_is_kept_whatever_policy_reference_it_carries() {
+    use pplx_space_net_common::{EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope};
+    use pplx_space_sandbox_pod::{
+        SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
+        SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
+    };
+
+    let digest = |byte: char| byte.to_string().repeat(64);
+    for lifecycle in ["started", "starting", "restoring"] {
+        let mut sandbox = crate::test_fixtures::test_sandbox_with_lifecycle(lifecycle);
+        sandbox.network_policy_generation = 5;
+        let owner = sandbox.id.to_string();
+        let sandbox_ref = |generation: u64, sha: char| {
+            EffectiveNetworkPolicyRef::cluster(
+                EffectiveNetworkPolicyRefScope::Sandbox,
+                &owner,
+                generation,
+                digest(sha),
+            )
+            .expect("a sandbox reference")
+            .to_string()
+        };
+        let template_ref = EffectiveNetworkPolicyRef::cluster(
+            EffectiveNetworkPolicyRefScope::Template,
+            "base",
+            9,
+            digest('c'),
+        )
+        .expect("a template reference")
+        .to_string();
+        for (case, generation, reference) in [
+            ("an older generation", "3", Some(sandbox_ref(3, 'a'))),
+            ("other content", "5", Some(sandbox_ref(5, 'b'))),
+            ("a newer generation", "7", Some(sandbox_ref(7, 'a'))),
+            ("a template's reference", "0", Some(template_ref.clone())),
+            ("no reference", "5", None),
+        ] {
+            let mut annotations = std::collections::BTreeMap::from([(
+                SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION.to_string(),
+                generation.to_string(),
+            )]);
+            if let Some(reference) = reference {
+                annotations.insert(
+                    SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION.to_string(),
+                    reference,
+                );
+            }
+            let pod = SandboxPodView::from(Pod {
+                metadata: kube::api::ObjectMeta {
+                    annotations: Some(annotations),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            assert_eq!(
+                stale_existing_pod_reason(&sandbox, &pod, None),
+                None,
+                "{lifecycle}: a Pod with {case} is kept"
+            );
+            assert_eq!(
+                runtime_upgrade_stale_reason(&pod, None, lifecycle),
+                None,
+                "{lifecycle}: a Pod with {case} is kept"
+            );
+        }
+    }
+}

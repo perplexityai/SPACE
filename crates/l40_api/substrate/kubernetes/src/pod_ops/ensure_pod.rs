@@ -19,6 +19,7 @@ fn keep_live(live: Option<pplx_space_substrate::client_live_cap::LiveReservation
         live.keep();
     }
 }
+use crate::pod_policy_ref::PodBuildIdentity;
 use crate::pod_runtime_upgrade::PodUpgrade;
 use crate::store::StoppedUpgradeRecord;
 use pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState;
@@ -418,6 +419,42 @@ impl KubernetesSubstrate {
             .map(|()| Some(false))
     }
 
+    /// Delete `existing`, the Pod a pass found stale, by its UID, so a Pod
+    /// recreated under its name since is left alone and the pass is retried
+    /// against that Pod. A Pod already gone counts as deleted.
+    async fn delete_stale_pod(
+        &self,
+        sandbox_id: SandboxId,
+        pod_name: &str,
+        existing: &SandboxPodView,
+        operation: &'static str,
+    ) -> Result<(), SubstrateError> {
+        let deleted = match existing.pod_uid() {
+            Some(pod_uid) => {
+                retry_kube_throttling(operation, || {
+                    delete_sandbox_pod_if_uid(&self.k8s, pod_name, &pod_uid)
+                })
+                .await
+            }
+            None => delete_sandbox_pod_with_throttle_retry(&self.k8s, pod_name, operation).await,
+        };
+        match deleted {
+            Ok(()) => Ok(()),
+            Err(err) => match classify_fenced_pod_delete_error(&err) {
+                Some(FencedPodDeleteOutcome::PreconditionFailed) => {
+                    Err(SubstrateError::Unavailable {
+                        message: format!(
+                            "sandbox {sandbox_id}'s pod {pod_name} was replaced while its stale \
+                             pod was being deleted; retry"
+                        ),
+                    })
+                }
+                Some(_) => Ok(()),
+                None => Err(kube_error_for_substrate("failed to delete stale pod", err)),
+            },
+        }
+    }
+
     async fn cleanup_stale_existing_pod_after_create_error(
         &self,
         (sandbox, claim): (&Sandbox, &SandboxExecutionClaim),
@@ -791,6 +828,15 @@ impl KubernetesSubstrate {
             SandboxLifecycle::Started
         } else {
             materialization_lifecycle
+        };
+        // A Pod built in a replaced Pod's place takes the replacement claim's
+        // generation, above the replaced one, and this pass's activation
+        // attempt.
+        let replacement_build = |replaced_generation: i64| PodBuildIdentity {
+            execution_generation: replaced_generation.saturating_add(1),
+            has_activation_attempt: activation_attempt.is_some(),
+            gvisor: false,
+            runtime_upgrade: runtime_upgrade.is_some(),
         };
         // A restore that would mint its claim sweeps first, against the
         // generation that claim would take. The sweep's deferral otherwise
@@ -1521,6 +1567,13 @@ impl KubernetesSubstrate {
                     )
                     .await?
                 {
+                    self.pod_network_policy_for_build(
+                        sandbox_id,
+                        replacement_build(claim.row.generation),
+                        &claim,
+                        restore_lease_token,
+                    )
+                    .await?;
                     tracing::info!(
                         sandbox_id = %sandbox.id,
                         pod_name = %pod_name,
@@ -1546,18 +1599,14 @@ impl KubernetesSubstrate {
                             return Ok(());
                         }
                         rev_f = Some(((existing.uid(), claim.row.updated_at), own));
-                    } else if let Err(err) = delete_sandbox_pod_with_throttle_retry(
-                        &self.k8s,
-                        &pod_name,
-                        "delete_stale_create_pod",
-                    )
-                    .await
-                        && !is_not_found_error(&err)
-                    {
-                        return Err(kube_error_for_substrate(
-                            "failed to delete stale create pod",
-                            err,
-                        ));
+                    } else {
+                        self.delete_stale_pod(
+                            sandbox_id,
+                            &pod_name,
+                            existing,
+                            "delete_stale_create_pod",
+                        )
+                        .await?;
                     }
                     reason.to_string()
                 } else {
@@ -1572,6 +1621,13 @@ impl KubernetesSubstrate {
                     return Ok(());
                 }
             } else {
+                self.pod_network_policy_for_build(
+                    sandbox_id,
+                    replacement_build(claim.row.generation),
+                    &claim,
+                    restore_lease_token,
+                )
+                .await?;
                 tracing::warn!(
                     sandbox_id = %sandbox.id,
                     pod_name = %pod_name,
@@ -1676,6 +1732,13 @@ impl KubernetesSubstrate {
                     )
                     .await?
                 {
+                    self.pod_network_policy_for_build(
+                        sandbox_id,
+                        replacement_build(claim.row.generation),
+                        &claim,
+                        restore_lease_token,
+                    )
+                    .await?;
                     if started_recovery_requires_handoff
                         && let Some(pod_uid) =
                             existing.uid().and_then(|uid| PodUid::parse(uid).ok())
@@ -1722,18 +1785,14 @@ impl KubernetesSubstrate {
                             return Ok(());
                         }
                         rev_f = Some(((existing.uid(), claim.row.updated_at), own));
-                    } else if let Err(err) = delete_sandbox_pod_with_throttle_retry(
-                        &self.k8s,
-                        &pod_name,
-                        "delete_stale_sandbox_pod",
-                    )
-                    .await
-                        && !is_not_found_error(&err)
-                    {
-                        return Err(kube_error_for_substrate(
-                            "failed to delete stale sandbox pod",
-                            err,
-                        ));
+                    } else {
+                        self.delete_stale_pod(
+                            sandbox_id,
+                            &pod_name,
+                            &existing,
+                            "delete_stale_sandbox_pod",
+                        )
+                        .await?;
                     }
                     if started_recovery_requires_handoff {
                         if let Some(((Some(u), _), _)) = rev_f {
@@ -1821,8 +1880,15 @@ impl KubernetesSubstrate {
                     .await?;
                     return Ok(());
                 }
-            } else if started_recovery_requires_handoff
-                && !self
+            } else if started_recovery_requires_handoff {
+                self.pod_network_policy_for_build(
+                    sandbox_id,
+                    replacement_build(claim.row.generation),
+                    &claim,
+                    restore_lease_token,
+                )
+                .await?;
+                if !self
                     .replace_started_recovery_pod(
                         &sandbox,
                         &mut claim,
@@ -1837,8 +1903,9 @@ impl KubernetesSubstrate {
                         },
                     )
                     .await?
-            {
-                return Ok(());
+                {
+                    return Ok(());
+                }
             }
         }
 
@@ -1995,11 +2062,25 @@ impl KubernetesSubstrate {
             serde_json::to_string(&auto_lifecycle).map_err(|err| SubstrateError::Failed {
                 message: format!("failed to serialize auto lifecycle policy: {err}"),
             })?;
-        let network_policy = self.effective_network_policy_for_sandbox(&sandbox).await?;
-        let network_policy_json =
-            serde_json::to_string(&network_policy).map_err(|err| SubstrateError::Failed {
+        // The claim is this Pod's now, so the build checks its own identity and
+        // reads the policy the Pod carries, whatever an earlier check read. A
+        // Pod it can't build gives back a claim this call created.
+        let build = PodBuildIdentity {
+            execution_generation: claim.row.generation,
+            has_activation_attempt: claim.row.bootstrap_route_activation_id().is_some(),
+            gvisor: false,
+            runtime_upgrade: runtime_upgrade.is_some(),
+        };
+        let network_policy = self
+            .pod_network_policy_for_build(sandbox.id, build, &claim, restore_lease_token)
+            .await?;
+        let expected_network_policy_ref = network_policy.expected_ref(sandbox.id, build)?;
+        let network_policy_generation = network_policy.generation;
+        let network_policy_json = serde_json::to_string(&network_policy.policy).map_err(|err| {
+            SubstrateError::Failed {
                 message: format!("failed to serialize network policy: {err}"),
-            })?;
+            }
+        })?;
         ensure_network_policy_annotation_size(&network_policy_json)?;
         let sandbox_owner = self.store.sandbox_owner_for_user(sandbox.user_id);
 
@@ -2085,6 +2166,8 @@ impl KubernetesSubstrate {
                     sandbox_owner: &sandbox_owner,
                     auto_lifecycle_json: &auto_lifecycle_json,
                     network_policy_json: &network_policy_json,
+                    network_policy_generation,
+                    expected_network_policy_ref,
                     node_group_placement: node_group_placement.placement(),
                     environment,
                     client_id: pod_client.as_ref(),

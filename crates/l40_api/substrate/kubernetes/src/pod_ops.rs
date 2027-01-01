@@ -18,6 +18,7 @@ use pplx_space_events::{
     SandboxRestoreProvenance,
 };
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_net_common::EffectiveNetworkPolicyRef;
 use pplx_space_node_model::NodeRole as SpaceNodeRole;
 use pplx_space_policy_authority::PolicyAuthority;
 use pplx_space_sandbox_model::{
@@ -155,6 +156,11 @@ pub(super) struct SandboxPodRequestInputs<'a> {
     pub(super) sandbox_owner: &'a SandboxOwner,
     pub(super) auto_lifecycle_json: &'a str,
     pub(super) network_policy_json: &'a str,
+    /// The policy's annotated generation ([`crate::pod_policy_ref`]).
+    pub(super) network_policy_generation: u64,
+    /// The policy reference the Pod carries, from
+    /// [`crate::pod_policy_ref::PodNetworkPolicy::expected_ref`].
+    pub(super) expected_network_policy_ref: Option<&'a EffectiveNetworkPolicyRef>,
     /// `None` renders no node-group constraints: the gate is off, or the
     /// cluster has no generic node group.
     pub(super) node_group_placement: Option<&'a NodeGroupPlacement>,

@@ -140,6 +140,8 @@ pub(super) fn assemble_substrate(
             activation_client_attribution: ActivationClientAttribution::Enabled,
             restore_dispatch_fence: super::RestoreDispatchFence::Disabled,
             gvisor_pod_config: super::SandboxGvisorPodConfig::default(),
+            guarded_cluster_policy_writes:
+                pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
             default_gpu_queue_name: None,
             default_gpu_priority_class_name: None,
             default_gpu_active_deadline_seconds: None,

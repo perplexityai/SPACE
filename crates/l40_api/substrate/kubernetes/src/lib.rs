@@ -504,6 +504,11 @@ pub struct KubernetesState {
     /// readiness selector). Applied only when a sandbox requests
     /// `RuntimeKind::Gvisor`.
     pub gvisor_pod_config: SandboxGvisorPodConfig,
+    /// Whether the sandbox Pods this process builds carry the expected
+    /// policy reference of a policy without forward rules
+    /// (`SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES`, default off). A policy
+    /// with forward rules carries one either way.
+    pub guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites,
     /// Optional default Kueue LocalQueue name stamped on GPU sandbox pods when
     /// the create request does not specify one (`SPACE_GPU_KUEUE_QUEUE_NAME`).
     pub default_gpu_queue_name: Option<String>,
@@ -590,6 +595,8 @@ impl KubernetesState {
             activation_client_attribution: pplx_space_substrate::ActivationClientAttribution::from_env(),
             restore_dispatch_fence: RestoreDispatchFence::from_env(),
             gvisor_pod_config: gvisor_pod_config_from_env(),
+            guarded_cluster_policy_writes:
+                pplx_space_policy_authority::GuardedClusterPolicyWrites::from_env(),
             default_gpu_queue_name: non_empty_env("SPACE_GPU_KUEUE_QUEUE_NAME"),
             default_gpu_priority_class_name: non_empty_env("SPACE_GPU_KUEUE_PRIORITY_CLASS"),
             default_gpu_active_deadline_seconds: parse_optional_positive_i64_env(
@@ -675,21 +682,6 @@ fn sandbox_memory_mib_option(sandbox: &Sandbox) -> Option<u32> {
 
 fn sandbox_disk_mib_option(sandbox: &Sandbox) -> Option<u32> {
     sandbox.disk_mib.and_then(|value| u32::try_from(value).ok())
-}
-
-/// The generation a cold pod seeds sandbox-manager's network policy with.
-///
-/// The pod annotation always carries the effective policy, so the sandbox
-/// enforces it from its first boot. An override is seeded at the sandbox's own
-/// generation, the lineage node-ctl reconciles it on. An inherited policy is
-/// seeded at 0, which sandbox-manager keeps as a cluster placeholder: the first
-/// reconcile carries the sandbox's generation, never below 1, and replaces it
-/// with template inheritance. Seeding the template's generation, an unrelated
-/// counter, made that reconcile collide with the placeholder at the same
-/// generation, or be skipped below it, so the sandbox followed neither its
-/// template nor a later override.
-fn cold_pod_network_policy_generation(has_override: bool, sandbox_generation: u64) -> u64 {
-    if has_override { sandbox_generation } else { 0 }
 }
 
 fn execution_generation_to_u64(generation: i64) -> Result<u64, SubstrateError> {
@@ -1656,6 +1648,7 @@ mod metrics;
 mod node_sync;
 mod per_sandbox_setup;
 mod pod_ops;
+mod pod_policy_ref;
 mod pod_runtime_upgrade;
 mod pool;
 mod restore_intent;

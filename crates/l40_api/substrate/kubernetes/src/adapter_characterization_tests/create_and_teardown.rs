@@ -185,6 +185,20 @@ async fn cold_create_seeds_the_network_policy_generation_on_the_sandbox_lineage(
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sandbox_id = SandboxId::new();
     insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    let override_policy = NetworkPolicyV1::allow_all();
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET network_policy_override_json = $1, network_policy_generation = 2
+          WHERE id = $2"
+    ))
+    .bind(
+        has_override
+            .then(|| serde_json::to_value(&override_policy))
+            .transpose()?,
+    )
+    .bind(sandbox_id)
+    .execute(&db.pool)
+    .await?;
     // The pod is recorded, then refused, so the create stops at the POST.
     let (client, log) = scripted_kube_client(|request| match request.method {
         Method::POST => kube_status(StatusCode::FORBIDDEN, "Forbidden"),
@@ -193,7 +207,6 @@ async fn cold_create_seeds_the_network_policy_generation_on_the_sandbox_lineage(
     let substrate = substrate_with_store_and_client(db.pool.clone(), client);
     let inputs = CreateInputs::new();
     let template_ref = inputs.template_ref();
-    let override_policy = NetworkPolicyV1::allow_all();
     let request = CreateExecutionRequest {
         network_policy_override: has_override.then_some(&override_policy),
         network_policy_generation: 2,

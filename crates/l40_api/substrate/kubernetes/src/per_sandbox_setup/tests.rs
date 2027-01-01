@@ -176,7 +176,7 @@ fn runtime_metadata_wires_gvisor_and_gpu_orthogonally() {
         Default::default(),
         None,
     );
-    let cold = setup.into_cold_pod_metadata(1).unwrap();
+    let cold = setup.into_cold_pod_metadata(1, None).unwrap();
     let resources = SandboxResources {
         vcpu: Some(4),
         memory_mib: Some(8192),

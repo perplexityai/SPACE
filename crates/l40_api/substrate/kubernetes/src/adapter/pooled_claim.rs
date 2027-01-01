@@ -3,6 +3,7 @@
 use super::pooled::{AdmittedPoolPodPlacement, PooledPodEnvironment};
 use super::*;
 use crate::pod_ops::PooledClaimPodObservation;
+use crate::pod_policy_ref::{PodNetworkPolicy, PodNetworkPolicyInputs};
 
 impl KubernetesSubstrate {
     pub(super) async fn execute_claim_pooled_execution(
@@ -994,11 +995,31 @@ impl KubernetesSubstrate {
         } else {
             0
         };
+        // The reference the adopted pod's policy names, recorded with its
+        // annotations. The pool pod's shim has already run, so nothing here
+        // depends on the build identity a new pod's reference does.
+        let expected_network_policy_ref = PodNetworkPolicy::resolve(
+            self.k8s.guarded_cluster_policy_writes,
+            PodNetworkPolicyInputs {
+                sandbox_id: claim.sandbox_id,
+                override_policy: request
+                    .network_policy_override
+                    .map(|policy| (policy, request.network_policy_generation)),
+                template: Some(request.template),
+                template_policy: Some((
+                    request.template_network_policy,
+                    request.template_network_policy_generation,
+                )),
+            },
+        )
+        .reference()
+        .cloned();
         self.apply_adopted_per_sandbox_setup(
             &mut node_api,
             claim,
             setup,
             network_policy_generation,
+            expected_network_policy_ref,
         )
         .await?;
 

@@ -166,7 +166,7 @@ because disabling it by mistake would leave every create queued forever.
 | `SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES` | off | node-ctl: whether it clears the network policy override of an orphaned sandbox whose cluster record names no template, as the cluster asks. An orphan inherits deny-all whatever its template, so the clear needs no template default to check against; once it applies, the sandbox's egress follows deny-all instead of its override. Off, node-ctl keeps such an override and reports the sandbox as an item error each pass, as it does for every sandbox whose record names no template. Only a Sandbox Manager that reports whether a sandbox is orphaned (`NetworkPolicyDetail.orphaned`) lets node-ctl tell; with an older one nothing reads as orphaned and every such override stays. Whatever this setting, node-ctl doesn't send an orphan that Sandbox Manager reports under local authority with deny-all once its gateway has applied that deny-all: it already has the cluster's policy. A local override other than deny-all, or a deny-all its gateway hasn't applied yet, is still sent (on) or reported as an item error (off); Sandbox Manager keeps a local override under local authority. Each clear asks Sandbox Manager to write it only while the sandbox is still orphaned, which an older Sandbox Manager ignores, so turn this off and restart node-ctl before rolling Sandbox Manager back to a release that doesn't report orphaned sandboxes. Read once, at node-ctl's first network policy pass, which logs the value it read and its decision; an unrecognized value reads as off. |
 | `SPACE_INTERNAL_API_VISIBILITY_CACHE_TTL_SECS`, `SPACE_INTERNAL_API_VISIBILITY_CACHE_STALE_CEILING_SECS` | built-in | Template visibility cache freshness and stale ceiling. |
 | `SPACE_INTERNAL_API_RUNTIME_DESIRED_STATE_ENABLED` | off | Whether `GetNodeRuntimeDesiredState` serves the cluster execution environment policy. Off, it returns no policy, so nodes have no cluster restrictions to apply on top of `SPACE_ALLOWED_EXECUTION_ENVIRONMENTS` and `SPACE_DEFAULT_EXECUTION_ENVIRONMENT`. Read per replica at startup, which logs the value it read and its decision; an unrecognized value reads as off. See "Cluster desired policy" in [execution-environments.md](execution-environments.md). |
-| `SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES` | off | Cluster API: whether `GetNodeNetworkPolicyState` sends each sandbox's policy with the reference its gateway is expected to install, which node-ctl passes to Sandbox Manager as `expected_policy_ref` and compares with the reference Sandbox Manager reports installed. Off, no rule-free policy carries one, and node-ctl compares policies as before; a policy with egress forward rules carries one either way, and is refused to a node-ctl that doesn't read guarded. A policy without a template policy to inherit, or at generation 0, carries none. On, a node's published applied generation for a cluster-owned policy that carries a reference is recorded as observed when that reference is the one the cluster expects, or when it names the reported generation and that generation or the reported source (template or override) differs from the expected one, so the status shows it stale. Any other report with a reference, such as other content at the expected generation or a reference naming another generation than the report, isn't recorded, and the node's earlier observation of that sandbox is removed. A report without a reference is recorded as before. Read per replica at startup, which logs the value it read and its decision; an unrecognized value reads as off. Read by the internal API (`space-internal-api-svc`); a later change has `space-api` and `space-cluster-controller` read it too, for the Kubernetes sandbox Pods they build. The Kind charts for all three render it from `emitGuardedClusterPolicyWrites`, default `false`. |
+| `SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES` | off | Cluster API: whether `GetNodeNetworkPolicyState` sends each sandbox's policy with the reference its gateway is expected to install, which node-ctl passes to Sandbox Manager as `expected_policy_ref` and compares with the reference Sandbox Manager reports installed. Off, no rule-free policy carries one, and node-ctl compares policies as before; a policy with egress forward rules carries one either way, and is refused to a node-ctl that doesn't read guarded. A policy without a template policy to inherit, or at generation 0, carries none. On, a node's published applied generation for a cluster-owned policy that carries a reference is recorded as observed when that reference is the one the cluster expects, or when it names the reported generation and that generation or the reported source (template or override) differs from the expected one, so the status shows it stale. Any other report with a reference, such as other content at the expected generation or a reference naming another generation than the report, isn't recorded, and the node's earlier observation of that sandbox is removed. A report without a reference is recorded as before. Read per replica at startup, which logs the value it read and its decision; an unrecognized value reads as off. Read by the internal API (`space-internal-api-svc`), and by `space-api` and `space-cluster-controller` for the Kubernetes sandbox Pods they build. There, on, each Pod carries its policy's reference in the `space.pplx.net/expected-network-policy-ref` annotation, which the shim sends on the sandbox's `Create` or `Start`; off, only a policy with egress forward rules does. An override names the sandbox at its generation; an inherited template policy names the template at the template's generation and is annotated at generation 0. A runtime upgrade's Pod carries none, whatever its policy. A gVisor Pod, or one with no activation attempt or execution generation to send it with, carries none either, and isn't built when its policy has forward rules; nor is one for a policy with forward rules that has no reference to name. A warm-pool Pod's adoption adds the reference to its policy annotations; an inheriting one gets its template's policy at generation 0 with the template's reference. Pods already built keep the reference they have. See [Emitting guarded cluster policy writes](#emitting-guarded-cluster-policy-writes) before turning it on. The Kind charts for all three render it from `emitGuardedClusterPolicyWrites`, default `false`. |
 | `SPACE_REQUIRE_GUARDED_CLUSTER_POLICY_WRITES` | off | Sandbox Manager and Template Manager: whether a cluster network policy write without an expected policy reference is refused. Off, nothing changes. See [Requiring guarded cluster policy writes](#requiring-guarded-cluster-policy-writes) before turning it on. Read per process at startup, which logs the value it read and its decision; an unrecognized value reads as off and logs a warning naming it. The Kind charts `space-sandbox-manager-local` and `space-template-manager-local` render it from `requireGuardedClusterPolicyWrites`, default `false`. |
 | `SPACE_INTERNAL_API_RUNTIME_PROVISIONING_RECIPE_ENABLED` | off | Whether `GetNodeRuntimeDesiredState` serves a provisioning recipe, separately from the execution policy. Off, no node gets one, so nodes install nothing on the cluster's behalf. On, workers and builders in the cohort set by the next two settings are asked to install the environments in `runtime_environments` that aren't retired and that the node's build reports it knows, or every unretired one for a node that hasn't reported a known set. Read per replica at startup, which logs the setting and cohort it read; an unrecognized value reads as off. See "Node runtime provisioning" in [execution-environments.md](execution-environments.md). |
 | `SPACE_INTERNAL_API_RUNTIME_PROVISIONING_CANARY_NODES` | (empty) | Comma-separated nodes admitted to the recipe cohort whatever the percentage, each by the name the node reports (its Kubernetes node name on Kubernetes) or its node ID. Read only while the recipe setting is on. |
@@ -203,13 +203,53 @@ publish them. Rolling sandbox manager back past the release that adds
 before it predates image-only SQLite rollbacks and refuses a database whose
 applied migrations it doesn't bundle.
 
+### Emitting guarded cluster policy writes
+
+Turn `SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES` on after every serving Sandbox
+Manager and Template Manager, and every shim and node-ctl that sends to them,
+canaries and new capacity included, runs a release that supports the guarded
+methods. A sender passes a policy that carries a reference through those
+methods only.
+
+A sandbox Pod is annotated when it is built, and its shim sends that reference
+on each `Create` or `Start`. Sandbox Manager starts the sandbox when the
+reference names the policy the sandbox has then. A Pod that hasn't started its
+sandbox keeps its reference when the sandbox's policy changes: a restore's Pod
+built with its template's reference isn't started once the sandbox has an
+override. The shim retries for up to 30 seconds in each attempt, Kubernetes
+repeats the attempt, and the restore request answers with a retryable timeout
+at its readiness budget; `ensure_pod` retains nonterminal Pods because
+Kubernetes Pod state alone does not prove Sandbox Manager has not started the
+VM. Because the transient-lifecycle sweeper is disabled by default, enable the
+transient-lifecycle sweeper (or be prepared to manually delete the stuck
+unstarted restore Pod and retire its restoring claim) when turning
+`SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES` on so a restore whose policy scope
+changes between Pod creation and `Start` is settled. Even with the sweeper on,
+a local-only restore with no ready remote snapshot may still require manual
+recovery (continuing retries renew the lease, and the sweeper only reverts to a
+ready remote snapshot): verify with Sandbox Manager that the VM has not started,
+then delete that Pod by UID and retire its restoring claim.
+
+Rollback: if `SPACE_REQUIRE_GUARDED_CLUSTER_POLICY_WRITES` is enabled on
+Sandbox Manager or Template Manager, turn it off first before turning emission
+off; then turn emission off and restart the three processes. Pods built
+from then on carry a reference only for a policy with egress forward rules.
+Existing Pods, warm-pool Pods adopted while it was on included, keep their
+annotation. Before rolling a Sandbox Manager or shim back to a release without
+the guarded methods, drain or rebuild all affected annotated Pods on its node —
+including running Pods whose tasks will call `StopExecution` or
+`DeleteExecution`, unstarted bound Pods, and unbound annotated Pods — not just
+unstarted bound Pods, and keep downgraded nodes excluded from placements whose
+policy has egress forward rules.
+
 ### Requiring guarded cluster policy writes
 
 `SPACE_REQUIRE_GUARDED_CLUSTER_POLICY_WRITES` is the receiving half of
 `SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES`: emit makes senders attach the
 reference of the policy they expect, and require makes Sandbox Manager and
 Template Manager refuse a cluster write that doesn't carry one. Each process
-reads only its own half: the internal API reads emit, and Sandbox Manager and
+reads only its own half: the internal API, `space-api` and
+`space-cluster-controller` read emit, and Sandbox Manager and
 Template Manager read require. Require is off by default, and off it changes
 nothing. On, each refusal it adds is
 `FAILED_PRECONDITION` with a message naming the setting and the

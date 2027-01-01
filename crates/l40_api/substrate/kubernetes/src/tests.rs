@@ -27,6 +27,7 @@ pub(super) mod environment_placement;
 mod leftover_upgrade_pod;
 mod native_pod_failover;
 mod node_instance;
+mod pod_policy_reference;
 mod runtime_upgrade_dispatch;
 mod runtime_upgrade_fixture;
 mod runtime_upgrade_memory_drop;
@@ -6264,6 +6265,109 @@ mod kubernetes_tests {
         Ok(())
     }
 
+    /// A restore whose Pod would carry forward rules without the activation
+    /// attempt their reference is sent with is refused before any Pod is
+    /// created, and the execution claim it created is given back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_restore_pod_that_cannot_carry_its_reference_is_not_built() -> Result<(), BoxError> {
+        // Arrange.
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let sandbox_id = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&pool, sandbox_id, "suspended").await?;
+        let mut policy = pplx_space_net_common::NetworkPolicyV1::deny_all();
+        policy.tls_interception = pplx_space_net_common::TlsInterception::On;
+        policy.egress.allow = vec![
+            pplx_space_net_common::EgressDestinationV1::Domain("api.example.test".parse()?).into(),
+        ];
+        policy.egress.forward_rules = vec![pplx_space_net_common::EgressForwardRuleV1 {
+            rule_id: "r1".into(),
+            destination: pplx_space_net_common::NetworkCredentialDestinationV1::new(
+                "api.example.test".parse()?,
+                None,
+                None,
+            )?,
+            target: pplx_space_net_common::EgressForwardTargetV1::new(
+                "proxy.example.net".parse()?,
+                None,
+                None,
+            )?,
+            credential_header_bindings: vec![pplx_space_net_common::CredentialHeaderBindingV1 {
+                header_name: "authorization".into(),
+                credential_reference_id: "00000000-0000-4000-8000-000000000001".parse()?,
+            }],
+        }];
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET network_policy_override_json = $1,
+                    network_policy_generation = 4
+              WHERE id = $2"
+        ))
+        .bind(serde_json::to_value(&policy)?)
+        .bind(sandbox_id)
+        .execute(&pool)
+        .await?;
+        insert_ready_full_snapshot_relative_to_lifecycle(
+            &pool,
+            sandbox_id,
+            "s3://space-test/suspend-snapshots/unbuildable?region=us-east-1",
+            0,
+            Uuid::now_v7(),
+        )
+        .await?;
+        let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
+        let substrate = substrate_with_store_and_client(
+            pool.clone(),
+            mock_kubernetes_client(Arc::clone(&captured_pod_creates)),
+        );
+        let sandbox = fetch_sandbox(&pool, sandbox_id)
+            .await?
+            .expect("inserted sandbox must be visible");
+        let claim = substrate
+            .store
+            .begin_restore_lifecycle(sandbox_id, false)
+            .await?;
+        let token = claim
+            .restore_lease_token()
+            .expect("user restore must carry a lease token");
+        let owner = substrate
+            .store
+            .prepare_wake_sandbox(&sandbox, sandbox_id, Some(claim))
+            .await?;
+
+        // Act.
+        let error = substrate
+            .ensure_pod_exists(
+                &owner.sandbox,
+                None,
+                None,
+                None,
+                PodMaterializationOwnership::new(None, Some(token), None),
+            )
+            .await
+            .map_err(|error| error.into_error())
+            .expect_err("a Pod that can't carry its reference must not be built");
+
+        // Assert.
+        assert!(
+            matches!(error, SubstrateError::FailedPrecondition { .. }),
+            "{error:?}"
+        );
+        assert!(
+            captured_pod_creates
+                .lock()
+                .expect("capture mutex poisoned")
+                .is_empty()
+        );
+        let creating: Vec<_> = execution_rows(&pool, sandbox_id)
+            .await?
+            .into_iter()
+            .filter(|execution| execution.active && execution.state == "creating")
+            .collect();
+        assert!(creating.is_empty(), "{creating:?}");
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn failed_restore_pod_create_without_pod_retires_execution_before_rollback()
     -> Result<(), BoxError> {
@@ -7133,6 +7237,26 @@ mod kubernetes_tests {
             ("inherited", &inherited_sandbox, "0"),
             ("override", &override_sandbox, "2"),
         ] {
+            let policy = crate::pod_policy_ref::PodNetworkPolicy::resolve(
+                substrate.k8s.guarded_cluster_policy_writes,
+                crate::pod_policy_ref::PodNetworkPolicyInputs {
+                    sandbox_id: sandbox.id,
+                    override_policy: sandbox.network_policy.as_ref().map(|policy| {
+                        (
+                            policy,
+                            u64::try_from(sandbox.network_policy_generation).unwrap(),
+                        )
+                    }),
+                    template: sandbox.template_id.as_deref(),
+                    template_policy: sandbox.template_network_policy.as_ref().map(|policy| {
+                        (
+                            policy,
+                            u64::try_from(sandbox.template_network_policy_generation.unwrap())
+                                .unwrap(),
+                        )
+                    }),
+                },
+            );
             let request = substrate.sandbox_pod_request(
                 sandbox,
                 &execution,
@@ -7140,6 +7264,8 @@ mod kubernetes_tests {
                     sandbox_owner: &owner,
                     auto_lifecycle_json: "{}",
                     network_policy_json: "{}",
+                    network_policy_generation: policy.generation,
+                    expected_network_policy_ref: None,
                     node_group_placement: None,
                     environment: None,
                     client_id: None,
@@ -7247,6 +7373,8 @@ mod kubernetes_tests {
                     sandbox_owner: &owner,
                     auto_lifecycle_json,
                     network_policy_json,
+                    network_policy_generation: 0,
+                    expected_network_policy_ref: None,
                     node_group_placement: Some(&placement),
                     environment: None,
                     client_id: None,
@@ -11433,6 +11561,19 @@ mod kubernetes_tests {
             }
         };
 
+        let store_network_policy_override = |sandbox_id: SandboxId, policy: Option<String>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET network_policy_override_json = $1::jsonb WHERE id = $2"
+                ))
+                .bind(policy)
+                .bind(sandbox_id.as_uuid())
+                .execute(&pool)
+                .await
+            }
+        };
+
         let sandbox_id = SandboxId::new();
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "creating").await?;
         let pod_creates_before = pod_creates();
@@ -11450,6 +11591,14 @@ mod kubernetes_tests {
                     rename_auto_lifecycle_column(
                         "auto_lifecycle_json",
                         "auto_lifecycle_json_unreadable",
+                    )
+                    .await?;
+                }
+                let policy_too_large = matches!(end, CreateEnd::NetworkPolicyAnnotationTooLarge);
+                if policy_too_large {
+                    store_network_policy_override(
+                        sandbox_id,
+                        Some(serde_json::to_string(&oversized_network_policy)?),
                     )
                     .await?;
                 }
@@ -11473,6 +11622,9 @@ mod kubernetes_tests {
                         "auto_lifecycle_json",
                     )
                     .await?;
+                }
+                if policy_too_large {
+                    store_network_policy_override(sandbox_id, None).await?;
                 }
                 if let Ok(outcome) = failed {
                     panic!(

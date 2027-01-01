@@ -2,6 +2,7 @@
 //! the redrive claim and metric guards, and precondition rereads.
 
 use super::*;
+use crate::pod_policy_ref::PodBuildIdentity;
 
 /// Result of a cross-node re-drive attempt on an `Unschedulable` source-pinned
 /// restore pod.
@@ -1132,10 +1133,23 @@ impl KubernetesSubstrate {
                 serde_json::to_string(&auto_lifecycle).map_err(|err| SubstrateError::Failed {
                     message: format!("failed to serialize auto lifecycle policy: {err}"),
                 })?;
-            let network_policy = self.effective_network_policy_for_sandbox(sandbox).await?;
+            // Inside the guard, so a Pod this pass can't build retires the
+            // reset claim.
+            let network_policy = self.pod_network_policy(sandbox.id).await?;
+            let expected_network_policy_ref = network_policy.expected_ref(
+                sandbox.id,
+                PodBuildIdentity {
+                    execution_generation: claim.row.generation,
+                    has_activation_attempt: claim.row.bootstrap_route_activation_id().is_some(),
+                    gvisor: false,
+                    runtime_upgrade: runtime_upgrade.is_some(),
+                },
+            )?;
             let network_policy_json =
-                serde_json::to_string(&network_policy).map_err(|err| SubstrateError::Failed {
-                    message: format!("failed to serialize network policy: {err}"),
+                serde_json::to_string(&network_policy.policy).map_err(|err| {
+                    SubstrateError::Failed {
+                        message: format!("failed to serialize network policy: {err}"),
+                    }
                 })?;
             ensure_network_policy_annotation_size(&network_policy_json)?;
             let sandbox_owner = self.store.sandbox_owner_for_user(sandbox.user_id);
@@ -1173,6 +1187,8 @@ impl KubernetesSubstrate {
                         sandbox_owner: &sandbox_owner,
                         auto_lifecycle_json: &auto_lifecycle_json,
                         network_policy_json: &network_policy_json,
+                        network_policy_generation: network_policy.generation,
+                        expected_network_policy_ref,
                         node_group_placement: node_group_placement.placement(),
                         environment,
                         client_id,
