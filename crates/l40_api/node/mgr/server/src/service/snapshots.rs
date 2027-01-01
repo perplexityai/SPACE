@@ -1228,7 +1228,7 @@ impl NodeManagerService {
                     })
                 },
             );
-            match deleted? {
+            match alarm_on_mount_refusal(Some(&sandbox_id), &snapshot_path, deleted)? {
                 true => Ok(Response::new(DeleteBtrfsSnapshotResponse {})),
                 false => Err(Status::not_found(format!(
                     "snapshot not found: {snapshot_path}"
@@ -1303,15 +1303,16 @@ impl NodeManagerService {
                 }));
             }
 
-            match &checked {
+            let removed = match &checked {
                 Some(checked) => {
                     super::commit_exchange::remove_checked(checked, Path::new(&local_path))
                 }
                 None => delete_cache_artifact_at(&local_path).map_err(|error| {
                     Status::internal(format!("delete cache artifact {local_path}: {error}"))
                 }),
-            }
-            .map(|was_present| Response::new(DeleteCacheArtifactResponse { was_present }))
+            };
+            alarm_on_mount_refusal(booted_check.as_deref(), &local_path, removed)
+                .map(|was_present| Response::new(DeleteCacheArtifactResponse { was_present }))
         })
         .await
     }
@@ -1431,7 +1432,12 @@ impl NodeManagerService {
                     // or a commit's displaced copy, never a rollback's.
                     if snap_ts > target_ts
                         && !super::launch_source::is_attempt_name(&entry)
-                        && super::artifact_fs::remove_at(&snapshots, &entry).is_ok()
+                        && alarm_on_mount_refusal(
+                            Some(&sandbox_id),
+                            &format!("{CACHE_DIR}/{sandbox_id}/{BTRFS_SNAPSHOTS_DIR_NAME}/{name}"),
+                            super::artifact_fs::remove_at(&snapshots, &entry),
+                        )
+                        .is_ok()
                     {
                         pruned.push(name);
                     }
@@ -1596,6 +1602,34 @@ fn delete_cache_artifact_at(local_path: &str) -> std::io::Result<bool> {
     // get logged so a leaked empty dir is visible.
     prune_empty_parents(local_path, 2);
     Ok(true)
+}
+
+/// Whether a removal was refused for a mount. Only the message of
+/// `CloneDisposalError::Mounted` is left in the status.
+fn is_mount_refusal(status: &Status) -> bool {
+    status.message().contains(" is a mount point")
+}
+
+/// Raises the alarm when a snapshot or staging folder is kept because a mount
+/// is in it. node-manager mounts nothing in one, and the folder stays until an
+/// operator unmounts it.
+fn alarm_on_mount_refusal<T>(
+    sandbox_id: Option<&str>,
+    folder: &str,
+    removed: Result<T, Status>,
+) -> Result<T, Status> {
+    if let Err(status) = &removed
+        && is_mount_refusal(status)
+    {
+        crate::metrics::node_manager::snapshot_removal_mount_refused();
+        tracing::error!(
+            sandbox_id = sandbox_id.unwrap_or("none"),
+            folder,
+            error = status.message(),
+            "snapshot removal refused: a mount is in the folder, which stays until it is unmounted"
+        );
+    }
+    removed
 }
 
 /// Delete through the shared bounded descriptor walk, including nested

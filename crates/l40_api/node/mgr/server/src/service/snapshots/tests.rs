@@ -1137,3 +1137,27 @@ async fn cloud_hypervisor_pre_capture_refusal_never_stops_the_runtime() {
     assert!(staging.join(REFUSED).exists());
     assert!(!staging.join(INTENT).exists());
 }
+
+/// The alarm reads the refusal from the status message, so a reworded
+/// `CloneDisposalError::Mounted` would silence it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_refusal_is_told_apart_from_other_removal_failures() {
+    crate::clone_cleanup::tests::mounts::run_in_private_mounts(
+        "service::snapshots::tests::a_mount_refusal_is_told_apart_from_other_removal_failures",
+        || {
+            let temp = tempfile::tempdir().unwrap();
+            let volume = temp.path().join("volume");
+            let snapshot = temp.path().join("snapshot");
+            std::fs::create_dir(&volume).unwrap();
+            std::fs::create_dir_all(snapshot.join("below")).unwrap();
+            let _bound =
+                crate::clone_cleanup::tests::mounts::bind(&volume, &snapshot.join("below"));
+            let error = super::delete_cache_artifact_at(snapshot.to_str().unwrap()).unwrap_err();
+            let status = tonic::Status::internal(format!("delete snapshot: {error}"));
+            assert!(super::is_mount_refusal(&status), "{status}");
+            let other = tonic::Status::failed_precondition("nested subvolume needs backing lookup");
+            assert!(!super::is_mount_refusal(&other), "{other}");
+        },
+    );
+}

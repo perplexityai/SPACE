@@ -141,6 +141,9 @@ pub fn look(parent: &File, name: &OsStr, limits: &Limits) -> Result<bool, SameMo
 ///
 /// A mount made over a directory that is already being removed is not entered:
 /// the files of the tree beneath it go, and its name stays.
+///
+/// The caller must own the tree while it is being removed: another writer
+/// could swap a name between the check and the unlink.
 pub fn remove_tree(
     parent: &File,
     name: &OsStr,
