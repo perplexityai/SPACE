@@ -360,6 +360,7 @@ async fn a_refill_planned_before_a_forward_rules_change_builds_no_slot(
     let planned = DeferredConfigRefill {
         counts_before_create: PoolSlotCounts::default(),
         desired_creates: 1,
+        move_creates: 0,
         placement: None,
         environment_read_warned: false,
         override_now: None,
@@ -373,6 +374,7 @@ async fn a_refill_planned_before_a_forward_rules_change_builds_no_slot(
             None,
             admitted_forward_rules,
             1,
+            &super::node_health::MoveBudgetGrant::default(),
             &node_health,
             &pods,
         )

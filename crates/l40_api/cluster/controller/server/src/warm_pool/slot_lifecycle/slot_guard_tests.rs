@@ -245,6 +245,7 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
         requires_node_services_ready: view.requires_node_services_ready(),
         unscoped: false,
         requires_egress_forward_rules: false,
+        required_node_names: None,
     }];
     nh.charge_unbound_warming_pods(&unbound, None);
 
@@ -267,6 +268,7 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
                 requires_node_services_ready: true,
                 unscoped: false,
                 requires_egress_forward_rules: false,
+                required_node_names: None,
             },
             UnboundWarmingSlot {
                 pod_name: "pre-fail-open-2".into(),
@@ -275,6 +277,7 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
                 requires_node_services_ready: true,
                 unscoped: false,
                 requires_egress_forward_rules: false,
+                required_node_names: None,
             },
         ],
         None,
@@ -450,6 +453,7 @@ async fn finalize_pass_creates_marks_deferred_configs_failed_when_budget_incompl
         deferred: Some(DeferredConfigRefill {
             counts_before_create: PoolSlotCounts::default(),
             desired_creates: 1,
+            move_creates: 0,
             placement: None,
             environment_read_warned: false,
             override_now: None,
@@ -484,6 +488,7 @@ async fn finalize_pass_creates_marks_deferred_configs_failed_when_budget_incompl
             deferred: Some(DeferredConfigRefill {
                 counts_before_create: PoolSlotCounts::default(),
                 desired_creates: 1,
+                move_creates: 0,
                 placement: None,
                 environment_read_warned: false,
                 override_now: None,

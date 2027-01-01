@@ -1,5 +1,6 @@
 //! Stale-claim, receipt-backstop, cleanup-pending, unhealthy-node, and excess-slot sweeps.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -8,12 +9,17 @@ use kube::{
     Api,
     api::{DeleteParams, Preconditions},
 };
-use pplx_space_cluster_pool::{PoolConfig, PoolError, PoolSlot, WarmPoolStore};
-use pplx_space_control_plane::controllers::substrate::SubstrateAdapter;
+use pplx_space_cluster_pool::{
+    PoolConfig, PoolError, PoolSlot, PoolSlotCounts, PoolSlotState, WarmPoolStore,
+};
+use pplx_space_control_plane::controllers::substrate::{
+    SubstrateAdapter, kubernetes::SandboxPodKey,
+};
+use pplx_space_sandbox_pod::NodeGroupPlacement;
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 use uuid::Uuid;
 
-use super::node_health::{NodeEvictionScope, UnhealthyNodeReason};
+use super::node_health::{NodeEvictionScope, NodeHealthSnapshot, UnhealthyNodeReason};
 use super::{
     FINALIZE_AFTER_K8S_MUTATION_TIMEOUT, ReconcileSummary, Reconciler, WarmPoolError,
     cached_warm_pods_by_name, is_conflict_error, is_not_found_error, slot_matches_config,
@@ -405,24 +411,74 @@ impl Reconciler {
         Ok(summary)
     }
 
+    /// Deletes open slots beyond the config's target: warming ones, then ready
+    /// ones, newest first in each.
+    ///
+    /// A config with an open slot on a worker without the forward-rules label
+    /// reads the template's policy, when it is over target or a worker in its
+    /// placement has the label. When the policy has forward rules, the slots
+    /// move to labeled workers: `moving` is set when a worker in the placement
+    /// has the label, and [`next_move_delete`] picks the deletes. When the
+    /// policy can't be read the sweep fails and deletes nothing, and when the
+    /// placement isn't resolved `labeled` is `false`, so excess slots are still
+    /// trimmed with UID-safe deletes while no new slots are built.
     pub(super) async fn delete_excess_open_slots(
         &self,
         config: &PoolConfig,
+        placement: Option<Option<&NodeGroupPlacement>>,
+        node_health: &NodeHealthSnapshot,
+        moving: &mut bool,
     ) -> Result<ReconcileSummary, WarmPoolError> {
-        let target = target_open_slots(config);
+        let target = usize::try_from(target_open_slots(config)).unwrap_or(0);
         let open_slots = self
             .timed_postgres("excess-open-slots", self.store.open_slots(config.id))
             .await?;
-        let delete_count = open_slots
-            .len()
-            .saturating_sub(usize::try_from(target).unwrap_or(0));
+        let delete_count = open_slots.len().saturating_sub(target);
+        let labeled = placement.is_some_and(|pl| node_health.has_labeled_worker(pl));
+        let mut fallback_slots = None;
+        if target > 0 && (delete_count > 0 || labeled) {
+            let slots = self.move_slots(config, open_slots.clone(), node_health);
+            if slots.iter().any(|slot| slot.old) {
+                let forward_rules = self.sweep_egress_forward_rules(config).await?;
+                *moving = forward_rules && labeled;
+                if forward_rules {
+                    return self
+                        .delete_excess_in_move(config, slots, target, labeled)
+                        .await;
+                }
+            }
+            fallback_slots = Some(slots);
+        }
         let mut summary = ReconcileSummary::default();
+        if delete_count == 0 {
+            return Ok(summary);
+        }
+        let slots =
+            fallback_slots.unwrap_or_else(|| self.move_slots(config, open_slots, node_health));
+        let usable_count = slots
+            .iter()
+            .filter(|slot| slot.has_verified_identity())
+            .count();
+        let fallback_delete_count = usable_count.saturating_sub(target);
+        if fallback_delete_count == 0 {
+            return Ok(summary);
+        }
+        let min_ready_floor = (target > 0).then_some(target);
 
-        for slot in open_slots.into_iter().rev().take(delete_count) {
+        for (slot, uid) in slots
+            .into_iter()
+            .rev()
+            .filter(MoveSlot::has_verified_identity)
+            .filter_map(|slot| slot.uid.map(|uid| (slot.slot, uid)))
+            .take(fallback_delete_count)
+        {
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
             }
-            if self.delete_slot_pod(&slot).await? {
+            if self
+                .delete_slot_pod_with_uid(&slot, Some(&uid), min_ready_floor)
+                .await?
+            {
                 summary.deleted_excess_slots += 1;
             }
         }
@@ -430,21 +486,150 @@ impl Reconciler {
         Ok(summary)
     }
 
+    /// The open slots with where each stands in a move. A warming slot's node
+    /// and UID are read from the Pod cache.
+    fn move_slots(
+        &self,
+        config: &PoolConfig,
+        open_slots: Vec<PoolSlot>,
+        node_health: &NodeHealthSnapshot,
+    ) -> Vec<MoveSlot> {
+        let warm_pods = cached_warm_pods_by_name(&self.pod_cache.store, config);
+        open_slots
+            .into_iter()
+            .map(|slot| {
+                let slot_id = slot.id.to_string();
+                let cached_pod = warm_pods.get(&slot.pod_name);
+                let pod = cached_pod.filter(|pod| {
+                    pod.annotation(SandboxPodKey::PoolSlotId) == Some(slot_id.as_str())
+                });
+                let slot_uid = slot
+                    .pod_uid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|uid| !uid.is_empty());
+                let pod_slot_id_mismatch = slot_uid.is_none()
+                    && cached_pod.is_some_and(|cached| {
+                        cached
+                            .annotation(SandboxPodKey::PoolSlotId)
+                            .is_some_and(|id| id != slot_id.as_str())
+                    });
+                let node = slot
+                    .k8s_node_name
+                    .as_deref()
+                    .or_else(|| pod.and_then(|pod| pod.node_name()));
+                let uid = slot_uid
+                    .or_else(|| pod.and_then(|pod| pod.uid()))
+                    .map(str::trim)
+                    .filter(|uid| !uid.is_empty())
+                    .map(str::to_owned);
+                MoveSlot {
+                    old: node.is_some_and(|node| node_health.is_unlabeled_worker(node)),
+                    long_old: node.is_some_and(|node| node_health.is_long_unlabeled_worker(node)),
+                    uid,
+                    pod_slot_id_mismatch,
+                    slot,
+                }
+            })
+            .collect()
+    }
+
+    /// Deletes what [`next_move_delete`] picks. The policy is read again
+    /// before each delete after the first, and the sweep stops when it no
+    /// longer has forward rules.
+    pub(super) async fn delete_excess_in_move(
+        &self,
+        config: &PoolConfig,
+        mut slots: Vec<MoveSlot>,
+        target: usize,
+        labeled: bool,
+    ) -> Result<ReconcileSummary, WarmPoolError> {
+        let mut summary = ReconcileSummary::default();
+        let mut policy_read = true;
+        while let Some((idx, uid)) = next_move_delete(&slots, target, labeled) {
+            if !std::mem::take(&mut policy_read) && !self.sweep_egress_forward_rules(config).await?
+            {
+                break;
+            }
+            // A slot the delete doesn't fence was claimed (or a concurrent
+            // claim/lock left no spare ready slots above `target`).
+            let slot = slots.remove(idx).slot;
+            if self
+                .delete_slot_pod_with_uid(&slot, Some(&uid), Some(target))
+                .await?
+            {
+                summary.deleted_excess_slots += 1;
+            }
+        }
+        Ok(summary)
+    }
+
+    /// The config's open slots after the sweep, counted from one read.
+    pub(super) async fn open_slots_in_move(
+        &self,
+        config: &PoolConfig,
+        node_health: &NodeHealthSnapshot,
+    ) -> Result<OpenSlotsInMove, WarmPoolError> {
+        let open_slots = self
+            .timed_postgres("slot-counts", self.store.open_slots(config.id))
+            .await?;
+        let slots = self.move_slots(config, open_slots, node_health);
+        let count = |of: &dyn Fn(&MoveSlot) -> bool| {
+            i64::try_from(slots.iter().filter(|slot| of(slot)).count()).unwrap_or(i64::MAX)
+        };
+        Ok(OpenSlotsInMove {
+            counts: PoolSlotCounts {
+                warming: count(&|slot| !slot.is_ready()),
+                ready: count(&MoveSlot::is_ready),
+            },
+            old_ready: count(&|slot| slot.old && slot.is_ready()),
+            long_old: count(&|slot| slot.long_old),
+            new_ids: slots
+                .iter()
+                .filter(|slot| !slot.old)
+                .map(|slot| slot.slot.id)
+                .collect(),
+        })
+    }
+
+    /// Deletes an open slot and its Pod by name.
     pub(super) async fn delete_slot_pod(&self, slot: &PoolSlot) -> Result<bool, WarmPoolError> {
+        Box::pin(self.delete_slot_pod_with_uid(slot, None, None)).await
+    }
+
+    /// Deletes an open slot and its Pod. With `uid`, the Pod is deleted only
+    /// while it has that UID; a Pod of the same name with another UID stays,
+    /// and the slot row is removed. With `min_ready_floor`, a `ready` slot is
+    /// fenced only while at least that many other unlocked `ready` slots
+    /// remain for the config.
+    async fn delete_slot_pod_with_uid(
+        &self,
+        slot: &PoolSlot,
+        uid: Option<&str>,
+        min_ready_floor: Option<usize>,
+    ) -> Result<bool, WarmPoolError> {
         if self.shutdown_token.is_cancelled() {
             return Err(WarmPoolError::Shutdown);
         }
         // Fence and commit into unbound `claimed` before `pods.delete` so no row
         // lock spans K8s I/O and finalization timeout cannot restore `ready`.
         if !self
-            .timed_postgres("delete-slot-fence-open", self.fence_open_slot_tx(slot.id))
+            .timed_postgres(
+                "delete-slot-fence-open",
+                self.fence_open_slot_for_delete_tx(
+                    slot.config_id,
+                    slot.id,
+                    uid.map(str::to_owned),
+                    min_ready_floor,
+                ),
+            )
             .await?
         {
             return Ok(false);
         }
 
         let pods: Api<Pod> = Api::namespaced(self.kube.clone(), &slot.pod_namespace);
-        let delete_params = DeleteParams::default();
+        let delete_params = delete_params_for_uid(uid);
         let delete_fut = timed_io_uncancelled(
             "delete-slot-pod",
             self.io_timeouts.k8s(),
@@ -464,6 +649,13 @@ impl Reconciler {
         match delete_result {
             Some(Ok(_)) => {}
             Some(Err(err)) if is_not_found_error(&err) => {}
+            Some(Err(err)) if is_conflict_error(&err) => match uid {
+                Some(uid)
+                    if self
+                        .pod_with_uid_is_gone("get-slot-pod-after-conflict", &pods, slot, uid)
+                        .await? => {}
+                _ => return Err(err.into()),
+            },
             Some(Err(err)) => return Err(err.into()),
             None => return Err(WarmPoolError::Shutdown),
         }
@@ -472,11 +664,65 @@ impl Reconciler {
         Ok(true)
     }
 
+    /// Whether the slot's Pod name now has no Pod or one with another UID.
+    async fn pod_with_uid_is_gone(
+        &self,
+        operation: &'static str,
+        pods: &Api<Pod>,
+        slot: &PoolSlot,
+        uid: &str,
+    ) -> Result<bool, WarmPoolError> {
+        let live_pod = self
+            .timed_k8s(operation, pods.get_opt(&slot.pod_name))
+            .await?;
+        Ok(live_pod.is_none_or(|pod| {
+            pod.metadata
+                .uid
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|live| !live.is_empty() && live != uid)
+        }))
+    }
+
     pub(super) async fn fence_open_slot_tx(&self, id: Uuid) -> Result<bool, PoolError> {
         Box::pin(async move {
             let mut tx = self.pool.begin().await?;
             let ok = WarmPoolStore::lock_open_slot_for_delete(&mut tx, id).await?
                 && WarmPoolStore::fence_open_slot(&mut tx, id).await?;
+            if ok {
+                tx.commit().await?;
+            }
+            Ok(ok)
+        })
+        .await
+    }
+
+    pub(super) async fn fence_open_slot_for_delete_tx(
+        &self,
+        config_id: Uuid,
+        id: Uuid,
+        uid: Option<String>,
+        min_ready_floor: Option<usize>,
+    ) -> Result<bool, PoolError> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await?;
+            let Some(state) = WarmPoolStore::lock_open_slot_state_for_delete(&mut tx, id).await?
+            else {
+                return Ok(false);
+            };
+            if state == PoolSlotState::Ready
+                && let Some(floor) = min_ready_floor
+                && floor > 0
+            {
+                let floor = i64::try_from(floor).unwrap_or(i64::MAX);
+                if !WarmPoolStore::has_at_least_other_ready_slots(&mut tx, config_id, id, floor)
+                    .await?
+                {
+                    return Ok(false);
+                }
+            }
+            let ok =
+                WarmPoolStore::fence_open_slot_with_pod_uid(&mut tx, id, uid.as_deref()).await?;
             if ok {
                 tx.commit().await?;
             }
@@ -553,13 +799,7 @@ impl Reconciler {
                     .as_deref()
                     .map(str::trim)
                     .filter(|u| !u.is_empty());
-                let delete_params = DeleteParams {
-                    preconditions: expected_uid.map(|uid| Preconditions {
-                        uid: Some(uid.to_owned()),
-                        resource_version: None,
-                    }),
-                    ..DeleteParams::default()
-                };
+                let delete_params = delete_params_for_uid(expected_uid);
                 match self
                     .timed_k8s(
                         "delete-claimed-slot-pod",
@@ -569,29 +809,21 @@ impl Reconciler {
                 {
                     Ok(_) => Ok(()),
                     Err(err) if is_not_found_error(&err) => Ok(()),
-                    Err(err) if expected_uid.is_some() && is_conflict_error(&err) => {
-                        let live_pod = self
-                            .timed_k8s(
-                                "get-claimed-slot-pod-after-conflict",
-                                pods.get_opt(&slot.pod_name),
-                            )
-                            .await?;
-                        match live_pod {
-                            None => Ok(()),
-                            Some(pod) => {
-                                let live_uid = pod
-                                    .metadata
-                                    .uid
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|u| !u.is_empty());
-                                match live_uid {
-                                    Some(uid) if Some(uid) != expected_uid => Ok(()),
-                                    _ => Err(err.into()),
-                                }
-                            }
+                    Err(err) if is_conflict_error(&err) => match expected_uid {
+                        Some(uid)
+                            if self
+                                .pod_with_uid_is_gone(
+                                    "get-claimed-slot-pod-after-conflict",
+                                    &pods,
+                                    slot,
+                                    uid,
+                                )
+                                .await? =>
+                        {
+                            Ok(())
                         }
-                    }
+                        _ => Err(err.into()),
+                    },
                     Err(err) => Err(err.into()),
                 }
             },
@@ -661,6 +893,110 @@ impl Reconciler {
 
         Ok(true)
     }
+}
+
+fn delete_params_for_uid(uid: Option<&str>) -> DeleteParams {
+    DeleteParams {
+        preconditions: uid.map(|uid| Preconditions {
+            uid: Some(uid.to_owned()),
+            resource_version: None,
+        }),
+        ..DeleteParams::default()
+    }
+}
+
+/// Most slots a config holds beyond its target while its slots move to
+/// workers with the forward-rules label.
+const MAX_MOVE_EXTRA_SLOTS: usize = 2;
+
+/// An open slot of a config whose slots may move.
+#[derive(Debug, Clone)]
+pub(super) struct MoveSlot {
+    pub(super) slot: PoolSlot,
+    /// On a worker without the forward-rules label.
+    pub(super) old: bool,
+    /// On a worker that has been without the label for the whole wait.
+    pub(super) long_old: bool,
+    /// The slot's Pod UID, from the row or the Pod cache.
+    pub(super) uid: Option<String>,
+    /// True when the row has no stored Pod UID and the cached Pod with the
+    /// same name carries a different `PoolSlotId` annotation.
+    pub(super) pod_slot_id_mismatch: bool,
+}
+
+impl MoveSlot {
+    fn is_ready(&self) -> bool {
+        self.slot.state == PoolSlotState::Ready
+    }
+
+    fn has_verified_identity(&self) -> bool {
+        !self.pod_slot_id_mismatch && self.uid.is_some()
+    }
+}
+
+/// A config's open slots while its slots move, from one read.
+#[derive(Debug)]
+pub(super) struct OpenSlotsInMove {
+    pub(super) counts: PoolSlotCounts,
+    /// Ready slots on workers without the label.
+    pub(super) old_ready: i64,
+    /// Slots on workers that have been without the label for the whole wait.
+    long_old: i64,
+    /// Open slots that aren't on a worker without the label.
+    pub(super) new_ids: HashSet<Uuid>,
+}
+
+impl OpenSlotsInMove {
+    /// The target the refill builds up to while the slots move.
+    pub(super) fn raised_target(&self, target: i64) -> i64 {
+        let most = i64::try_from(MAX_MOVE_EXTRA_SLOTS).unwrap_or(i64::MAX);
+        target.saturating_add(self.long_old.min(most))
+    }
+}
+
+/// The next slot the sweep deletes for a config with forward rules, and its
+/// Pod's UID; `None` when the config holds no more than it may.
+///
+/// With a labeled worker the config may hold up to [`MAX_MOVE_EXTRA_SLOTS`]
+/// slots beyond `target`, one for each pair of an old slot and a replacement
+/// still warming. Old warming slots go first, then old ready ones, then other
+/// warming ones and other ready ones, newest first in each. A ready slot goes
+/// only while more than `target` are ready, and a slot whose Pod UID isn't
+/// known is passed over. `slots` are in the order of
+/// [`WarmPoolStore::open_slots`].
+pub(super) fn next_move_delete(
+    slots: &[MoveSlot],
+    target: usize,
+    labeled: bool,
+) -> Option<(usize, String)> {
+    let count = |of: &dyn Fn(&MoveSlot) -> bool| {
+        slots
+            .iter()
+            .filter(|slot| slot.has_verified_identity() && of(slot))
+            .count()
+    };
+    let usable_count = count(&|_| true);
+    let extra = if labeled {
+        MAX_MOVE_EXTRA_SLOTS
+            .min(count(&|slot| slot.old))
+            .min(count(&|slot| !slot.old && !slot.is_ready()))
+    } else {
+        0
+    };
+    if usable_count <= target.saturating_add(extra) {
+        return None;
+    }
+    let spare_ready = count(&MoveSlot::is_ready) > target;
+    [(true, false), (true, true), (false, false), (false, true)]
+        .into_iter()
+        .filter(|&(_, ready)| !ready || spare_ready)
+        .find_map(|(old, ready)| {
+            slots.iter().enumerate().rev().find_map(|(idx, slot)| {
+                (slot.has_verified_identity() && slot.old == old && slot.is_ready() == ready)
+                    .then(|| slot.uid.clone().map(|uid| (idx, uid)))
+                    .flatten()
+            })
+        })
 }
 
 pub(super) fn record_unhealthy_slot_eviction(
