@@ -986,18 +986,15 @@ impl KubernetesSubstrate {
         // Pool ownership precedes this policy capture; the create request may
         // still contain the policy from before the claim.
         setup.auto_lifecycle = policy.clone();
-        // Inheritance is sent at 0 and an override at the request generation,
-        // as the cold pod seeds it: a later reconcile or user override carries
-        // the API's Postgres generation and must not be skipped or collide
-        // with a template counter.
-        let network_policy_generation = if request.network_policy_override.is_some() {
-            request.network_policy_generation
-        } else {
-            0
-        };
-        // The reference the adopted pod's policy names, recorded with its
-        // annotations. The pool pod's shim has already run, so nothing here
-        // depends on the build identity a new pod's reference does.
+        // Inheritance and an override are both sent at the request's
+        // generation, the sandbox's own lineage, so sandbox-manager orders the
+        // adoption against the sandbox's later policy updates.
+        let network_policy_generation = request.network_policy_generation;
+        // The reference the adopted pod's policy names. The adoption's
+        // SetNetworkPolicy carries it and checks the gateway installed it,
+        // and the pod's annotations record it. A policy with forward rules
+        // and no reference to name fails the adoption before any setup step,
+        // as a Pod build with it isn't built.
         let expected_network_policy_ref = PodNetworkPolicy::resolve(
             self.k8s.guarded_cluster_policy_writes,
             PodNetworkPolicyInputs {
@@ -1012,7 +1009,8 @@ impl KubernetesSubstrate {
                 )),
             },
         )
-        .reference()
+        .adopted_ref(claim.sandbox_id)
+        .map_err(|error| ControllerError::service_unavailable(error.to_string()))?
         .cloned();
         self.apply_adopted_per_sandbox_setup(
             &mut node_api,
@@ -1020,6 +1018,10 @@ impl KubernetesSubstrate {
             setup,
             network_policy_generation,
             expected_network_policy_ref,
+            (
+                request.template_network_policy,
+                request.template_network_policy_generation,
+            ),
         )
         .await?;
 

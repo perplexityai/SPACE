@@ -13,9 +13,10 @@ use crate::controllers::sandbox::pooled_prepare_error_is_reclaimable;
 use crate::controllers::substrate::kubernetes::test_fixtures::adapter_characterization_tests::TestResult;
 use crate::controllers::substrate::kubernetes::test_fixtures::pooled_adoption::{
     PREPARE_TIMEOUT, PooledInputs, SET_AUTO_LIFECYCLE, SET_NETWORK_POLICY, SETUP_STEPS,
-    SPACED_WAIT_READY, UPDATE, WAKE, client_deadline, insert_claimed_pool_execution,
-    network_policy_confirmed, prepare, set_pooled_command_ready_budget, started_setup,
-    substrate_with_claimed_pod_store, substrate_without_store, with_reply,
+    SPACED_WAIT_READY, UPDATE, WAKE, client_deadline, emit_policy_refs,
+    insert_claimed_pool_execution, network_policy_confirmed, network_policy_installed, prepare,
+    set_pooled_command_ready_budget, started_setup, substrate_with_claimed_pod_store,
+    substrate_without_store, with_reply,
 };
 
 /// Zero-hint rate limits that spend the node-api client's whole retry count.
@@ -31,6 +32,9 @@ enum SetupFailure {
     NetworkPolicyAfterRateLimits(tonic::Status),
     /// The gateway confirmed a policy other than the request-resolved one.
     NetworkPolicyMismatch,
+    /// The gateway confirmed the request-resolved policy under another
+    /// owner's policy reference.
+    NetworkPolicyRefMismatch,
     AutoLifecycle(tonic::Status),
 }
 
@@ -72,6 +76,18 @@ enum SetupFailure {
     StatusCode::INTERNAL_SERVER_ERROR,
     false
 )]
+#[case::policy_template_dependency_aborted(
+    SetupFailure::NetworkPolicy(pplx_space_sbx_mgr_client::template_policy_dependency_status(
+        tonic::Status::aborted("template goaway default changed")
+    )),
+    StatusCode::SERVICE_UNAVAILABLE,
+    false
+)]
+#[case::policy_aborted_unmarked(
+    SetupFailure::NetworkPolicy(tonic::Status::aborted("unexpected abort")),
+    StatusCode::INTERNAL_SERVER_ERROR,
+    false
+)]
 // Zero-hint rate limits replay immediately but count against the client's
 // retry limit, so the `Unavailable` that follows them comes back unreplayed
 // well inside the setup budget.
@@ -84,6 +100,11 @@ enum SetupFailure {
 )]
 #[case::policy_mismatch(
     SetupFailure::NetworkPolicyMismatch,
+    StatusCode::SERVICE_UNAVAILABLE,
+    false
+)]
+#[case::policy_reference_mismatch(
+    SetupFailure::NetworkPolicyRefMismatch,
     StatusCode::SERVICE_UNAVAILABLE,
     false
 )]
@@ -126,6 +147,16 @@ async fn pooled_adoption_stops_at_a_failed_setup_step(
             SET_NETWORK_POLICY,
             network_policy_confirmed(&NetworkPolicyV1::allow_all()),
         ),
+        SetupFailure::NetworkPolicyRefMismatch => (
+            SET_NETWORK_POLICY,
+            network_policy_installed(
+                &inputs.create.template_policy,
+                &format!(
+                    "cluster:template:other:generation:7:sha256:{}",
+                    "0".repeat(64)
+                ),
+            ),
+        ),
         SetupFailure::AutoLifecycle(status) => {
             (SET_AUTO_LIFECYCLE, ScriptedReply::Status(status.clone()))
         }
@@ -137,7 +168,11 @@ async fn pooled_adoption_stops_at_a_failed_setup_step(
     )))
     .await?;
 
-    let error = prepare(&substrate_without_store(worker.port), &inputs, false)
+    let mut substrate = substrate_without_store(worker.port);
+    if let SetupFailure::NetworkPolicyRefMismatch = &failure {
+        emit_policy_refs(&mut substrate);
+    }
+    let error = prepare(&substrate, &inputs, false)
         .await
         .expect_err("a failed setup step must fail the adoption");
 

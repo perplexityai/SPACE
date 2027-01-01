@@ -1,6 +1,34 @@
 use super::*;
 
 #[test]
+fn a_reference_meets_itself_and_its_owners_later_cluster_generations() {
+    use EffectiveNetworkPolicyRefScope::{Sandbox, Template};
+    let cluster = |scope, owner: &str, generation, digest: &str| {
+        EffectiveNetworkPolicyRef::cluster(scope, owner, generation, digest.repeat(64)).unwrap()
+    };
+    let expected = cluster(Template, "seed", 7, "a");
+
+    assert!(expected.meets(&expected));
+    assert!(cluster(Template, "seed", 8, "a").meets(&expected));
+    assert!(
+        cluster(Template, "seed", 8, "b").meets(&expected),
+        "a later generation may carry other content"
+    );
+    assert!(!cluster(Template, "seed", 6, "a").meets(&expected));
+    assert!(
+        !cluster(Template, "seed", 7, "b").meets(&expected),
+        "the same generation names one policy"
+    );
+    assert!(!cluster(Template, "other", 8, "a").meets(&expected));
+    assert!(!cluster(Sandbox, "seed", 8, "a").meets(&expected));
+    let local = EffectiveNetworkPolicyRef::local(Template, "seed", "a".repeat(64)).unwrap();
+    assert!(!local.meets(&expected));
+    assert!(!expected.meets(&local));
+    assert!(local.meets(&local));
+    assert!(!EffectiveNetworkPolicyRef::no_identity().meets(&expected));
+}
+
+#[test]
 fn effective_network_policy_ref_round_trips_cluster() {
     let hash = "a".repeat(64);
     let policy_ref = EffectiveNetworkPolicyRef::cluster(

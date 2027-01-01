@@ -1498,3 +1498,98 @@ async fn queued_unobserved_and_scheduled_warming_slots_wait_for_full_warming_tim
     assert!(faults.pod_gets.lock().unwrap().is_empty() && !p.open_ids().await?.contains(&s.id));
     Ok(())
 }
+
+/// The sweep deletes the pod of a slot whose adoption failed, then the slot
+/// and its sandbox row. While the apiserver refuses the pod's delete, both
+/// rows stay for the next sweep.
+#[tokio::test]
+async fn cleanup_pending_sweep_deletes_the_pod_before_the_slot_and_sandbox() -> TestResult {
+    use pplx_space_control_plane::controllers::substrate::kubernetes::test_fixtures::{
+        kube_status, scripted_kube_client, substrate_with_store_and_client,
+    };
+    use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
+
+    let db = pg_test_db().await?;
+    let p = SeededPool::new(&db.pool, 0x5a).await?;
+    let slot = p.ready("space-sbx-refused-g1", "w-ok").await?;
+    let sandbox_id = slot.reserved_sandbox_id;
+    let claim_id = Uuid::now_v7();
+    let tx_db = Db::from(db.pool.clone());
+    let mut tx = tx_db.begin().await?;
+    WarmPoolStore::claim_ready_slot(
+        &mut tx,
+        p.rel_id,
+        VcpuCount::try_from_u32(2)?,
+        MemorySize::mib(1024)?,
+        "space",
+        claim_id,
+        false,
+    )
+    .await?
+    .ok_or("the ready slot is claimable")?;
+    pplx_space_sandbox_test_fixtures::seed_sandbox(
+        &mut tx,
+        pplx_space_sandbox_test_fixtures::SandboxSeed {
+            id: sandbox_id,
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(WarmPoolStore::bind_claimed_slot(&mut tx, claim_id, sandbox_id).await?);
+    let mut source = WarmPoolStore::bind_source(&mut tx, claim_id, sandbox_id)
+        .await?
+        .ok_or("the bound slot has a pod")?;
+    // Without an address the teardown has no worker to call, only the pod.
+    source.pod_ip = None;
+    insert_first_generation(&mut tx, sandbox_id, &source, slot.id).await?;
+    assert!(WarmPoolStore::mark_claimed_slot_cleanup_pending(&mut tx, claim_id, sandbox_id).await?);
+    tx.commit().await?;
+
+    let refuse = Arc::new(AtomicBool::new(true));
+    let refused = Arc::clone(&refuse);
+    let (client, requests) = scripted_kube_client(move |request| {
+        if request.method != Method::DELETE {
+            kube_status(StatusCode::NOT_FOUND, "NotFound")
+        } else if refused.load(Ordering::SeqCst) {
+            kube_status(StatusCode::FORBIDDEN, "Forbidden")
+        } else {
+            kube_status(StatusCode::OK, "Success")
+        }
+    });
+    let mut rec = reconcile_test_reconciler(client.clone(), p.store.clone(), db.pool.clone());
+    rec.substrate = Arc::new(Substrate::from_kubernetes(substrate_with_store_and_client(
+        db.pool.clone(),
+        client,
+    )));
+    let pod_deletes = || {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method == Method::DELETE && request.path.ends_with(&slot.pod_name)
+            })
+            .count()
+    };
+    let rows = async || -> TestResult<(usize, i64)> {
+        let sandboxes = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
+            .bind(sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
+        Ok((p.store.cleanup_pending_slots(10).await?.len(), sandboxes))
+    };
+
+    let summary = rec.delete_cleanup_pending_slots().await?;
+    assert_eq!(summary.deleted_cleanup_pending_slots, 0);
+    let refused_deletes = pod_deletes();
+    assert!(refused_deletes > 0);
+    assert_eq!(rows().await?, (1, 1));
+
+    refuse.store(false, Ordering::SeqCst);
+    let summary = rec.delete_cleanup_pending_slots().await?;
+    assert_eq!(summary.deleted_cleanup_pending_slots, 1);
+    assert!(pod_deletes() > refused_deletes);
+    assert_eq!(rows().await?, (0, 0));
+    Ok(())
+}
