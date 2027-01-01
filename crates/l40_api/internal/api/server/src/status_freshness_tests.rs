@@ -58,6 +58,7 @@ impl Node {
                 }],
                 sync_overrides: Vec::new(),
                 reads_twin_metadata: None,
+                serves_s3_volumes: None,
             }),
             ..Default::default()
         }))
@@ -232,4 +233,21 @@ async fn the_twin_metadata_report_reaches_the_node_ctl_document() -> TestResult 
         "an older node clears it"
     );
     Ok(())
+}
+
+/// The stored `node_ctl` document carries `serves_s3_volumes` as reported,
+/// and as `null` when a publication leaves it out.
+#[test]
+fn the_s3_volume_ability_is_written_as_reported_or_null() {
+    for (reported, written) in [
+        (Some(true), serde_json::json!(true)),
+        (Some(false), serde_json::json!(false)),
+        (None, serde_json::Value::Null),
+    ] {
+        let document = crate::node_ctl_status_json(NodeCtlStatus {
+            serves_s3_volumes: reported,
+            ..Default::default()
+        });
+        assert_eq!(document.get("serves_s3_volumes"), Some(&written));
+    }
 }

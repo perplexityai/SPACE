@@ -26,6 +26,7 @@ pub async fn node_ctl_status() -> NodeCtlStatus {
             reconciliations,
             sync_overrides,
             reads_twin_metadata: None,
+            serves_s3_volumes: None,
         },
         Err(error) => NodeCtlStatus {
             reachable: false,
@@ -33,6 +34,7 @@ pub async fn node_ctl_status() -> NodeCtlStatus {
             reconciliations: Vec::new(),
             sync_overrides: Vec::new(),
             reads_twin_metadata: None,
+            serves_s3_volumes: None,
         },
     }
 }

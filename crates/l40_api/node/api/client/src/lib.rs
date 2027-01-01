@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use pplx_space_bearer_token::{SpaceBearerToken, insert_space_bearer_token};
 use pplx_space_common_grpc::{
-    DEFAULT_TCP_GRPC_CONNECT_RETRY_POLICY, GrpcClient, GrpcRetryContext, GrpcRetryPolicy,
-    should_reconnect_status,
+    DEFAULT_TCP_GRPC_CONNECT_RETRY_POLICY, ExpectedGrpcStatus, GrpcClient, GrpcRetryContext,
+    GrpcRetryPolicy, should_reconnect_status,
 };
 use pplx_space_common_grpc::{
     GrpcClientTrace, trace_grpc_client_transport as wrap_grpc_client_channel,
@@ -70,6 +70,9 @@ fn health_capability_unsupported(code: tonic::Code) -> bool {
 pub type NodeCtlGrpcClient =
     proto::node_ctl_client::NodeCtlClient<GrpcClientTrace<tonic::transport::Channel>>;
 
+#[cfg(test)]
+type SentExpected = Arc<std::sync::Mutex<Vec<(&'static str, Option<ExpectedGrpcStatus>)>>>;
+
 /// Lazily connected node-ctl client over its node-local Unix socket.
 ///
 /// Clones share one evictable cached generated client while running independent
@@ -78,6 +81,10 @@ pub type NodeCtlGrpcClient =
 #[derive(Clone)]
 pub struct NodeCtlLazyClient {
     cache: Arc<tokio::sync::Mutex<NodeCtlClientCache>>,
+    /// The expected status on each request handed to the transport. The mark is
+    /// a request extension, which never reaches a server.
+    #[cfg(test)]
+    sent_expected: SentExpected,
 }
 
 #[derive(Clone)]
@@ -672,6 +679,7 @@ macro_rules! node_ctl_lazy_unary_methods {
                 self.call_unary(
                     stringify!($method),
                     request,
+                    None,
                     |mut client, request| async move { client.$method(request).await },
                 )
                 .await
@@ -684,6 +692,8 @@ impl NodeCtlLazyClient {
     fn new(connect: NodeCtlConnectFn) -> Self {
         Self {
             cache: Arc::new(tokio::sync::Mutex::new(NodeCtlClientCache::new(connect))),
+            #[cfg(test)]
+            sent_expected: Arc::default(),
         }
     }
 
@@ -691,6 +701,7 @@ impl NodeCtlLazyClient {
         &self,
         command: &'static str,
         request: impl tonic::IntoRequest<Request>,
+        expected: Option<ExpectedGrpcStatus>,
         mut operation: Op,
     ) -> Result<tonic::Response<Response>, tonic::Status>
     where
@@ -719,6 +730,14 @@ impl NodeCtlLazyClient {
                     let last_client = operation_last_client.clone();
                     let mut request = tonic::Request::new(message.clone());
                     *request.metadata_mut() = metadata.clone();
+                    if let Some(expected) = expected {
+                        expected.mark(&mut request);
+                    }
+                    #[cfg(test)]
+                    self.sent_expected
+                        .lock()
+                        .unwrap()
+                        .push((command, request.extensions().get().copied()));
                     let response = operation(client.client.clone(), request);
                     async move {
                         *last_client.lock().await = Some(client.clone());
@@ -748,6 +767,20 @@ impl NodeCtlLazyClient {
         trigger_state_reconciliation, proto::TriggerStateReconciliationRequest, proto::TriggerStateReconciliationResponse;
         mark_facet_dirty, proto::MarkFacetDirtyRequest, proto::MarkFacetDirtyResponse;
         set_facet_sync_disabled, proto::SetFacetSyncDisabledRequest, proto::SetFacetSyncDisabledResponse;
+    }
+
+    pub async fn report_volume_capability(
+        &mut self,
+        request: impl tonic::IntoRequest<proto::ReportVolumeCapabilityRequest>,
+    ) -> Result<tonic::Response<proto::ReportVolumeCapabilityResponse>, tonic::Status> {
+        self.call_unary(
+            "report_volume_capability",
+            request,
+            // A node-ctl built before this RPC answers UNIMPLEMENTED.
+            Some(ExpectedGrpcStatus::new(tonic::Code::Unimplemented)),
+            |mut client, request| async move { client.report_volume_capability(request).await },
+        )
+        .await
     }
 }
 

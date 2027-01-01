@@ -27,9 +27,9 @@ use pplx_space_node_api_client::proto::{
     GetControllerStateRequest, GetControllerStateResponse, GetReconciliationStatusRequest,
     GetReconciliationStatusResponse, MarkFacetDirtyRequest, MarkFacetDirtyResponse, NodeCtlStatus,
     NodeRole, NodeSchedulingStatus, PublishedNodeStatus, ReconciliationStatus,
-    RefreshFacetStateRequest, RefreshFacetStateResponse, SetFacetSyncDisabledRequest,
-    SetFacetSyncDisabledResponse, TriggerStateReconciliationRequest,
-    TriggerStateReconciliationResponse,
+    RefreshFacetStateRequest, RefreshFacetStateResponse, ReportVolumeCapabilityRequest,
+    ReportVolumeCapabilityResponse, SetFacetSyncDisabledRequest, SetFacetSyncDisabledResponse,
+    TriggerStateReconciliationRequest, TriggerStateReconciliationResponse,
 };
 use pplx_space_node_ctl_store::database::{self, Connection, SharedConnection, Transaction};
 use pplx_space_node_ctl_store::reconciliation_status;
@@ -40,6 +40,7 @@ use pplx_space_node_mgr_client::{
 use pplx_space_service_lifecycle::DEFAULT_DRAIN_TIMEOUT;
 use pplx_space_service_mutex::{AcquireOutcome, ServiceMutex};
 use pplx_space_state_reconciliation::ReconcileReason;
+use pplx_space_template_mgr_client::TemplateManagerGrpcClient;
 use pplx_space_uds_peer_auth::{LocalRole, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal};
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -61,6 +62,8 @@ mod outbound_retry;
 pub mod shutdown_events;
 mod twin_metadata_report;
 mod util;
+mod volume_ability_report;
+use volume_ability_report::OutboundNodeStatus;
 
 use cluster_reconcile_trigger::{ClusterReconcileTrigger, trigger_request_reason};
 #[cfg(any(test, feature = "test-support"))]
@@ -236,6 +239,10 @@ const ALLOW_NODE_CTL_MARK_DIRTY: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(user_names::SPACE_TMPLMGR),
     UdsPeerPrincipal::Role(LocalRole::Operator),
 ];
+const ALLOW_NODE_CTL_VOLUME_REPORT: &[UdsPeerPrincipal] = &[
+    UdsPeerPrincipal::Root,
+    UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
+];
 const ALLOW_NODE_CTL_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Operator),
@@ -366,6 +373,8 @@ struct NodeCtlService {
     peer_authorizer: UdsPeerAuthorizer,
     /// Firewall rule delivery, on only for a worker that enables it.
     firewall_rules: Option<firewall_rules::Wake>,
+    /// Where node-api's volume report is kept for the worker to publish.
+    node_api_volume_report: Arc<volume_ability_report::NodeApiReport>,
 }
 
 impl NodeCtlService {
@@ -381,6 +390,7 @@ impl NodeCtlService {
             db,
             peer_authorizer: peer_authorizer(),
             firewall_rules,
+            node_api_volume_report: Arc::default(),
         }
     }
 }
@@ -511,7 +521,13 @@ struct NodeCtlWorker {
     /// client in production. A test gives its worker a client of its own,
     /// whose connection task runs on the test's runtime.
     node_manager: NodeManagerGrpcClient,
+    /// What a published status asks for `reads_twin_metadata`: the
+    /// process-wide lazy client in production, one of its own in a test.
+    template_manager: TemplateManagerGrpcClient,
     orphan_inventory: Box<dyn OrphanInventoryObserver>,
+    /// What each published status says about S3-backed volumes comes from.
+    volume_parts: Arc<dyn volume_ability_report::VolumePartSources>,
+    volume_answer: volume_ability_report::VolumeAnswer,
     runtime_provisioning: Arc<facets::Provisioning>,
     /// The Kubernetes node-local controller when this node runs one.
     node_objects: Option<Box<dyn NodeObjectReconciles>>,
@@ -536,7 +552,7 @@ trait OutboundPublisher: Send + Sync {
         node_id: &str,
         node_role: Option<NodeRole>,
         scope: facets::FacetScope,
-        node_status: Option<PublishedNodeStatus>,
+        node_status: Option<OutboundNodeStatus>,
     ) -> Result<ReconcileStats, facets::OutboundError>;
 }
 
@@ -554,7 +570,7 @@ impl OutboundPublisher for ClusterApiPublisher {
         node_id: &str,
         node_role: Option<NodeRole>,
         scope: facets::FacetScope,
-        node_status: Option<PublishedNodeStatus>,
+        node_status: Option<OutboundNodeStatus>,
     ) -> Result<ReconcileStats, facets::OutboundError> {
         facet
             .run_outbound(node_id, node_role, scope, node_status)
@@ -564,13 +580,17 @@ impl OutboundPublisher for ClusterApiPublisher {
 
 /// The node's Kubernetes object reconciles: template-presence node metadata,
 /// network-slot status capacity, the SSD placement labels, the host-CPU
-/// label and the environment labels. They ride the template-inventory publication (see
+/// label, the S3 volume label and the environment labels. They ride the template-inventory publication (see
 /// `NodeCtlWorker::run_outbound_sync`). A trait so a test can stand in for the
 /// Kubernetes controller.
 #[tonic::async_trait]
 trait NodeObjectReconciles: Send + Sync {
     /// Run each reconcile once; a failure is logged and the rest still run.
     async fn reconcile_node_objects(&mut self);
+
+    /// The S3 volume label, apart from the rest: it follows them, which gives
+    /// the pass's read of the volume parts that long to finish.
+    async fn reconcile_s3_volume_ability(&mut self, serves_s3_volumes: bool);
 }
 
 /// Each tick's read-only orphan-inventory page from node-manager. A trait so
@@ -605,6 +625,12 @@ impl NodeObjectReconciles for kubernetes_controller::Controller {
         }
         if let Err(error) = self.reconcile_environment_labels().await {
             tracing::warn!(%error, "local Kubernetes environment-label reconcile failed");
+        }
+    }
+
+    async fn reconcile_s3_volume_ability(&mut self, serves_s3_volumes: bool) {
+        if let Err(error) = self.reconcile_s3_volumes_label(serves_s3_volumes).await {
+            tracing::warn!(%error, "local Kubernetes S3 volume label reconcile failed");
         }
     }
 }
@@ -779,6 +805,7 @@ pub async fn run(
         }
     };
     let node_manager = pplx_space_node_mgr_client::lazy();
+    let node_api_volume_report = Arc::<volume_ability_report::NodeApiReport>::default();
     let worker = NodeCtlWorker {
         db: db.clone(),
         node_id: node_id.clone(),
@@ -788,7 +815,16 @@ pub async fn run(
         resource_status_reader,
         network_pool_status_reader,
         node_manager: node_manager.clone(),
+        template_manager: pplx_space_template_mgr_client::lazy(),
         orphan_inventory: Box::new(orphan_inventory::Observer::default()),
+        volume_parts: Arc::new(volume_ability_report::NodeProcessVolumeParts {
+            calls: volume_ability_report::LocalVolumeCalls {
+                sandbox_manager: pplx_space_sbx_mgr_client::lazy(),
+                node_manager: node_manager.clone(),
+            },
+            node_api: Arc::clone(&node_api_volume_report),
+        }),
+        volume_answer: Default::default(),
         runtime_provisioning: Arc::default(),
         #[cfg(feature = "kubernetes")]
         node_objects: kubernetes_controller
@@ -835,16 +871,15 @@ pub async fn run(
     };
 
     let (_, health_service) = pplx_space_grpc_server::grpc_health_service();
+    let node_ctl_service = NodeCtlService {
+        node_api_volume_report,
+        ..NodeCtlService::new(tx, cluster_reconcile_trigger, db, firewall_rules.wake())
+    };
     let server = pplx_space_grpc_server::grpc_server_builder()
         .layer(pplx_space_grpc_rate_limiter::conservative_uds_grpc_rate_limiter_layer(SERVICE_NAME))
         .layer(pplx_space_grpc_server::grpc_trace_layer())
         .add_service(health_service)
-        .add_service(NodeCtlServer::new(NodeCtlService::new(
-            tx,
-            cluster_reconcile_trigger,
-            db,
-            firewall_rules.wake(),
-        )))
+        .add_service(NodeCtlServer::new(node_ctl_service))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown);
 
     // Records when the flock is released, for the handoff test.
@@ -1115,6 +1150,20 @@ impl NodeCtl for NodeCtlService {
             reconciliations,
             sync_overrides,
         }))
+    }
+
+    async fn report_volume_capability(
+        &self,
+        request: Request<ReportVolumeCapabilityRequest>,
+    ) -> Result<Response<ReportVolumeCapabilityResponse>, Status> {
+        self.peer_authorizer.authorize_request(
+            &request,
+            "ReportVolumeCapability",
+            ALLOW_NODE_CTL_VOLUME_REPORT,
+        )?;
+        self.node_api_volume_report
+            .record(request.into_inner().serves_s3_volumes);
+        Ok(Response::new(ReportVolumeCapabilityResponse {}))
     }
 
     async fn get_controller_state(
@@ -1622,8 +1671,23 @@ impl NodeCtlWorker {
             OutboundPass::Scheduled => carries_template_inventory(&batch),
             OutboundPass::Retry => dirty_template_inventory,
         };
+        // The Node label and the published status must agree within a pass, so
+        // the status starts from what the label was given.
+        let mut label_given = None;
         if reconcile_node_objects && let Some(node_objects) = &mut self.node_objects {
+            self.volume_answer.start(&self.volume_parts).await;
             node_objects.reconcile_node_objects().await;
+            let answer = self
+                .volume_answer
+                .current(&*self.volume_parts, self.poll_interval)
+                .await;
+            // Before the first answer the label stays as it is.
+            if let Some(ability) = answer {
+                node_objects
+                    .reconcile_s3_volume_ability(ability.was_true())
+                    .await;
+            }
+            label_given = Some(answer.unwrap_or_default());
         }
 
         if !self.publisher.cluster_configured() {
@@ -1656,7 +1720,7 @@ impl NodeCtlWorker {
             .map(|(facet_name, items)| (facet_name.to_string(), items))
             .collect::<Vec<_>>();
         let mut jobs = Vec::new();
-        let mut node_status_for_batch: Option<Option<PublishedNodeStatus>> = None;
+        let mut node_status_for_batch: Option<Option<OutboundNodeStatus>> = None;
         for (facet_name, items) in scopes {
             let Some(facet) = facets::FacetKind::parse(&facet_name) else {
                 succeeded.copy_scope_from(&batch, &facet_name);
@@ -1716,7 +1780,7 @@ impl NodeCtlWorker {
             let node_status = if let Some(node_status) = &node_status_for_batch {
                 node_status.clone()
             } else {
-                let node_status = self.node_status_for_publish().await;
+                let node_status = self.node_status_for_publish(label_given).await;
                 node_status_for_batch = Some(node_status.clone());
                 node_status
             };
@@ -1849,9 +1913,35 @@ impl NodeCtlWorker {
         tx.commit()
     }
 
-    async fn node_status_for_publish(&self) -> Option<PublishedNodeStatus> {
+    async fn node_status_for_publish(
+        &mut self,
+        label_given: Option<volume_ability_report::VolumeAbility>,
+    ) -> Option<OutboundNodeStatus> {
+        if label_given.is_none() {
+            self.volume_answer.start(&self.volume_parts).await;
+        }
         let scheduling = self.scheduling_status_for_publish().await;
-        Some(PublishedNodeStatus {
+        let reads_twin_metadata = twin_metadata_report::read(self.template_manager.clone()).await;
+        let ability = match label_given {
+            Some(given) => {
+                let holds = given.holds(&*self.volume_parts);
+                // It can run out while the label is written or the status is
+                // read. The label then goes too.
+                if given.was_true()
+                    && !holds
+                    && let Some(node_objects) = &mut self.node_objects
+                {
+                    node_objects.reconcile_s3_volume_ability(false).await;
+                }
+                if holds { given } else { Default::default() }
+            }
+            None => self
+                .volume_answer
+                .current(&*self.volume_parts, self.poll_interval)
+                .await
+                .unwrap_or_default(),
+        };
+        let status = PublishedNodeStatus {
             scheduling_status: scheduling.status as i32,
             scheduling_reason: scheduling.reason,
             network_slots_ready: scheduling.ready,
@@ -1861,7 +1951,14 @@ impl NodeCtlWorker {
             network_slots_total: scheduling.total,
             network_slots_leased: scheduling.leased,
             network_pool_max_slots: scheduling.max_slots,
-            node_ctl: Some(self.node_ctl_status_for_publish(twin_metadata_report::read().await)),
+            node_ctl: Some(
+                self.node_ctl_status_for_publish(reads_twin_metadata, ability.was_true()),
+            ),
+        };
+        Some(OutboundNodeStatus {
+            status,
+            ability,
+            sources: Arc::clone(&self.volume_parts),
         })
     }
 
@@ -2034,8 +2131,13 @@ impl NodeCtlWorker {
     }
 
     /// `reads_twin_metadata` is this node's template-manager's own report
-    /// ([`twin_metadata_report::read`]), carried in every outcome.
-    fn node_ctl_status_for_publish(&self, reads_twin_metadata: Option<bool>) -> NodeCtlStatus {
+    /// ([`twin_metadata_report::read`]), and `serves_s3_volumes` is
+    /// [`volume_ability_report`]'s answer; both are carried in every outcome.
+    fn node_ctl_status_for_publish(
+        &self,
+        reads_twin_metadata: Option<bool>,
+        serves_s3_volumes: bool,
+    ) -> NodeCtlStatus {
         let reconciliations = match read_reconciliation_statuses(&self.db) {
             Ok(reconciliations) => reconciliations,
             Err(error) => {
@@ -2046,6 +2148,7 @@ impl NodeCtlWorker {
                     reconciliations: Vec::new(),
                     sync_overrides: Vec::new(),
                     reads_twin_metadata,
+                    serves_s3_volumes: Some(serves_s3_volumes),
                 };
             }
         };
@@ -2059,6 +2162,7 @@ impl NodeCtlWorker {
                     reconciliations: Vec::new(),
                     sync_overrides: Vec::new(),
                     reads_twin_metadata,
+                    serves_s3_volumes: Some(serves_s3_volumes),
                 };
             }
         };
@@ -2068,6 +2172,7 @@ impl NodeCtlWorker {
             reconciliations,
             sync_overrides,
             reads_twin_metadata,
+            serves_s3_volumes: Some(serves_s3_volumes),
         }
     }
 

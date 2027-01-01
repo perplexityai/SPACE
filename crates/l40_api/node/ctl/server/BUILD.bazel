@@ -28,6 +28,7 @@ space_rust_library(
         "src/shutdown_events.rs",
         "src/twin_metadata_report.rs",
         "src/util.rs",
+        "src/volume_ability_report.rs",
     ],
     aliases = {
         "//crates/l10_foundation/bearer/token:lib": "pplx_space_bearer_token",
@@ -162,6 +163,7 @@ space_rust_library(
         "src/shutdown_events.rs",
         "src/twin_metadata_report.rs",
         "src/util.rs",
+        "src/volume_ability_report.rs",
     ],
     aliases = {
         "//crates/l10_foundation/bearer/token:lib": "pplx_space_bearer_token",
@@ -311,6 +313,8 @@ space_rust_test(
         "src/twin_metadata_report.rs",
         "src/twin_metadata_report/tests.rs",
         "src/util.rs",
+        "src/volume_ability_report.rs",
+        "src/volume_ability_report/tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/bearer/token:lib": "pplx_space_bearer_token",

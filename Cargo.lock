@@ -8166,6 +8166,8 @@ name = "pplx-space-node-ctl-kubernetes"
 version = "0.8.4"
 dependencies = [
  "futures-util",
+ "http 1.5.0",
+ "http-body-util",
  "k8s-openapi",
  "kube",
  "pplx-space-common-grpc",
@@ -8184,6 +8186,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tonic",
+ "tower",
  "tracing",
 ]
 

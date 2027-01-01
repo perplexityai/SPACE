@@ -7,7 +7,7 @@ pub(super) async fn publish_sandbox_inventory(
     node_id: &str,
     node_role: Option<NodeRole>,
     scope: FacetScope,
-    node_status: Option<PublishedNodeStatus>,
+    node_status: Option<OutboundNodeStatus>,
 ) -> Result<ReconcileStats, OutboundError> {
     let complete = matches!(scope, FacetScope::Full);
     let (sandboxes, sandboxes_seen) =
@@ -77,7 +77,7 @@ pub(super) async fn publish_template_inventory(
     node_id: &str,
     node_role: Option<NodeRole>,
     scope: FacetScope,
-    node_status: Option<PublishedNodeStatus>,
+    node_status: Option<OutboundNodeStatus>,
 ) -> Result<ReconcileStats, OutboundError> {
     let complete = matches!(scope, FacetScope::Full);
     let (templates, templates_seen) = collect_template_states(scope).await?;
@@ -103,7 +103,7 @@ pub(super) async fn publish_template_inventory(
 pub(super) async fn publish_node_status(
     node_id: &str,
     node_role: Option<NodeRole>,
-    node_status: Option<PublishedNodeStatus>,
+    node_status: Option<OutboundNodeStatus>,
 ) -> Result<ReconcileStats, OutboundError> {
     let execution_observation = execution_inventory::collect(node_role).await;
     publish_node_state(

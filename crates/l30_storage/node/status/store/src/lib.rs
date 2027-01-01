@@ -464,6 +464,34 @@ pub fn reads_twin_metadata(snapshot_alias: &str) -> String {
     format!("COALESCE({snapshot_alias}.node_ctl -> 'reads_twin_metadata' = 'true'::jsonb, FALSE)")
 }
 
+/// A boolean SQL predicate, TRUE iff the node status snapshot aliased as
+/// `snapshot_alias` says the node serves S3-backed volumes
+/// (`node_ctl.serves_s3_volumes`, from node-ctl's publication). A snapshot
+/// without the key, with it `null`, or with any value but JSON `true` is
+/// FALSE, never NULL, so the predicate can be negated safely. Says nothing
+/// about freshness: a caller that acts on it uses
+/// [`serves_s3_volumes_on_fresh_snapshot`].
+pub fn serves_s3_volumes(snapshot_alias: &str) -> String {
+    format!("COALESCE({snapshot_alias}.node_ctl -> 'serves_s3_volumes' = 'true'::jsonb, FALSE)")
+}
+
+/// [`serves_s3_volumes`] on a snapshot that's fresh: `stale_after` hasn't
+/// passed at the statement's own time, as [`environment_evidence`] measures
+/// it. The snapshot is fresh; the `node_ctl` document is the one of the node's
+/// last status publication and can be older. A missing or stale snapshot is
+/// FALSE, never NULL. Like [`environment_evidence`], it says nothing about
+/// whether the node is reachable: a caller choosing a node also requires
+/// `reachable IS TRUE`. The freshness is also renewed, without the document,
+/// by [`create_failure::record_create_failure`], the Direct substrate's mark
+/// of a failed create.
+pub fn serves_s3_volumes_on_fresh_snapshot(snapshot_alias: &str) -> String {
+    format!(
+        "COALESCE({serves} AND {fresh}, FALSE)",
+        serves = serves_s3_volumes(snapshot_alias),
+        fresh = snapshot_fresh(snapshot_alias, STATEMENT_TIME),
+    )
+}
+
 fn inventory_complete(snapshot_alias: &str) -> String {
     format!("{snapshot_alias}.execution_inventory_status = 'complete'")
 }

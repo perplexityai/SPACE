@@ -55,6 +55,11 @@ impl NodeMetadataCache {
     }
 
     #[cfg(test)]
+    pub fn from_receiver(rx: watch::Receiver<Option<NodeMetadata>>) -> Self {
+        Self { rx }
+    }
+
+    #[cfg(test)]
     pub async fn wait_ready(&self) -> Result<(), NodeMetadataWatchClosedError> {
         let mut rx = self.rx.clone();
         rx.wait_for(Option::is_some)

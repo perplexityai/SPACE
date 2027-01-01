@@ -124,6 +124,109 @@ async fn node_ctl_lazy_allows_concurrent_requests() {
     stop_node_ctl_server(server).await;
 }
 
+/// A node-ctl built before the volume report answers UNIMPLEMENTED. The client
+/// returns that status, and any other the server sends, to the caller.
+#[tokio::test]
+async fn node_ctl_error_statuses_reach_the_caller() {
+    let report = || Request::new(proto::ReportVolumeCapabilityRequest::default());
+
+    // A server without the NodeCtl service, as an older one is without the RPC.
+    let (_older_dir, older_socket) = test_socket_path();
+    let (_health, health_service) = tonic_health::server::health_reporter();
+    let listener = tokio::net::UnixListener::bind(&older_socket).unwrap();
+    let older = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(health_service)
+            .serve_with_incoming(UnixListenerStream::new(listener)),
+    );
+    let mut client = node_ctl_test_client(older_socket, Arc::new(AtomicUsize::new(0)));
+
+    let status = client.report_volume_capability(report()).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+
+    let status = client
+        .mark_facet_dirty(Request::new(proto::MarkFacetDirtyRequest::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    older.abort();
+
+    let (_refusing_dir, refusing_socket) = test_socket_path();
+    let listener = tokio::net::UnixListener::bind(&refusing_socket).unwrap();
+    let refusing = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(proto::node_ctl_server::NodeCtlServer::with_interceptor(
+                TestNodeCtl::block_mark_facet_dirty(Arc::default()),
+                |_: Request<()>| Err(Status::internal("refused")),
+            ))
+            .serve_with_incoming(UnixListenerStream::new(listener)),
+    );
+    let mut client = node_ctl_test_client(refusing_socket, Arc::new(AtomicUsize::new(0)));
+
+    let status = client.report_volume_capability(report()).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Internal);
+    refusing.abort();
+}
+
+/// The volume report alone tells the transport that UNIMPLEMENTED is expected,
+/// as a node-ctl built before that RPC answers it.
+#[tokio::test]
+async fn only_the_volume_report_expects_unimplemented() {
+    let (_temp_dir, socket_path) = test_socket_path();
+    let blocked_call = Arc::new(BlockedCall::default());
+    blocked_call.release.notify_one();
+    let server = spawn_node_ctl_server(
+        &socket_path,
+        TestNodeCtl::block_mark_facet_dirty(blocked_call),
+    )
+    .await;
+    let mut client = node_ctl_test_client(socket_path, Arc::default());
+
+    client
+        .report_volume_capability(proto::ReportVolumeCapabilityRequest::default())
+        .await
+        .unwrap();
+    client
+        .get_reconciliation_status(proto::GetReconciliationStatusRequest::default())
+        .await
+        .unwrap();
+    client
+        .get_controller_state(proto::GetControllerStateRequest::default())
+        .await
+        .unwrap();
+    client
+        .refresh_facet_state(proto::RefreshFacetStateRequest::default())
+        .await
+        .unwrap();
+    client
+        .trigger_state_reconciliation(proto::TriggerStateReconciliationRequest::default())
+        .await
+        .unwrap();
+    client
+        .mark_facet_dirty(proto::MarkFacetDirtyRequest::default())
+        .await
+        .unwrap();
+    client
+        .set_facet_sync_disabled(proto::SetFacetSyncDisabledRequest::default())
+        .await
+        .unwrap();
+
+    let unimplemented = ExpectedGrpcStatus::new(tonic::Code::Unimplemented);
+    assert_eq!(
+        *client.sent_expected.lock().unwrap(),
+        [
+            ("report_volume_capability", Some(unimplemented)),
+            ("get_reconciliation_status", None),
+            ("get_controller_state", None),
+            ("refresh_facet_state", None),
+            ("trigger_state_reconciliation", None),
+            ("mark_facet_dirty", None),
+            ("set_facet_sync_disabled", None),
+        ]
+    );
+    stop_node_ctl_server(server).await;
+}
+
 async fn spawn_node_ctl_server<T>(socket_path: &Path, service: T) -> tokio::task::JoinHandle<()>
 where
     T: proto::node_ctl_server::NodeCtl,
@@ -235,6 +338,13 @@ impl proto::node_ctl_server::NodeCtl for TestNodeCtl {
         _request: Request<proto::RefreshFacetStateRequest>,
     ) -> Result<Response<proto::RefreshFacetStateResponse>, Status> {
         Ok(Response::new(proto::RefreshFacetStateResponse::default()))
+    }
+
+    async fn report_volume_capability(
+        &self,
+        _request: Request<proto::ReportVolumeCapabilityRequest>,
+    ) -> Result<Response<proto::ReportVolumeCapabilityResponse>, Status> {
+        Ok(Response::new(proto::ReportVolumeCapabilityResponse {}))
     }
 
     async fn trigger_state_reconciliation(

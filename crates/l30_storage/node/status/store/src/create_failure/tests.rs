@@ -144,3 +144,39 @@ async fn an_existing_snapshot_keeps_what_the_failure_does_not_say() -> TestResul
     }
     Ok(())
 }
+
+/// A known limit: the mark of a failed create renews a stale snapshot without
+/// its `node_ctl` document, so an S3 volume ability that had gone stale counts
+/// as fresh again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_create_failure_makes_a_stale_volume_ability_fresh_again() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    published(&db.pool, node_id).await?;
+    sqlx::query(sql!(
+        "UPDATE node_status_snapshots
+         SET node_ctl = '{\"serves_s3_volumes\": true}'::JSONB, stale_after = NOW()
+         WHERE node_id = $1"
+    ))
+    .bind(node_id)
+    .execute(&db.pool)
+    .await?;
+    let statement = sql!(format!(
+        "SELECT {} FROM node_status_snapshots nss WHERE nss.node_id = $1",
+        crate::serves_s3_volumes_on_fresh_snapshot("nss")
+    ));
+    let serves = || {
+        sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(statement.as_str()))
+            .bind(node_id)
+            .fetch_one(&db.pool)
+    };
+    assert!(!serves().await?);
+
+    record_create_failure(&db.pool, node_id, true, "refused", 10, "ready").await?;
+
+    assert!(serves().await?);
+    Ok(())
+}

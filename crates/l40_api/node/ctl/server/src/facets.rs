@@ -3,6 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use crate::volume_ability_report::OutboundNodeStatus;
 use pplx_space_accounts::SandboxOwner;
 use pplx_space_net_common::proto::{
     NetworkPolicyApplyDecision, NetworkPolicySource, NetworkPolicyV1 as ProtoNetworkPolicyV1,
@@ -12,7 +13,7 @@ use pplx_space_node_api_client::proto::{
     GetNodeNetworkPolicyStateResponse, GetNodeSandboxDesiredStateRequest,
     GetNodeTemplateBaseSnapshotPolicyStateRequest, GetNodeTemplateDesiredStateRequest, NodeRole,
     PendingLocalBackupReport, PublishNodeStateRequest, PublishSandboxPortExposureStatesRequest,
-    PublishedNodeStatus, PublishedSandboxState, PublishedTemplateState, SandboxNetworkPolicyState,
+    PublishedSandboxState, PublishedTemplateState, SandboxNetworkPolicyState,
     SandboxPortApplyStateKind, SandboxPortDesiredStateKind, SandboxPortExposureApplyState,
     SandboxPortExposureDesiredState, SandboxPortProtocol,
 };
@@ -185,20 +186,21 @@ pub(crate) struct InboundPass<'a> {
     pub(crate) sandbox_listing: &'a InboundSandboxListing,
 }
 
-struct NodeStatePublish {
-    sandbox_inventory_complete: bool,
-    sandboxes: Vec<PublishedSandboxState>,
-    template_inventory_complete: bool,
-    templates: Vec<PublishedTemplateState>,
-    sandboxes_seen: u64,
-    templates_seen: u64,
-    node_status: Option<PublishedNodeStatus>,
-    execution_observation: Option<execution_inventory::CollectedExecutionInventory>,
-    auto_lifecycle_delete_completions: Vec<AutoLifecycleDeleteCompletion>,
+#[derive(Default)]
+pub(crate) struct NodeStatePublish {
+    pub(crate) sandbox_inventory_complete: bool,
+    pub(crate) sandboxes: Vec<PublishedSandboxState>,
+    pub(crate) template_inventory_complete: bool,
+    pub(crate) templates: Vec<PublishedTemplateState>,
+    pub(crate) sandboxes_seen: u64,
+    pub(crate) templates_seen: u64,
+    pub(crate) node_status: Option<OutboundNodeStatus>,
+    pub(crate) execution_observation: Option<execution_inventory::CollectedExecutionInventory>,
+    pub(crate) auto_lifecycle_delete_completions: Vec<AutoLifecycleDeleteCompletion>,
     /// `None` is "this publish carries no report", which is what a delta
     /// publish and a failed enumeration both produce. It is not "nothing is
     /// pending" — `Some` with an empty list is.
-    pending_local_backups: Option<PendingLocalBackupReport>,
+    pub(crate) pending_local_backups: Option<PendingLocalBackupReport>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -434,7 +436,7 @@ impl FacetKind {
         node_id: &str,
         node_role: Option<NodeRole>,
         scope: FacetScope,
-        node_status: Option<PublishedNodeStatus>,
+        node_status: Option<OutboundNodeStatus>,
     ) -> Result<ReconcileStats, OutboundError> {
         match self {
             Self::NetworkPolicy => {
@@ -501,6 +503,33 @@ fn record_element_error(errors: &mut BTreeMap<String, String>, element: &str, er
         .or_insert_with(|| error.to_string());
 }
 
+pub(crate) fn publish_node_state_request(
+    node_id: &str,
+    node_role: Option<NodeRole>,
+    state: NodeStatePublish,
+) -> PublishNodeStateRequest {
+    let (execution_inventory, execution_observation) = match state.execution_observation {
+        Some(observation) => {
+            let (legacy, report) = observation.into_publication();
+            (legacy, Some(report))
+        }
+        None => (None, None),
+    };
+    PublishNodeStateRequest {
+        node_id: node_id.to_string(),
+        sandbox_inventory_complete: state.sandbox_inventory_complete,
+        sandboxes: state.sandboxes,
+        template_inventory_complete: state.template_inventory_complete,
+        templates: state.templates,
+        role: proto_node_role(node_role),
+        node_status: state.node_status.map(OutboundNodeStatus::at_send),
+        execution_inventory,
+        execution_observation,
+        auto_lifecycle_delete_completions: state.auto_lifecycle_delete_completions,
+        pending_local_backups: state.pending_local_backups,
+    }
+}
+
 async fn publish_node_state(
     node_id: &str,
     node_role: Option<NodeRole>,
@@ -523,30 +552,11 @@ async fn publish_node_state(
 
     let templates_seen = state.templates_seen;
     let sandboxes_seen = state.sandboxes_seen;
-    let (execution_inventory, execution_observation) = match state.execution_observation {
-        Some(observation) => {
-            let (legacy, report) = observation.into_publication();
-            (legacy, Some(report))
-        }
-        None => (None, None),
-    };
     let mut client = connect_cluster_api()
         .await
         .map_err(|error| error.to_string())?;
     let response = client
-        .publish_node_state(PublishNodeStateRequest {
-            node_id: node_id.to_string(),
-            sandbox_inventory_complete: state.sandbox_inventory_complete,
-            sandboxes: state.sandboxes,
-            template_inventory_complete: state.template_inventory_complete,
-            templates: state.templates,
-            role: proto_node_role(node_role),
-            node_status: state.node_status,
-            execution_inventory,
-            execution_observation,
-            auto_lifecycle_delete_completions: state.auto_lifecycle_delete_completions,
-            pending_local_backups: state.pending_local_backups,
-        })
+        .publish_node_state(publish_node_state_request(node_id, node_role, state))
         .await
         .map_err(|status| OutboundError::from_publish_status(&status))?
         .into_inner();

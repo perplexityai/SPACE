@@ -1,6 +1,11 @@
 use super::*;
 use crate::proto::{CleanupTargetBatch, ScanCleanupTargetsRequest};
 
+/// Whether sandbox-manager holds its part of serving an S3-backed volume. Set
+/// it only in a build whose sandbox-manager can create, stop, resume and delete
+/// a sandbox that has such a volume, keeping the volume's data through each.
+const SERVES_S3_VOLUMES: bool = false;
+
 #[tonic::async_trait]
 impl SandboxManager for SandboxManagerService {
     async fn guest_update_status(
@@ -35,6 +40,20 @@ impl SandboxManager for SandboxManagerService {
                 environment_selection: true,
             },
         ))
+    }
+
+    async fn get_volume_capabilities(
+        &self,
+        request: Request<crate::proto::GetVolumeCapabilitiesRequest>,
+    ) -> Result<Response<crate::proto::GetVolumeCapabilitiesResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "GetVolumeCapabilities",
+            ALLOW_SANDBOX_VOLUME_CAPABILITIES,
+        )?;
+        Ok(Response::new(crate::proto::GetVolumeCapabilitiesResponse {
+            serves_s3_volumes: SERVES_S3_VOLUMES,
+        }))
     }
 
     type SpacedListStream = BoxedStatusStream<SpacedFileInfo>;

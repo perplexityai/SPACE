@@ -225,13 +225,14 @@ fn scheduling_status_label(status: i32) -> &'static str {
 
 /// The `node_status_snapshots.node_ctl` document. A field a publication
 /// leaves out is written as `null`, so a publication from a node that no
-/// longer reports one clears it. `reads_twin_metadata` is read by
-/// `pplx_space_node_status_store::reads_twin_metadata`.
+/// longer reports one clears it. `reads_twin_metadata` and `serves_s3_volumes`
+/// are read by the `pplx_space_node_status_store` predicates of those names.
 fn node_ctl_status_json(status: NodeCtlStatus) -> serde_json::Value {
     serde_json::json!({
         "reachable": status.reachable,
         "error": status.error,
         "reads_twin_metadata": status.reads_twin_metadata,
+        "serves_s3_volumes": status.serves_s3_volumes,
         "reconciliations": status
             .reconciliations
             .into_iter()

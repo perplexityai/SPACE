@@ -19,6 +19,7 @@ mod run;
 mod template_lookup;
 pub mod transfer;
 pub mod uds_per_sandbox_limiter;
+mod volume_ability;
 pub mod worker;
 
 // `auth` (generic gRPC bearer plumbing) now lives in `pplx-space-rpc-auth`.

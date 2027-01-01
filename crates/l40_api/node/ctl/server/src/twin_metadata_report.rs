@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use pplx_space_template_mgr_client::TemplateManagerGrpcClient;
 use pplx_space_template_mgr_client::proto::{GetCapabilitiesRequest, GetCapabilitiesResponse};
 use tonic::Status;
 
@@ -14,8 +15,7 @@ const CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(5);
 /// This node's template-manager's answer, as `reads_twin_metadata`. `None`
 /// when it can't be read now; a template-manager that predates the RPC
 /// answers that it doesn't.
-pub(crate) async fn read() -> Option<bool> {
-    let mut client = pplx_space_template_mgr_client::lazy();
+pub(crate) async fn read(mut client: TemplateManagerGrpcClient) -> Option<bool> {
     match tokio::time::timeout(
         CAPABILITIES_TIMEOUT,
         client.get_capabilities(GetCapabilitiesRequest {}),
