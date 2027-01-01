@@ -60,3 +60,49 @@ fn a_listed_sandbox_state_no_longer_finds_keeps_its_cleanup() {
     assert_eq!(info.lifecycle, Some(SandboxLifecycleState::Stopping as i32));
     assert_eq!(info.cleanup, Some(cleanup));
 }
+
+#[test]
+fn health_names_the_recorded_route_pod_uid_only_when_set() {
+    assert_eq!(
+        pod_uid_line(Some("7d4c1f2e-0b8a-4f39-9a51-3c2e8d6b9f10")).as_deref(),
+        Some("Pod UID: 7d4c1f2e-0b8a-4f39-9a51-3c2e8d6b9f10")
+    );
+    assert_eq!(pod_uid_line(Some("")), None);
+    assert_eq!(pod_uid_line(None), None);
+}
+
+#[tokio::test]
+async fn health_is_read_again_once_when_the_route_pod_uid_changed() {
+    // The UID before the first health read, the UID after each health read,
+    // then the health read shown and the UID named with it.
+    let cases = [
+        (Some("a"), vec![Some("a")], 1, Some("a")),
+        (Some("a"), vec![Some("b"), Some("b")], 2, Some("b")),
+        (Some("a"), vec![Some("b"), Some("c")], 2, None),
+        (None, vec![None], 1, None),
+        (None, vec![Some("a"), Some("a")], 2, Some("a")),
+        (Some("a"), vec![None, None], 2, None),
+    ];
+    for (before, after, expected_read, expected_uid) in cases {
+        let mut reads = 0;
+        let mut uids = after.iter();
+        let (health, pod_uid) = health_with_pod_uid(
+            before.map(str::to_owned),
+            async || {
+                reads += 1;
+                reads
+            },
+            async || {
+                uids.next()
+                    .expect("the UID is read once per health read")
+                    .map(str::to_owned)
+            },
+        )
+        .await;
+        assert_eq!(
+            (health, pod_uid.as_deref(), uids.len()),
+            (expected_read, expected_uid, 0),
+            "{before:?} then {after:?}"
+        );
+    }
+}

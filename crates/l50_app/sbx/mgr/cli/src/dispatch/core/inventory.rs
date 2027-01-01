@@ -14,19 +14,43 @@ pub(super) async fn handle(command: Commands, client: &mut SandboxClient) {
 
 async fn handle_health(client: &mut SandboxClient, sandbox_id: SandboxSelector) {
     let sandbox = resolve_sandbox_state(client, &sandbox_id).await;
-    let response = client
-        .get_sandbox_health(GetSandboxHealthRequest {
-            sandbox_id: sandbox.sandbox_id,
-        })
-        .await
-        .unwrap_or_else(|error| exit_error(error))
-        .into_inner();
+    let sandbox_id = sandbox.sandbox_id;
+    let mut state_client = client.clone();
+    let (response, pod_uid) = health_with_pod_uid(
+        sandbox.pod_uid,
+        async || {
+            client
+                .get_sandbox_health(GetSandboxHealthRequest {
+                    sandbox_id: sandbox_id.clone(),
+                })
+                .await
+                .unwrap_or_else(|error| exit_error(error))
+                .into_inner()
+        },
+        async || {
+            state_client
+                .state(StateRequest {
+                    sandbox_ids: vec![sandbox_id.clone()],
+                })
+                .await
+                .unwrap_or_else(|error| exit_error(error))
+                .into_inner()
+                .sandboxes
+                .into_iter()
+                .next()
+                .and_then(|sandbox| sandbox.pod_uid)
+        },
+    )
+    .await;
     let status = pplx_space_sbx_mgr_client::proto::SandboxHealthStatus::try_from(response.status)
         .unwrap_or(pplx_space_sbx_mgr_client::proto::SandboxHealthStatus::Unspecified);
     println!("Sandbox: {}", response.sandbox_id);
     println!("Health:  {}", status.as_str_name());
     if let Some(evaluated_at) = response.evaluated_at.as_ref() {
         println!("Updated: {}", format_relative_timestamp(evaluated_at));
+    }
+    if let Some(line) = pod_uid_line(pod_uid.as_deref()) {
+        println!("{line}");
     }
     println!();
 
@@ -56,6 +80,33 @@ async fn handle_health(client: &mut SandboxClient, sandbox_id: SandboxSelector) 
         }
     }
     println!("{table}");
+}
+
+/// Reads the sandbox's health with the route Pod UID recorded both before
+/// and after that read. When the UID changed in between, both are read once
+/// more; when it changed again, no UID is returned.
+async fn health_with_pod_uid<H>(
+    mut before: Option<String>,
+    mut read_health: impl AsyncFnMut() -> H,
+    mut read_pod_uid: impl AsyncFnMut() -> Option<String>,
+) -> (H, Option<String>) {
+    let mut health = read_health().await;
+    let mut after = read_pod_uid().await;
+    if after != before {
+        before = after;
+        health = read_health().await;
+        after = read_pod_uid().await;
+    }
+    let pod_uid = if after == before { after } else { None };
+    (health, pod_uid)
+}
+
+/// The header line naming the Kubernetes Pod UID Sandbox Manager records
+/// for the sandbox's route, when it records one.
+fn pod_uid_line(pod_uid: Option<&str>) -> Option<String> {
+    pod_uid
+        .filter(|uid| !uid.is_empty())
+        .map(|uid| format!("Pod UID: {uid}"))
 }
 
 /// A listed sandbox that State no longer finds, shown from what List said,
