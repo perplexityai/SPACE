@@ -398,6 +398,9 @@ pub(super) struct CrossNodeRestoreRequest<'a> {
     pub(super) restore_artifact_as_new: Option<&'a RestoreArtifactAsNewContext>,
     pub(super) target: CrossNodeRestoreTarget,
     pub(super) staging_admission: CrossNodeRestoreStagingAdmission,
+    /// The network policy a Start expects. When the new row doesn't match
+    /// it, the policy is asked for while the large files download.
+    pub(super) expected_policy_ref: Option<&'a pplx_space_net_common::EffectiveNetworkPolicyRef>,
 }
 
 #[derive(Clone, Copy)]
@@ -1272,6 +1275,7 @@ impl SandboxManagerService {
             staging_admission: CrossNodeRestoreStagingAdmission::WaitAtMost(
                 ORPHAN_STAGING_ADMISSION_WAIT,
             ),
+            expected_policy_ref: None,
         });
         drive_under_quarantine_recovery_claim(
             restore,
@@ -1486,6 +1490,7 @@ impl SandboxManagerService {
             restore_artifact_as_new,
             target,
             staging_admission,
+            expected_policy_ref,
         } = request;
         let sandbox_id =
             SandboxId::from_str(sandbox_id).map_err(|source| RestoreError::InvalidSandboxId {
@@ -2073,10 +2078,13 @@ impl SandboxManagerService {
                 .ok_or_else(|| {
                     RestoreError::Other("restore execution identity is missing".into())
                 })?;
-        let owner = self
+        let restoring = self
             .lookup_sandbox(&canonical_id)
-            .map_err(|error| RestoreError::Other(error.to_string()))?
-            .user;
+            .map_err(|error| RestoreError::Other(error.to_string()))?;
+        let owner = restoring.user.clone();
+        if let Some(reference) = expected_policy_ref {
+            self.request_expected_policy(restoring, reference.clone());
+        }
         let phase2_result = restore_pull_rootfs(
             &staged,
             &owner,

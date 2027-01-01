@@ -2211,6 +2211,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
                 restore_artifact_as_new: None,
                 target: CrossNodeRestoreTarget::SuspendedCheckpoint,
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+                expected_policy_ref: None,
             })
             .await,
     );
@@ -2237,6 +2238,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
                 restore_artifact_as_new: None,
                 target: CrossNodeRestoreTarget::SuspendedCheckpoint,
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+                expected_policy_ref: None,
             })
             .await,
     );
@@ -2378,6 +2380,7 @@ async fn cross_node_restore_declines_an_existing_row_that_is_not_an_interrupted_
                 restore_artifact_as_new: None,
                 target: CrossNodeRestoreTarget::SuspendedCheckpoint,
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+                expected_policy_ref: None,
             })
             .await;
 
@@ -2418,6 +2421,7 @@ async fn foreground_cross_node_restore_refuses_while_staging_is_held() {
             restore_artifact_as_new: None,
             target: CrossNodeRestoreTarget::SuspendedCheckpoint,
             staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+            expected_policy_ref: None,
         }),
     )
     .await
@@ -3000,11 +3004,13 @@ impl WholeRestore {
                 restore_artifact_as_new: None,
                 target: CrossNodeRestoreTarget::SuspendedCheckpoint,
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+                expected_policy_ref: None,
             });
         let transfer = ScopedReceive {
             canonical: self.service.cache_root().join(&self.sandbox_id),
             download: self.scratch.path().join("download"),
             scopes: self.scopes.clone(),
+            downloading: None,
         };
         SCOPED_RECEIVE.scope(transfer, Box::pin(restore)).await
     }
@@ -3167,6 +3173,7 @@ async fn rowless_restore_keeps_a_superseded_scope_it_cannot_retire() {
                 restore_artifact_as_new: None,
                 target: CrossNodeRestoreTarget::SuspendedCheckpoint,
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+                expected_policy_ref: None,
             })
             .await,
     );

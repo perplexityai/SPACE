@@ -20,7 +20,7 @@ use tokio_util::task::TaskTracker;
 
 const TEMPLATE: &str = "seed";
 
-fn policy(allowed: &str) -> NetworkPolicyV1 {
+pub(super) fn policy(allowed: &str) -> NetworkPolicyV1 {
     serde_json::from_value(serde_json::json!({
         "version": "v1",
         "egress": {"default_action": "deny", "allow": [{"domain": allowed}]}
@@ -112,11 +112,21 @@ async fn seed_template_default(
     policy: &NetworkPolicyV1,
     generation: u64,
 ) {
+    seed_template_default_of(service, TEMPLATE, policy, generation).await;
+}
+
+/// `template`'s default, as [`seed_template_default`].
+pub(super) async fn seed_template_default_of(
+    service: &SandboxManagerService,
+    template: &str,
+    policy: &NetworkPolicyV1,
+    generation: u64,
+) {
     let default =
         EffectiveNetworkPolicy::new(policy.clone(), generation, PolicyAuthority::Cluster, true);
     service
         .template_network_policies
-        .get_or_fetch_with(TEMPLATE, move |_| async move { Ok(default) })
+        .get_or_fetch_with(template, move |_| async move { Ok(default) })
         .await
         .unwrap();
 }

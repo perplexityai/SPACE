@@ -649,6 +649,58 @@ pub(in crate::service) fn restore_node_manager(
         })
 }
 
+/// Answers for a restored VM's launch, resume and endpoint proof, as pid 4242
+/// with its spaced host as 4243.
+pub(in crate::service) fn restored_vm_launches(
+    node_manager: crate::node_manager_transport::fake::FakeNodeManager,
+) -> crate::node_manager_transport::fake::FakeNodeManager {
+    use pplx_space_node_mgr_client::proto as node;
+    node_manager
+        .unary("LaunchSandbox", |_: node::LaunchSandboxRequest| {
+            Ok(node::LaunchSandboxResponse {
+                pid: 4242,
+                ..Default::default()
+            })
+        })
+        .unary("Launch", |_: node::LaunchRequest| {
+            Ok(node::LaunchResponse {
+                pid: 4243,
+                ..Default::default()
+            })
+        })
+        .unary("ResumeSandbox", |_: node::ResumeSandboxRequest| {
+            Ok(node::ResumeSandboxResponse::default())
+        })
+        .unary(
+            "CaptureSandboxEndpointProof",
+            |req: node::CaptureSandboxEndpointProofRequest| {
+                Ok(node::SandboxEndpointProof {
+                    spaced_host: Some(node::ProcessEndpointIdentity {
+                        pid: 4243,
+                        ..Default::default()
+                    }),
+                    runtime_process: Some(node::ProcessEndpointIdentity {
+                        pid: 4242,
+                        ..Default::default()
+                    }),
+                    vsock: Some(node::VsockEndpointIdentity {
+                        path: pplx_space_node_runtime_core::control::guest_socket_path(
+                            pplx_space_execution_spec::RuntimeKind::Firecracker,
+                            &req.sandbox_id,
+                        )
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                        owner_uid: 10000,
+                        guest_cid: 3,
+                        ..Default::default()
+                    }),
+                    sandbox_id: req.sandbox_id,
+                })
+            },
+        )
+}
+
 /// The snapshot artifact's state and the second it was last touched.
 fn local_artifact_state_and_touch(
     service: &SandboxManagerService,

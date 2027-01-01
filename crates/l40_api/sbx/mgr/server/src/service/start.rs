@@ -1178,6 +1178,7 @@ impl SandboxManagerService {
                 restore_artifact_as_new: ctx.restore_artifact_as_new.as_ref(),
                 target: ctx.restore_target,
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+                expected_policy_ref: ctx.expected_policy_ref.as_ref(),
             })
             .await
         {
@@ -1505,6 +1506,8 @@ impl SandboxManagerService {
                 staging_admission: CrossNodeRestoreStagingAdmission::WaitAtMost(
                     std::time::Duration::ZERO,
                 ),
+                // The row already passed the policy check.
+                expected_policy_ref: None,
             }),
         )
         .await
