@@ -1423,17 +1423,18 @@ impl SubstrateAdapter for Substrate {
         &self,
         tx: &mut pplx_space_postgres_pool::Tx<'_>,
         template_release_id: Uuid,
+        egress_forward_rules: bool,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
         match &self.inner {
             Inner::Direct(substrate) => {
                 substrate
-                    .claim_admission_pool_slot(tx, template_release_id)
+                    .claim_admission_pool_slot(tx, template_release_id, egress_forward_rules)
                     .await
             }
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(substrate) => {
                 substrate
-                    .claim_admission_pool_slot(tx, template_release_id)
+                    .claim_admission_pool_slot(tx, template_release_id, egress_forward_rules)
                     .await
             }
         }

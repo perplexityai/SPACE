@@ -980,8 +980,9 @@ impl SubstrateAdapter for KubernetesSubstrate {
         &self,
         tx: &mut pplx_space_postgres_pool::Tx<'_>,
         template_release_id: Uuid,
+        egress_forward_rules: bool,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
-        self.execute_claim_admission_pool_slot(tx, template_release_id)
+        self.execute_claim_admission_pool_slot(tx, template_release_id, egress_forward_rules)
             .await
     }
 

@@ -583,7 +583,7 @@ async fn postgres_claim_and_bind_pool_slot() -> TestResult {
     let request = pooled_claim_request(&actor, &env, &auto_lifecycle, &template_network_policy);
 
     let claim =
-        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false).await?;
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None).await?;
     assert_eq!(
         claim.pool_shape,
         Some(PooledExecutionPoolShape::new(4, 2048, Default::default()))
@@ -676,7 +676,7 @@ async fn postgres_claim_resolves_the_worker_sharing_a_builder_node_name() -> Tes
     let template_network_policy = NetworkPolicyV1::deny_all();
     let request = pooled_claim_request(&actor, &env, &auto_lifecycle, &template_network_policy);
 
-    let claim = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false)
+    let claim = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None)
         .await?
         .claim
         .expect("ready pool slot should be claimed");
@@ -779,7 +779,7 @@ async fn postgres_claim_requires_matching_disk_capacity_and_reports_it() -> Test
     }
 
     let stale =
-        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false).await?;
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None).await?;
     assert!(stale.claim.is_none());
     assert_eq!(
         stale.pool_shape,
@@ -804,7 +804,7 @@ async fn postgres_claim_requires_matching_disk_capacity_and_reports_it() -> Test
     .await?;
 
     let matched =
-        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false).await?;
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None).await?;
     assert_eq!(
         matched.claim.as_ref().and_then(|claim| claim.disk_mib),
         Some(32768)
@@ -847,7 +847,7 @@ async fn postgres_default_shape_hit_reports_claimed_ready_slot_shape() -> TestRe
     );
 
     let attempt =
-        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false).await?;
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None).await?;
 
     assert_eq!(
         attempt.pool_shape,
@@ -901,7 +901,7 @@ async fn postgres_default_shape_miss_reports_preferred_enabled_config() -> TestR
     );
 
     let attempt =
-        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false).await?;
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None).await?;
 
     assert!(attempt.claim.is_none());
     assert_eq!(
@@ -938,7 +938,8 @@ async fn postgres_explicit_shape_hit_and_miss_stay_exact() -> TestResult {
         Some(explicit_shape),
     );
 
-    let hit = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false).await?;
+    let hit =
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None).await?;
     assert_eq!(hit.pool_shape, Some(explicit_shape));
     assert_eq!(
         hit.claim
@@ -947,7 +948,8 @@ async fn postgres_explicit_shape_hit_and_miss_stay_exact() -> TestResult {
         explicit_sandbox_id
     );
 
-    let miss = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false).await?;
+    let miss =
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None).await?;
     assert!(miss.claim.is_none());
     assert_eq!(miss.pool_shape, Some(explicit_shape));
     let (other_shape_state, _) = reserved_slot_state(&db.pool, slot.sandbox_id)
@@ -966,7 +968,7 @@ async fn postgres_release_claimed_pool_slot_restores_ready_slot() -> TestResult 
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let template_network_policy = NetworkPolicyV1::deny_all();
     let request = pooled_claim_request(&actor, &env, &auto_lifecycle, &template_network_policy);
-    let claim = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false)
+    let claim = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None)
         .await?
         .claim
         .expect("ready pool slot should be claimed");
@@ -988,10 +990,11 @@ async fn postgres_release_claimed_pool_slot_restores_ready_slot() -> TestResult 
     assert_eq!(claim_id, None);
     assert_eq!(claimed_at, None);
 
-    let reclaimed = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false)
-        .await?
-        .claim
-        .expect("released pool slot should be claimable again");
+    let reclaimed =
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None)
+            .await?
+            .claim
+            .expect("released pool slot should be claimable again");
     assert_eq!(reclaimed.sandbox_id, claim.sandbox_id);
     assert_ne!(reclaimed.claim_id, claim.claim_id);
     Ok(())
@@ -1006,7 +1009,7 @@ async fn postgres_invalidate_claimed_pool_slot_keeps_slot_unclaimable() -> TestR
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let template_network_policy = NetworkPolicyV1::deny_all();
     let request = pooled_claim_request(&actor, &env, &auto_lifecycle, &template_network_policy);
-    let claim = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false)
+    let claim = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None)
         .await?
         .claim
         .expect("ready pool slot should be claimed");
@@ -1029,7 +1032,7 @@ async fn postgres_invalidate_claimed_pool_slot_keeps_slot_unclaimable() -> TestR
     assert!(claimed_at.is_some());
 
     let reclaimed =
-        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false).await?;
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None).await?;
     assert!(reclaimed.claim.is_none());
     assert_eq!(
         reclaimed.pool_shape,
@@ -1946,7 +1949,8 @@ async fn a_pool_claim_takes_the_twins_slots_only_where_creates_boot_it() -> Test
 
     // Creates resolve to the twin, which has no slots, so the claim misses
     // and leaves the original's slot ready.
-    let miss = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", true).await?;
+    let miss =
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", true, None).await?;
     assert!(miss.claim.is_none(), "the twin has no ready slot");
 
     // Once the twin has a ready slot, the claim takes it.
@@ -1961,14 +1965,15 @@ async fn a_pool_claim_takes_the_twins_slots_only_where_creates_boot_it() -> Test
         ("space-sbx-pooled-twin", "10.90.0.12"),
     )
     .await?;
-    let twin_hit = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", true)
-        .await?
-        .claim
-        .expect("the twin's ready slot is claimed");
+    let twin_hit =
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", true, None)
+            .await?
+            .claim
+            .expect("the twin's ready slot is claimed");
     assert_eq!(twin_hit.sandbox_id, twin_sandbox_id);
 
     // Where creates don't boot the twin, they claim the tagged release's slot.
-    let hit = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false)
+    let hit = claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None)
         .await?
         .claim
         .expect("the original's ready slot is claimed");
@@ -2313,7 +2318,7 @@ async fn postgres_admitted_claim_for_a_different_slot_is_invalidated() -> TestRe
         Some(("claimed".to_string(), None))
     );
     let reclaimed =
-        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false).await?;
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None).await?;
     assert!(
         reclaimed.claim.is_none(),
         "an invalidated slot is never handed out"
@@ -2349,7 +2354,7 @@ async fn postgres_admitted_claim_fences_a_slot_returned_to_ready() -> TestResult
         Some(("claimed".to_string(), None))
     );
     let reclaimed =
-        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false).await?;
+        claim_pooled_execution(&Db::from(db.pool.clone()), &request, "space", false, None).await?;
     assert!(reclaimed.claim.is_none());
     Ok(())
 }
@@ -2433,7 +2438,7 @@ async fn claim_ready_pool_slot(
     let template_network_policy = NetworkPolicyV1::deny_all();
     let request = pooled_claim_request(&actor, &env, &auto_lifecycle, &template_network_policy);
     Ok(
-        claim_pooled_execution(&Db::from(pool.clone()), &request, "space", false)
+        claim_pooled_execution(&Db::from(pool.clone()), &request, "space", false, None)
             .await?
             .claim
             .expect("ready pool slot should be claimed"),

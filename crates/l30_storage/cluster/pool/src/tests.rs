@@ -1888,6 +1888,106 @@ async fn store_claims_oldest_ready_slot_once() -> TestResult {
     Ok(())
 }
 
+/// A claim limited to a node set takes the oldest ready slot on those nodes,
+/// passing over an older slot on another node and leaving it ready for an
+/// unrestricted claim; an empty set claims nothing. Both claim queries
+/// follow the same rule.
+#[tokio::test(flavor = "current_thread")]
+async fn store_claims_limited_to_nodes_pass_over_slots_elsewhere() -> TestResult {
+    let fixture = postgres_fixture().await?;
+    let template = TemplateName::parse("seed")?;
+    let (release_id, config_id, content_hash) = seed_pool_config(&fixture.pool, 0x73).await?;
+    let (vcpu, memory) = default_shape()?;
+    let labeled = vec!["worker-labeled".to_string()];
+
+    for exact_shape in [true, false] {
+        sqlx::query("DELETE FROM kubernetes_pool_slots")
+            .execute(&fixture.pool)
+            .await?;
+        let mut slots = Vec::new();
+        for (pod_name, node, age) in [
+            ("space-sbx-older-g1", "worker-unlabeled", "2 seconds"),
+            ("space-sbx-newer-g1", "worker-labeled", "1 second"),
+        ] {
+            let slot = fixture
+                .store
+                .insert_warming_slot(new_slot(
+                    config_id,
+                    release_id,
+                    &template,
+                    content_hash,
+                    vcpu,
+                    memory,
+                    pod_name,
+                ))
+                .await?;
+            sqlx::query(
+                "UPDATE kubernetes_pool_slots
+                 SET state = 'ready',
+                     ready_at = NOW() - $3::interval,
+                     pod_uid = 'pod-uid',
+                     pod_ip = '10.90.0.7',
+                     k8s_node_name = $2
+                 WHERE id = $1",
+            )
+            .bind(slot.id)
+            .bind(node)
+            .bind(age)
+            .execute(&fixture.pool)
+            .await?;
+            slots.push(slot);
+        }
+        let (older, newer) = (&slots[0], &slots[1]);
+
+        let claim = |nodes: Option<Vec<String>>| {
+            let pool = fixture.pool.clone();
+            async move {
+                let mut tx = pool.begin().await?;
+                let claimed = if exact_shape {
+                    WarmPoolStore::claim_ready_slot_on_nodes(
+                        &mut *tx,
+                        release_id,
+                        vcpu,
+                        memory,
+                        "space",
+                        Uuid::now_v7(),
+                        false,
+                        nodes.as_deref(),
+                    )
+                    .await?
+                } else {
+                    WarmPoolStore::claim_ready_slot_for_release_on_nodes(
+                        &mut *tx,
+                        release_id,
+                        "space",
+                        Uuid::now_v7(),
+                        false,
+                        nodes.as_deref(),
+                    )
+                    .await?
+                };
+                tx.commit().await?;
+                TestResult::Ok(claimed.map(|slot| slot.id))
+            }
+        };
+
+        assert_eq!(claim(Some(Vec::new())).await?, None, "exact={exact_shape}");
+        assert_eq!(
+            claim(Some(labeled.clone())).await?,
+            Some(newer.id),
+            "exact={exact_shape}"
+        );
+        assert_eq!(
+            claim(Some(labeled.clone())).await?,
+            None,
+            "exact={exact_shape}"
+        );
+        assert_eq!(claim(None).await?, Some(older.id), "exact={exact_shape}");
+    }
+
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn store_claims_exclude_oversized_disks_without_consuming_slots() -> TestResult {
     let fixture = postgres_fixture().await?;

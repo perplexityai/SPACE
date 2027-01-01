@@ -1590,6 +1590,37 @@ impl WarmPoolStore {
     where
         for<'a> &'a mut C: Executor<'a>,
     {
+        Self::claim_ready_slot_on_nodes(
+            tx,
+            template_release_id,
+            vcpu,
+            memory,
+            namespace,
+            claim_id,
+            encryptable,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::claim_ready_slot`], limited to slots on `nodes` when it is
+    /// `Some`: a slot with no node name, or on a node outside the list, is
+    /// passed over. `None` claims as `claim_ready_slot` does.
+    /// The caller must pass its open transaction.
+    #[allow(clippy::too_many_arguments, reason = "shape, owner and node set")]
+    pub async fn claim_ready_slot_on_nodes<C>(
+        tx: &mut C,
+        template_release_id: Uuid,
+        vcpu: VcpuCount,
+        memory: MemorySize,
+        namespace: &str,
+        claim_id: Uuid,
+        encryptable: bool,
+        nodes: Option<&[String]>,
+    ) -> Result<Option<ClaimedPoolSlot>>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
         let Some(slot) = sqlx::query_as::<_, ClaimedPoolSlotRow>(sql!(
             "SELECT s.id, s.reserved_sandbox_id, s.pod_name, s.pod_namespace, s.pod_uid,
                     host(s.pod_ip) AS pod_ip, s.k8s_node_name, s.vcpu, s.memory_mib, s.disk_mib,
@@ -1623,6 +1654,7 @@ impl WarmPoolStore {
                      JOIN nodes n ON n.id = nk.node_id
                     WHERE n.drain_engine IS NOT NULL
                )))
+               AND ($7::text[] IS NULL OR s.k8s_node_name = ANY($7::text[]))
              ORDER BY s.ready_at ASC
              FOR UPDATE OF s SKIP LOCKED
              LIMIT 1"
@@ -1633,6 +1665,7 @@ impl WarmPoolStore {
         .bind(namespace)
         .bind(encryptable)
         .bind(MAX_ROOTFS_MIB)
+        .bind(nodes)
         .fetch_optional((&mut *tx).into_sqlx())
         .await?
         else {
@@ -1656,6 +1689,31 @@ impl WarmPoolStore {
         namespace: &str,
         claim_id: Uuid,
         encryptable: bool,
+    ) -> Result<Option<ClaimedPoolSlot>>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        Self::claim_ready_slot_for_release_on_nodes(
+            tx,
+            template_release_id,
+            namespace,
+            claim_id,
+            encryptable,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::claim_ready_slot_for_release`], limited to slots on `nodes`
+    /// when it is `Some`, as [`Self::claim_ready_slot_on_nodes`].
+    /// The caller must pass its open transaction.
+    pub async fn claim_ready_slot_for_release_on_nodes<C>(
+        tx: &mut C,
+        template_release_id: Uuid,
+        namespace: &str,
+        claim_id: Uuid,
+        encryptable: bool,
+        nodes: Option<&[String]>,
     ) -> Result<Option<ClaimedPoolSlot>>
     where
         for<'a> &'a mut C: Executor<'a>,
@@ -1684,6 +1742,7 @@ impl WarmPoolStore {
                      JOIN nodes n ON n.id = nk.node_id
                     WHERE n.drain_engine IS NOT NULL
                )))
+               AND ($5::text[] IS NULL OR s.k8s_node_name = ANY($5::text[]))
              ORDER BY s.ready_at ASC
              FOR UPDATE OF s SKIP LOCKED
              LIMIT 1"
@@ -1692,6 +1751,7 @@ impl WarmPoolStore {
         .bind(namespace)
         .bind(encryptable)
         .bind(MAX_ROOTFS_MIB)
+        .bind(nodes)
         .fetch_optional((&mut *tx).into_sqlx())
         .await?
         else {

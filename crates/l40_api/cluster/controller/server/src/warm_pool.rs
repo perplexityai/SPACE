@@ -1217,27 +1217,30 @@ impl Reconciler {
         // Re-read the build's environment after annotations for NotReady eviction;
         // refill reads again immediately before creating pods so bindings reported
         // during observation/count I/O are never missed.
-        let eviction_environment = if node_group_placement.is_some()
-            && self.substrate.environment_placement().refuses()
-            && node_health.has_not_ready_eviction_candidates(&self.pod_config)
-        {
-            let read = self.pool_environment(config).await?;
-            if let Err(error) = &read
-                && !environment_read_warned
-            {
-                environment_read_warned = true;
-                tracing::warn!(
-                    pool_config_id = %config.id,
-                    template_release_id = %config.template_release_id,
-                    %error,
-                    "warm pool: the template build's environment could not be read; \
-                     skipping NotReady slot eviction for this config this tick"
-                );
-            }
-            Some(read)
-        } else {
-            None
-        };
+        let scoped_eviction_candidates = node_group_placement.is_some()
+            && node_health.has_not_ready_eviction_candidates(&self.pod_config);
+        let eviction_environment =
+            if scoped_eviction_candidates && self.substrate.environment_placement().refuses() {
+                let read = self.pool_environment(config).await?;
+                if let Err(error) = &read
+                    && !environment_read_warned
+                {
+                    environment_read_warned = true;
+                    tracing::warn!(
+                        pool_config_id = %config.id,
+                        template_release_id = %config.template_release_id,
+                        %error,
+                        "warm pool: the template build's environment could not be read; \
+                         skipping NotReady slot eviction for this config this tick"
+                    );
+                }
+                Some(read)
+            } else {
+                None
+            };
+        // A policy that could not be read evicts as one with forward rules.
+        let egress_forward_rules =
+            scoped_eviction_candidates && self.eviction_egress_forward_rules(config).await?;
         let allow_not_ready_eviction =
             node_group_placement.is_some() && !matches!(eviction_environment, Some(Err(_)));
         let eviction_required_env = eviction_environment
@@ -1250,6 +1253,7 @@ impl Reconciler {
             allow_not_ready_eviction,
             placement: placement_ref,
             required_environment: eviction_required_env.as_ref(),
+            egress_forward_rules,
         };
         // Evict unclaimed slots on cordoned/unhealthy workers before probing or refill.
         summary += self

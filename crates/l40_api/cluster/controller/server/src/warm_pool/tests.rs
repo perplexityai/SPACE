@@ -2427,7 +2427,7 @@ fn cached_cordoned_node_names_filters_reflector_state() {
     let cfg = pool_pod_config();
     let (pod_store, _) = reflector::store();
     let snap = NodeHealthSnapshot::capture(&node_store, &pod_store, &cfg);
-    let reason = |n| snap.eviction_reason(n, &cfg, false, None, None);
+    let reason = |n| snap.eviction_reason(n, &cfg, false, None, None, false);
     assert_eq!(
         reason("cordoned-worker"),
         Some(UnhealthyNodeReason::Cordoned)

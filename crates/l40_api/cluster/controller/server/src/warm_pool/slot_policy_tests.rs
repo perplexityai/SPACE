@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use kube::client::{Body as KubeBody, ClientBuilder};
+use kube::runtime::reflector;
+use kube::runtime::watcher::Event;
 use pplx_space_content_digest::{ContentHash, Digest};
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_net_common::{
@@ -24,15 +26,17 @@ use rstest::rstest;
 use tonic::codegen::http::{Method, Request, StatusCode};
 
 use super::node_health::NodeHealthSnapshot;
+use super::probe::{SbxManagerWarmSlotReadyProbe, WARM_SLOT_STARTED_PROBE_TIMEOUT};
+use super::readiness_tests::{NR, OK, cap, wnode_slots};
 use super::tests::{
-    TestResult, kubernetes_json_response, reconcile_test_reconciler, seed_pool_config,
-    seeded_pool_config,
+    TestResult, TestWorkerApi, kubernetes_json_response, pool_pod_config,
+    reconcile_test_reconciler, running_ready_pod, seed_pool_config, seeded_pool_config,
 };
 use super::*;
 
 const TEMPLATE: &str = "app-runtime";
 
-fn forward_rule_policy() -> NetworkPolicyV1 {
+pub(super) fn forward_rule_policy() -> NetworkPolicyV1 {
     let mut policy = NetworkPolicyV1::deny_all();
     policy.tls_interception = pplx_space_net_common::TlsInterception::On;
     policy.egress.allow = vec![
@@ -163,15 +167,22 @@ async fn refill(
     pool: &TemplatePool,
     writes: GuardedClusterPolicyWrites,
 ) -> TestResult<(ReconcileSummary, Vec<Pod>)> {
+    refill_with_nodes(postgres, pool, writes, &NodeHealthSnapshot::empty()).await
+}
+
+async fn refill_with_nodes(
+    postgres: &sqlx::PgPool,
+    pool: &TemplatePool,
+    writes: GuardedClusterPolicyWrites,
+    node_health: &NodeHealthSnapshot,
+) -> TestResult<(ReconcileSummary, Vec<Pod>)> {
     let (kube, creates) = pod_recording_kube();
     let reconciler = Reconciler {
         guarded_cluster_policy_writes: writes,
         ..reconcile_test_reconciler(kube, pool.store.clone(), postgres.clone())
     };
     let config = seeded_pool_config(&pool.store, pool.config_id).await;
-    let summary = reconciler
-        .reconcile_config(&config, &NodeHealthSnapshot::empty())
-        .await?;
+    let summary = reconciler.reconcile_config(&config, node_health).await?;
     let creates = creates.lock().unwrap().clone();
     Ok((summary, creates))
 }
@@ -290,5 +301,231 @@ async fn a_refill_builds_no_slot_for_a_policy_its_pod_cant_carry(
     assert!(creates.is_empty());
     let counts = pool.store.slot_counts(pool.config_id).await?;
     assert_eq!((counts.warming, counts.ready), (0, 0));
+    Ok(())
+}
+
+/// A worker that publishes the forward-rules label, with `services` as its
+/// node-services readiness and four network slots.
+fn labeled_worker(name: &str, services: Option<&str>) -> Node {
+    let mut worker = wnode_slots(name, false, true, services, Some("4"));
+    worker.metadata.labels.get_or_insert_default().insert(
+        pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL.into(),
+        pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL_VALUE.into(),
+    );
+    worker
+}
+
+/// Whether `pod` requires a node that publishes the forward-rules label.
+fn requires_forward_rules_label(pod: &Pod) -> bool {
+    pod.spec
+        .as_ref()
+        .and_then(|spec| spec.affinity.as_ref())
+        .and_then(|affinity| affinity.node_affinity.as_ref())
+        .and_then(|node| {
+            node.required_during_scheduling_ignored_during_execution
+                .as_ref()
+        })
+        .is_some_and(|required| {
+            required
+                .node_selector_terms
+                .iter()
+                .flat_map(|term| term.match_expressions.iter().flatten())
+                .any(|expr| expr.key == pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL)
+        })
+}
+
+/// A refill planned with a forward-rules flag that the template's policy no
+/// longer matches when the slot row is inserted (rules gained or lost between
+/// the two reads) builds nothing: no slot row and no Pod. The next refill
+/// plans with the current policy and builds the slot, requiring the label
+/// exactly when the policy has forward rules.
+#[rstest]
+#[case::rules_gained(forward_rule_policy(), false)]
+#[case::rules_lost(NetworkPolicyV1::deny_all(), true)]
+#[tokio::test]
+async fn a_refill_planned_before_a_forward_rules_change_builds_no_slot(
+    #[case] policy: NetworkPolicyV1,
+    #[case] admitted_forward_rules: bool,
+) -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = TemplatePool::new(&db.pool, &policy, 3, 0x69).await?;
+    let pod_config = pool_pod_config();
+    let node_health = cap([labeled_worker("w", OK)], &pod_config);
+    let (kube, creates) = pod_recording_kube();
+    let reconciler = Reconciler {
+        guarded_cluster_policy_writes: GuardedClusterPolicyWrites::Emit,
+        ..reconcile_test_reconciler(kube.clone(), pool.store.clone(), db.pool.clone())
+    };
+    let config = seeded_pool_config(&pool.store, pool.config_id).await;
+    let planned = DeferredConfigRefill {
+        counts_before_create: PoolSlotCounts::default(),
+        desired_creates: 1,
+        placement: None,
+        environment_read_warned: false,
+        override_now: None,
+    };
+    let pods: Api<Pod> = Api::namespaced(kube, "space");
+
+    let stale = reconciler
+        .execute_admitted_refill(
+            &config,
+            &planned,
+            None,
+            admitted_forward_rules,
+            1,
+            &node_health,
+            &pods,
+        )
+        .await?;
+
+    assert_eq!(stale.created_slots, 0);
+    assert!(creates.lock().unwrap().is_empty());
+    let counts = pool.store.slot_counts(pool.config_id).await?;
+    assert_eq!((counts.warming, counts.ready), (0, 0));
+
+    let next_health = cap([labeled_worker("w", OK)], &pod_config);
+    let (summary, next_creates) = refill_with_nodes(
+        &db.pool,
+        &pool,
+        GuardedClusterPolicyWrites::Emit,
+        &next_health,
+    )
+    .await?;
+    assert_eq!(summary.created_slots, 1);
+    let [pod] = next_creates.as_slice() else {
+        panic!("expected one pool pod create, got {}", next_creates.len());
+    };
+    assert_eq!(requires_forward_rules_label(pod), !admitted_forward_rules);
+    Ok(())
+}
+
+/// A refill for a template whose policy has egress forward rules counts only
+/// workers that publish the forward-rules label: with one unlabeled worker it
+/// builds no slot, and once that worker publishes the label it builds one.
+#[tokio::test]
+async fn a_forward_rules_refill_builds_slots_only_with_a_labeled_worker() -> TestResult {
+    for labeled in [false, true] {
+        let db = pg_test_db().await?;
+        let pool = TemplatePool::new(&db.pool, &forward_rule_policy(), 3, 0x68).await?;
+        let worker = if labeled {
+            labeled_worker("w", OK)
+        } else {
+            wnode_slots("w", false, true, OK, Some("4"))
+        };
+        let node_health = cap([worker], &pool_pod_config());
+
+        let (summary, creates) = refill_with_nodes(
+            &db.pool,
+            &pool,
+            GuardedClusterPolicyWrites::Emit,
+            &node_health,
+        )
+        .await?;
+
+        assert_eq!(
+            summary.created_slots,
+            usize::from(labeled),
+            "labeled {labeled}"
+        );
+        assert_eq!(creates.len(), usize::from(labeled), "labeled {labeled}");
+    }
+    Ok(())
+}
+
+/// A reconciler that sees `pod` and probes `worker`. Any Kubernetes request
+/// it makes fails.
+fn probing_reconciler(
+    pool: &TemplatePool,
+    postgres: &sqlx::PgPool,
+    pod: Pod,
+    worker: &TestWorkerApi,
+    pod_config: SandboxPodConfigValues,
+) -> Reconciler {
+    let kube = ClientBuilder::new(
+        tower::service_fn(|_: Request<KubeBody>| async {
+            Err::<tonic::codegen::http::Response<KubeBody>, super::tests::BoxError>(
+                "the pass made a Kubernetes request".into(),
+            )
+        }),
+        "space",
+    )
+    .build();
+    let (pod_store, mut pod_writer) = reflector::store();
+    pod_writer.apply_watcher_event(&Event::Init);
+    pod_writer.apply_watcher_event(&Event::InitApply(SandboxPodView::from(pod)));
+    pod_writer.apply_watcher_event(&Event::InitDone);
+    Reconciler {
+        pod_cache: PodCache {
+            store: pod_store,
+            ready: ReflectorReady::always_ready(),
+        },
+        ready_probe: SbxManagerWarmSlotReadyProbe {
+            sandbox_proxy_port: worker.port(),
+            probe_timeout: WARM_SLOT_STARTED_PROBE_TIMEOUT,
+        },
+        pod_config,
+        ..reconcile_test_reconciler(kube, pool.store.clone(), postgres.clone())
+    }
+}
+
+/// A forward-rules config with one labeled worker whose node services aren't
+/// ready, in a fleet that is mostly ready, builds its slot there, promotes it
+/// once the worker answers ready and keeps it on the following pass.
+#[tokio::test]
+async fn a_forward_rules_slot_on_a_not_ready_labeled_worker_is_promoted_and_kept() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "SPACE_INTERNAL_TOKEN",
+            Some(std::ffi::OsStr::new("warm-pool-probe-test-token")),
+        ),
+        (
+            "SPACE_INTERNAL_RPC_INSECURE_DEV",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+    ]) {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let pool = TemplatePool::new(&db.pool, &forward_rule_policy(), 3, 0x6a).await?;
+    let mut pod_config = pool_pod_config();
+    pod_config.node_services_ready_affinity = true;
+    let snapshot = || {
+        cap(
+            [
+                labeled_worker("w-labeled", NR),
+                wnode_slots("w-1", false, true, OK, Some("4")),
+                wnode_slots("w-2", false, true, OK, Some("4")),
+                wnode_slots("w-3", false, true, OK, Some("4")),
+            ],
+            &pod_config,
+        )
+    };
+    let mut config = seeded_pool_config(&pool.store, pool.config_id).await;
+    config.target_ready_slots = 1;
+    let (kube, creates) = pod_recording_kube();
+    let refilling = Reconciler {
+        pod_config: pod_config.clone(),
+        ..reconcile_test_reconciler(kube, pool.store.clone(), db.pool.clone())
+    };
+    let built = refilling.reconcile_config(&config, &snapshot()).await?;
+    assert_eq!(built.created_slots, 1);
+    let mut pod = creates.lock().unwrap()[0].clone();
+    let running = running_ready_pod("pod-uid", "127.0.0.1", "w-labeled");
+    pod.metadata.uid = running.metadata.uid;
+    pod.spec.get_or_insert_default().node_name = Some("w-labeled".to_string());
+    pod.status = running.status;
+    let worker = TestWorkerApi::spawn_ready().await;
+    let reconciler = probing_reconciler(&pool, &db.pool, pod, &worker, pod_config.clone());
+
+    let promoted = reconciler.reconcile_config(&config, &snapshot()).await?;
+    let kept = reconciler.reconcile_config(&config, &snapshot()).await?;
+
+    assert_eq!(promoted.marked_ready_slots, 1);
+    for summary in [promoted, kept] {
+        assert_eq!(summary.deleted_unhealthy_node_slots, 0);
+        assert_eq!(summary.created_slots, 0);
+    }
+    let counts = pool.store.slot_counts(pool.config_id).await?;
+    assert_eq!((counts.warming, counts.ready), (0, 1));
     Ok(())
 }

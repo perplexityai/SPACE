@@ -1768,12 +1768,15 @@ pub trait SubstrateAdapter: Send + Sync {
     /// Claim a ready, plaintext, default-shape warm-pool slot of
     /// `template_release_id` inside `tx`, the transaction that records the
     /// create being admitted. The claim commits or rolls back with that
-    /// transaction. `None` is a miss. Default: substrates without a warm pool
-    /// always miss.
+    /// transaction. `None` is a miss. `egress_forward_rules`: the create's
+    /// policy has egress forward rules, which limits the claim to slots on
+    /// nodes that publish the forward-rules label. Default: substrates without
+    /// a warm pool always miss.
     async fn claim_admission_pool_slot(
         &self,
         _tx: &mut pplx_space_postgres_pool::Tx<'_>,
         _template_release_id: Uuid,
+        _egress_forward_rules: bool,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
         Ok(None)
     }

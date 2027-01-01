@@ -290,18 +290,27 @@ pub(super) async fn disable_pool_config(
 /// `boots_template_twins`: whether this substrate's creates boot the twin
 /// they resolve to (the environment placement gate is on); only then does a
 /// claim without a resolved release take the twin's slots.
+///
+/// `slot_nodes`, when `Some`, limits the claim to slots on those nodes.
 pub(super) async fn claim_pooled_execution(
     pool: &Db,
     request: &PooledExecutionClaimRequest<'_>,
     namespace: &str,
     boots_template_twins: bool,
+    slot_nodes: Option<&[String]>,
 ) -> Result<PooledExecutionClaimAttempt, ControllerError> {
     let mut tx = pool
         .begin()
         .await
         .map_err(|err| db_contention_error("failed to start pool claim transaction", &err))?;
-    let claim =
-        claim_pooled_execution_tx(&mut tx, request, namespace, boots_template_twins).await?;
+    let claim = claim_pooled_execution_tx(
+        &mut tx,
+        request,
+        namespace,
+        boots_template_twins,
+        slot_nodes,
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|err| db_contention_error("failed to commit pool claim transaction", &err))?;
@@ -313,6 +322,7 @@ async fn claim_pooled_execution_tx(
     request: &PooledExecutionClaimRequest<'_>,
     namespace: &str,
     boots_template_twins: bool,
+    slot_nodes: Option<&[String]>,
 ) -> Result<PooledExecutionClaimAttempt, ControllerError> {
     let span = tracing::Span::current();
     let (release_id, content_hash) = match (request.template_release_id, request.content_hash) {
@@ -343,7 +353,7 @@ async fn claim_pooled_execution_tx(
     let claim_id = Uuid::now_v7();
     span.record("claim_id", tracing::field::display(claim_id));
     let (slot, miss_shape) =
-        claim_ready_pool_slot(tx, request, release_id, namespace, claim_id).await?;
+        claim_ready_pool_slot(tx, request, release_id, namespace, claim_id, slot_nodes).await?;
     let Some(slot) = slot else {
         span.record("result", "slot_miss");
         return Ok(PooledExecutionClaimAttempt::missed(miss_shape));
@@ -552,6 +562,7 @@ fn admitted_slot_matches_request(
 /// liveness, node placement, and the bind are the executor's, once the create
 /// runs ([`lookup_admitted_pooled_execution`]); a slot that fails them there
 /// is collected by the pool and the create builds cold under the same ID.
+/// `slot_nodes`, when `Some`, limits the claim to slots on those nodes.
 #[tracing::instrument(
     name = "substrate.k8s.pool.claim_admission_pool_slot",
     skip_all,
@@ -561,14 +572,16 @@ pub(super) async fn claim_admission_pool_slot(
     tx: &mut Tx<'_>,
     template_release_id: Uuid,
     namespace: &str,
+    slot_nodes: Option<&[String]>,
 ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
     let claim_id = Uuid::now_v7();
-    let slot = WarmPoolStore::claim_ready_slot_for_release(
+    let slot = WarmPoolStore::claim_ready_slot_for_release_on_nodes(
         &mut *tx,
         template_release_id,
         namespace,
         claim_id,
         false,
+        slot_nodes,
     )
     .await
     .map_err(|err| pool_store_error("failed to claim pool slot at admission", &err))?;
@@ -610,6 +623,7 @@ async fn claim_ready_pool_slot(
     template_release_id: Uuid,
     namespace: &str,
     claim_id: Uuid,
+    slot_nodes: Option<&[String]>,
 ) -> Result<(Option<ClaimedPoolSlot>, Option<PooledExecutionPoolShape>), ControllerError> {
     let (slot, miss_shape) = match (request.vcpu, request.memory_mib) {
         (Some(vcpu), Some(memory_mib)) => {
@@ -634,7 +648,7 @@ async fn claim_ready_pool_slot(
                 return Ok((None, None));
             };
             (
-                WarmPoolStore::claim_ready_slot(
+                WarmPoolStore::claim_ready_slot_on_nodes(
                     &mut *tx,
                     template_release_id,
                     pool_vcpu,
@@ -642,18 +656,20 @@ async fn claim_ready_pool_slot(
                     namespace,
                     claim_id,
                     request.volume_encryption,
+                    slot_nodes,
                 )
                 .await,
                 Some(pool_shape_from_domain(shape)),
             )
         }
         (None, None) => {
-            let slot = WarmPoolStore::claim_ready_slot_for_release(
+            let slot = WarmPoolStore::claim_ready_slot_for_release_on_nodes(
                 &mut *tx,
                 template_release_id,
                 namespace,
                 claim_id,
                 request.volume_encryption,
+                slot_nodes,
             )
             .await
             .map_err(|err| pool_store_error("failed to claim pool slot", &err))?;
