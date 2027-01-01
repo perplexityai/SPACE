@@ -21,6 +21,8 @@ use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 mod mark;
+#[cfg(test)]
+mod tests;
 mod work;
 
 /// Where the bytes of a layer come from.
@@ -58,8 +60,9 @@ pub enum SourceError {
 /// The limits of one fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// The most bytes that may be missing in all, with those of the files that
-    /// are there and are written anew.
+    /// The most bytes that may be missing in all. A file that is there with
+    /// the right bytes and is written anew is not missing. One of a wrong size
+    /// or with other bytes is.
     pub max_missing_bytes: u64,
     /// The room that stays free on the folder's disk after the fetch.
     pub reserve_bytes: u64,
@@ -123,6 +126,9 @@ pub enum FetchError {
     NoRoom { need: u64, promised: u64, free: u64 },
     #[error("a fetch of this volume with another folder, layers or write file is running")]
     OtherList,
+    /// The total limit ran out with no layer in hand: the list is empty.
+    #[error("the fetch is past its total limit")]
+    TimedOut,
     #[error("the folder cannot be used: {0}")]
     Folder(io::ErrorKind),
     #[error("the fetch stopped before it ended")]

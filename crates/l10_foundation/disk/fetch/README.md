@@ -43,11 +43,12 @@ pub async fn fetch_layers(
   `user.pplx.space.layer-mode` records the old mode. Both bits may stay after a
   crash or a failure in between; the next call then writes the file anew, also
   with a mark that holds, and gives it the recorded mode. A file with those
-  bits and no such record keeps its mode. Its owner
+  bits and no such record keeps its mode. A record that
+  cannot be read ends the call, and the file stays as it was. Its owner
   and group are those of the process, and no other attribute or access list of
   the old file is kept.
-- A file that is there and is written anew is no missing byte: it does not count
-  for the limit of missing bytes. A volume with more such bytes than the limit
+- A file that is there with the right bytes and is written anew is no missing
+  byte: it does not count for the limit of missing bytes. A volume with more such bytes than the limit
   is not refused for them.
 - A side file has the mode 0600 before its first byte. A file fetched from the
   source keeps that mode, also where it replaces a file of another mode.
@@ -89,7 +90,8 @@ pub async fn fetch_layers(
   work's thread and so blocks the thread it runs on. A first caller has to take
   this: call it from a blocking thread; a hung disk is not limited here. No
   limit covers a write or a sync that does not return.
-- A drop can wait for a write of 1 MiB and then a sync of up to 32 MiB. After
+- A drop can wait for a write of 1 MiB and then a sync of the bytes that wait
+  for one: a sync follows at 32 MiB, so they are under 33 MiB. After
   the last look at the stop flag a link, up to three syncs of the folder, a
   rename, the mark, a change of mode and a sync of the file can still follow.
 - Every answer of success comes after a sync of the folder.

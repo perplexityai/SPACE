@@ -37,7 +37,7 @@ const OWNER_WRITE: u32 = 0o200;
 const WRITE_FOR_NOW: u32 = 0o1000;
 /// The most bytes that are written between two looks at the stop flag.
 const PIECE: usize = 1 << 20;
-/// The most bytes that wait for a sync, so that no one sync is long.
+/// A sync follows once this many bytes wait for one, so that none is long.
 const SYNC_EVERY: u64 = 32 << 20;
 /// The first wait before a source that is not there is asked again. Each next
 /// wait is twice as long, until new bytes come.
@@ -221,13 +221,14 @@ async fn fetch_all(
     let end = Instant::now() + limits.total.min(LONGEST);
     let (wanted, names) = wanted(&asked.layers, &asked.write)?;
     let folder = asked.folder.as_path();
-    sweep(folder, &names);
+    sweep(folder, &names, end);
 
     let mut missing = Vec::new();
     let mut present = Vec::new();
     // A layer that is fetched is hashed by this call.
     let mut checked = vec![Checked::Digest; wanted.len()];
     for (one, checked) in wanted.iter().zip(&mut checked) {
+        in_time(one, end)?;
         // Without a digest a file is taken only when it is the host's own
         // sealed file, which nothing has a digest of before it is stored.
         if one.digests.is_empty() && !one.own_unstored() {
@@ -258,6 +259,7 @@ async fn fetch_all(
     // These are bytes to check, not missing ones: they do not count for the
     // limit. Each file that is done keeps its mark, so a later call goes on.
     for (one, checked) in present {
+        in_time(one, end)?;
         let path = folder.join(&one.file);
         let held = check_again(&path, one, limits.reserve_bytes, stop, end, &mut || ());
         match held.map_err(|reason| one.error(reason))? {
@@ -297,11 +299,25 @@ async fn fetch_all(
     // Before every answer of success: a call that was killed, or whose sync
     // failed, may have left a rename that is not on the disk.
     sync_folder(folder).map_err(|error| FetchError::Folder(error.kind()))?;
+    // A file that is only looked at takes time too.
+    match wanted.last() {
+        Some(last) => in_time(last, end)?,
+        None if Instant::now() >= end => return Err(FetchError::TimedOut),
+        None => {}
+    }
     Ok(wanted
         .iter()
         .zip(checked)
         .map(|(one, checked)| one.fetched(checked))
         .collect())
+}
+
+/// Refuses, by the layer in hand, a call that is past its total limit.
+fn in_time(one: &Wanted<'_>, end: Instant) -> Result<(), FetchError> {
+    if Instant::now() >= end {
+        return Err(one.error(Reason::TimedOut));
+    }
+    Ok(())
 }
 
 fn size_of(files: &[&Wanted<'_>]) -> u64 {
@@ -376,6 +392,7 @@ fn check(
     // A file that still has the write bit of an earlier call is written anew,
     // also with a mark that holds: it then gets the mode that it had.
     let had = mark::recorded_mode(&file)
+        .map_err(local)?
         .filter(|&had| had & OWNER_WRITE == 0 && mode == had | OWNER_WRITE | WRITE_FOR_NOW);
     if had.is_none() && mark::holds(&file, &before, &one.digests) {
         return Ok(Held::Marked);
@@ -657,7 +674,7 @@ fn claim_with(
 /// layers that the list no longer has. Only a regular file whose name is
 /// [`SIDE`] and a layer ID is one, and no name in `held` is. A failure is
 /// logged and stops no fetch.
-fn sweep(folder: &Path, held: &HashSet<String>) {
+fn sweep(folder: &Path, held: &HashSet<String>, end: Instant) {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) => {
@@ -666,6 +683,10 @@ fn sweep(folder: &Path, held: &HashSet<String>) {
         }
     };
     for entry in entries.flatten() {
+        // What stays is looked for again by the next call.
+        if Instant::now() >= end {
+            return;
+        }
         let name = entry.file_name();
         let ours = name
             .to_str()
