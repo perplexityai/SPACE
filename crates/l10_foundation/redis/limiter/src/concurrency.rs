@@ -19,7 +19,9 @@ use deadpool_redis::{Config as RedisPoolConfig, Pool, Runtime};
 use redis::Script;
 use tracing::Instrument as _;
 
-use crate::span::{RedisEndpoint, record_redis_result, redis_client_span};
+use crate::span::{
+    RedisEndpoint, evalsha_query_text, record_redis_result, redis_client_span, redis_query_text,
+};
 
 #[cfg(test)]
 mod tests;
@@ -98,7 +100,25 @@ impl RedisConcurrencyStore {
         member: &str,
         force: bool,
     ) -> Result<AcquireOutcome, RedisConcurrencyError> {
-        let span = redis_client_span("EVALSHA", &self.endpoint);
+        let key_ttl_secs = key_ttl.as_secs().max(1);
+        let force_flag = i64::from(force);
+        let query_text = evalsha_query_text(
+            &ACQUIRE_SCRIPT,
+            key,
+            &[
+                &cap,
+                &hold.as_secs_f64(),
+                &member,
+                &key_ttl_secs,
+                &force_flag,
+            ],
+        );
+        let span = redis_client_span(
+            "EVALSHA",
+            "EVALSHA concurrency.acquire",
+            &query_text,
+            &self.endpoint,
+        );
         async move {
             let result = tokio::time::timeout(
                 OP_TIMEOUT,
@@ -142,7 +162,8 @@ impl RedisConcurrencyStore {
     /// Release a previously-acquired slot. Best-effort: a failure just leaves the
     /// slot to expire via its `hold` deadline, so callers can fire-and-forget.
     pub async fn release(&self, key: &str, member: &str) -> Result<(), RedisConcurrencyError> {
-        let span = redis_client_span("ZREM", &self.endpoint);
+        let query_text = redis_query_text(&[&"ZREM", &key, &member]);
+        let span = redis_client_span("ZREM", "ZREM", &query_text, &self.endpoint);
         async move {
             let result = tokio::time::timeout(OP_TIMEOUT, self.release_inner(key, member))
                 .await
