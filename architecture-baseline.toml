@@ -562,14 +562,8 @@ pplx-space-node-runtime-core = "crates/l40_api/node/runtime/core"
 "crates/l40_api/credmgr/server/src/run/volume_socket/tests.rs" = [
   "preflight_checks_real_permissions_without_replacing_live_socket: return under `if let Some(root)=std::env::var_os(CHILD)`",
 ]
-"crates/l40_api/internal/api/server/src/tests/reconcile_completion.rs" = [
-  "completion_settles_each_claimed_ref_by_its_outcome: return under `if proto_facet_ref_to_storage(reference.clone())?.element.as_deref()==Some(element)`",
-]
 "crates/l40_api/internal/api/server/src/tests/release_twins.rs" = [
   "a_registration_never_attaches_to_the_other_spellings_original: return under `if old_index.enforced()`",
-]
-"crates/l40_api/internal/api/server/tests/published_state.rs" = [
-  "complete_template_inventory_keeps_network_policy_row_across_a_rebuild: return under `if observed_status_rows(&db.pool,node_id,FACET_NETWORK_POLICY,\"template:rebuilt\").await?==_`",
 ]
 "crates/l40_api/node/api/client/src/node_request_tests.rs" = [
   "node_request_attaches_the_bearer_of_its_token_file: return under `if !enter_token_process(Some(OWNED_TOKEN))`",
@@ -696,7 +690,6 @@ pplx-space-node-runtime-core = "crates/l40_api/node/runtime/core"
 ]
 "crates/l40_api/sbx/mgr/server/src/service/create_support/tests.rs" = [
   "retained_instance_permission_recovery_and_repair_preserve_disk: return under `if nix::unistd::geteuid().is_root()`",
-  "template_lookup_reads_its_document_once: return under `if returned.load(Ordering::SeqCst)`",
 ]
 "crates/l40_api/sbx/mgr/server/src/service/drain_node/tests.rs" = [
   "a_tracked_cache_must_account_for_its_snapshots: return under `if state==SandboxState::Started`",

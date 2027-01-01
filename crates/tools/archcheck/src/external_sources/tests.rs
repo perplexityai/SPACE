@@ -299,3 +299,30 @@ fn a_literal_default_of_a_parameter_expansion_is_a_pin() {
         ]
     );
 }
+
+#[test]
+fn an_argument_that_names_an_image_is_a_source() {
+    let dockerfile = |base: &str, tools: &str| {
+        format!(
+            "ARG BASE_IMAGE={base}\nARG STAGE=\"${{BASE_IMAGE}}\"\nARG TOOLS={tools}\n\
+             ARG UNUSED=alpine:edge\nFROM ${{STAGE}}\nCOPY --from=$TOOLS /t /t\n"
+        )
+    };
+    let dir = tree(&[
+        ("MODULE.bazel", ""),
+        ("Dockerfile", &dockerfile("alpine:latest", "tools:stable")),
+    ]);
+    let root = dir.path();
+    write(root, &config()).expect("write the list");
+    assert_eq!(behaviours(root), Vec::<&str>::new());
+    let list = fs::read_to_string(root.join("external-sources.txt")).expect("the list");
+    assert!(!list.contains("UNUSED"), "{list}");
+
+    for edited in [
+        dockerfile("ubuntu:latest", "tools:stable"),
+        dockerfile("alpine:latest", "tools:edge"),
+    ] {
+        fs::write(root.join("Dockerfile"), edited).expect("edit");
+        assert_eq!(behaviours(root), ["unlisted", "stale_entries"]);
+    }
+}

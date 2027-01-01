@@ -280,3 +280,29 @@ fn a_generated_module_does_not_exempt_the_code_beside_it() {
     );
     assert_eq!(found(&ctx), [("no_crossing", "a/src/lib.rs".to_owned(), 7)]);
 }
+
+#[test]
+fn an_attribute_above_the_test_attribute_is_test_code_too() {
+    for text in [
+        "#[allow(dead_code, reason = \"r\")]\n#[cfg(test)]\nfn f() {}\n",
+        "#[expect(dead_code, reason = \"r\")]\n#[must_use]\n#[test]\nfn f() {}\n",
+    ] {
+        let ctx = context("", &[("a/src/lib.rs", text)]);
+        assert_eq!(found(&ctx), [], "{text}");
+    }
+}
+
+#[test]
+fn a_test_attribute_ends_at_the_comma_after_what_it_marks() {
+    for text in [
+        "struct S {\n    #[cfg(test)]\n    a: u8,\n    #[allow(dead_code, reason = \"r\")]\n    b: u8,\n}\n",
+        "struct S {\n    #[cfg(test)]\n    a: fn(),\n    #[allow(dead_code, reason = \"r\")]\n    b: *const u8,\n}\n",
+        "struct S {\n    #[cfg(test)]\n    a: *const u8,\n    #[allow(dead_code, reason = \"r\")]\n    b: u8,\n}\n",
+        "enum E {\n    #[cfg(test)]\n    A,\n    #[allow(dead_code, reason = \"r\")]\n    B,\n}\n",
+        "fn f(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        #[allow(clippy::identity_op, reason = \"r\")]\n        _ => x + 0,\n    }\n}\n",
+    ] {
+        let ctx = context("", &[("a/src/lib.rs", text)]);
+        let behaviours: Vec<_> = found(&ctx).into_iter().map(|found| found.0).collect();
+        assert_eq!(behaviours, ["no_crossing"], "{text}");
+    }
+}

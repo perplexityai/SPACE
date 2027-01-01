@@ -792,6 +792,13 @@ impl Walk<'_> {
                         index = open + 1;
                     }
                 }
+                // A closure with a return type: its body follows the type.
+                Tree::Punct('|', _)
+                    if trees.get(index).is_some_and(|next| next.is_punct('-'))
+                        && trees.get(index + 1).is_some_and(|next| next.is_punct('>')) =>
+                {
+                    index = brace(trees, index).map_or(index, |body| body + 1);
+                }
                 Tree::Punct('|', _) if trees.get(index).is_some_and(|t| t.group('{').is_some()) => {
                     index += 1;
                 }

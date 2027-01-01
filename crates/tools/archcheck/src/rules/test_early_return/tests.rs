@@ -394,3 +394,29 @@ fn a_return_taken_when_the_fixture_is_there_is_reported() {
     let found = found(&[("m", source)]);
     assert_eq!(found.len(), 3, "{found:?}");
 }
+
+#[test]
+fn a_return_in_a_closure_with_a_return_type_stays_in_the_closure() {
+    let source = r#"
+        #[test]
+        fn closures() {
+            let one = |x: u8| -> u8 { return x; };
+            let none = move || -> Option<u8> { return None; };
+            assert_eq!(one(1), 1);
+            assert!(none().is_none());
+        }
+    "#;
+    assert_eq!(found(&[("m", source)]), Vec::<String>::new());
+
+    let source = r#"
+        #[test]
+        fn the_test_still_returns() {
+            let one = || -> u8 { 1 };
+            if probe() {
+                return;
+            }
+            assert_eq!(one(), 1);
+        }
+    "#;
+    assert_eq!(found(&[("m", source)]).len(), 1);
+}

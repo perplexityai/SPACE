@@ -203,26 +203,33 @@ docker/Dockerfile.api: FROM public.ecr.aws/docker/library/debian:bookworm-slim A
 docker/Dockerfile.api: FROM runtime-deps
 docker/Dockerfile.api: FROM smoke-base AS smoke-build
 docker/Dockerfile.api: FROM smoke-base AS smoke-requirements
+docker/Dockerfile.api: SPACE_RUST_BUILD_IMAGE=space-rust-build-api:local
 docker/Dockerfile.builder-bundle: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
 docker/Dockerfile.builder-bundle: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS build-identity
 docker/Dockerfile.builder-bundle: FROM scratch
+docker/Dockerfile.builder-bundle: SPACE_RUST_BUILD_IMAGE=space-rust-build-builder:local
 docker/Dockerfile.cluster-controller: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
 docker/Dockerfile.cluster-controller: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
 docker/Dockerfile.cluster-controller: FROM runtime-deps
+docker/Dockerfile.cluster-controller: SPACE_RUST_BUILD_IMAGE=space-rust-build-cluster-controller:local
 docker/Dockerfile.data-plane: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
 docker/Dockerfile.data-plane: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
 docker/Dockerfile.data-plane: FROM runtime-deps
+docker/Dockerfile.data-plane: SPACE_RUST_BUILD_IMAGE=space-rust-build-data-plane:local
 docker/Dockerfile.kind-fake-ec2: FROM public.ecr.aws/docker/library/debian:bookworm-slim
 docker/Dockerfile.kind-fake-ec2: FROM public.ecr.aws/docker/library/golang:1.25-bookworm AS build
 docker/Dockerfile.kind-key-broker: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
 docker/Dockerfile.kind-key-broker: FROM public.ecr.aws/docker/library/debian:bookworm-slim
+docker/Dockerfile.kind-key-broker: SPACE_RUST_BUILD_IMAGE=space-rust-build-kind:local
 docker/Dockerfile.kind-sts-bridge: FROM public.ecr.aws/docker/library/debian:bookworm-slim
 docker/Dockerfile.kind-sts-bridge: FROM public.ecr.aws/docker/library/golang:1.25-bookworm AS build
 docker/Dockerfile.openshell-driver: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
 docker/Dockerfile.openshell-driver: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
 docker/Dockerfile.openshell-driver: FROM runtime-deps
+docker/Dockerfile.openshell-driver: SPACE_RUST_BUILD_IMAGE=space-rust-build-openshell-driver:local
 docker/Dockerfile.rust-artifacts-host: FROM ${SPACE_GRPC_HEALTH_PROBE_IMAGE} AS grpc-health-probe
 docker/Dockerfile.rust-artifacts-host: FROM scratch AS build-artifacts-kind-host
+docker/Dockerfile.rust-artifacts-host: SPACE_GRPC_HEALTH_PROBE_IMAGE=space-grpc-health-probe:local
 docker/Dockerfile.rust-build-common: CARGO_CHEF_VERSION=0.1.78
 docker/Dockerfile.rust-build-common: FROM binary-downloader-base AS grpc-health-probe-downloader
 docker/Dockerfile.rust-build-common: FROM build-context AS build-api
@@ -260,6 +267,8 @@ docker/Dockerfile.rust-build-kind: FROM ${SPACE_RUST_CHEF_IMAGE} AS cook
 docker/Dockerfile.rust-build-kind: FROM ${SPACE_RUST_CHEF_IMAGE} AS planner
 docker/Dockerfile.rust-build-kind: FROM cook AS build
 docker/Dockerfile.rust-build-kind: FROM scratch AS build-artifacts-kind
+docker/Dockerfile.rust-build-kind: SPACE_GRPC_HEALTH_PROBE_IMAGE=space-grpc-health-probe:local
+docker/Dockerfile.rust-build-kind: SPACE_RUST_CHEF_IMAGE=space-rust-chef-base:local
 docker/Dockerfile.seed-publish: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS grpcurl-downloader
 docker/Dockerfile.seed-publish: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
 docker/Dockerfile.seed-publish: FROM runtime-deps
@@ -283,6 +292,7 @@ docker/Dockerfile.worker: FROM public.ecr.aws/ubuntu/ubuntu:24.04 AS runtime-dep
 docker/Dockerfile.worker: FROM public.ecr.aws/ubuntu/ubuntu:24.04 AS space-btrfs-progs
 docker/Dockerfile.worker: FROM public.ecr.aws/ubuntu/ubuntu:24.04 AS space-e2fsprogs
 docker/Dockerfile.worker: FROM runtime-deps
+docker/Dockerfile.worker: SPACE_RUST_BUILD_IMAGE=space-rust-build-worker:local
 docker/Dockerfile.worker: checksum fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b
 docker/Dockerfile.worker: https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz
 docker/build-btrfs-progs.sh: checksum d37b63403d25fe025704c758e6a3da0979ae50c30c5f02aa78e4410e7b346e3a

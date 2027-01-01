@@ -160,14 +160,8 @@
 ['crates/l40_api/credmgr/server/src/run/volume_socket/tests.rs']
 'preflight_checks_real_permissions_without_replacing_live_socket: return under `if let Some(root)=std::env::var_os(CHILD)`' = 'child: returns on one side of a re-run of this test binary; the other side of the same test (parent or helper process) carries the assertions'
 
-['crates/l40_api/internal/api/server/src/tests/reconcile_completion.rs']
-'completion_settles_each_claimed_ref_by_its_outcome: return under `if proto_facet_ref_to_storage(reference.clone())?.element.as_deref()==Some(element)`' = 'ok: ends this case after its assertions, or once the awaited condition holds'
-
 ['crates/l40_api/internal/api/server/src/tests/release_twins.rs']
 'a_registration_never_attaches_to_the_other_spellings_original: return under `if old_index.enforced()`' = 'ok: ends this case after its assertions, or once the awaited condition holds'
-
-['crates/l40_api/internal/api/server/tests/published_state.rs']
-'complete_template_inventory_keeps_network_policy_row_across_a_rebuild: return under `if observed_status_rows(&db.pool,node_id,FACET_NETWORK_POLICY,"template:rebuilt").await?==_`' = 'ok: ends this case after its assertions, or once the awaited condition holds'
 
 ['crates/l40_api/node/api/client/src/node_request_tests.rs']
 'node_request_attaches_the_bearer_of_its_token_file: return under `if !enter_token_process(Some(OWNED_TOKEN))`' = 'child: returns on one side of a re-run of this test binary; the other side of the same test (parent or helper process) carries the assertions'
@@ -294,7 +288,6 @@
 
 ['crates/l40_api/sbx/mgr/server/src/service/create_support/tests.rs']
 'retained_instance_permission_recovery_and_repair_preserve_disk: return under `if nix::unistd::geteuid().is_root()`' = "static: returns only as root; the crate's nonroot_unit_test companion (bazel-ci.yml, --config=ci) runs this test as a non-root user"
-'template_lookup_reads_its_document_once: return under `if returned.load(Ordering::SeqCst)`' = 'ok: ends this case after its assertions, or once the awaited condition holds'
 
 ['crates/l40_api/sbx/mgr/server/src/service/drain_node/tests.rs']
 'a_tracked_cache_must_account_for_its_snapshots: return under `if state==SandboxState::Started`' = 'ok: ends this case after its assertions, or once the awaited condition holds'

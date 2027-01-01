@@ -15,7 +15,7 @@
 //! stages it takes untracked files too.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs, io,
     net::IpAddr,
@@ -452,9 +452,61 @@ fn fetched(line: &str) -> impl Iterator<Item = String> {
         .chain(pin(line))
 }
 
+/// The names `$NAME` and `${NAME...}` refer to in `word`.
+fn variables(word: &str) -> impl Iterator<Item = &str> {
+    word.split('$').skip(1).filter_map(|rest| {
+        rest.trim_start_matches('{')
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+    })
+}
+
+/// The `ARG` defaults that `FROM` and `--from=` name, directly or through
+/// another `ARG`: they choose the image although their line does not say so.
+fn image_arguments(lines: &[(String, usize)]) -> Vec<(String, usize)> {
+    let mut arguments = Vec::new();
+    let mut wanted = Vec::new();
+    for (line, number) in lines {
+        let mut words = line.split_whitespace();
+        let instruction = words.next().map(str::to_ascii_uppercase);
+        match instruction.as_deref() {
+            Some("ARG") => arguments.extend(words.filter_map(|word| {
+                let (name, value) = word.split_once('=')?;
+                Some((name, value.trim_matches(['"', '\'']), *number))
+            })),
+            Some("FROM") => wanted.extend(
+                words
+                    .filter(|word| !word.starts_with("--"))
+                    .flat_map(variables),
+            ),
+            _ => wanted.extend(
+                words
+                    .filter_map(|word| word.strip_prefix("--from="))
+                    .flat_map(variables),
+            ),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(wanted_name) = wanted.pop() {
+        if seen.insert(wanted_name) {
+            for (name, value, _) in &arguments {
+                if *name == wanted_name {
+                    wanted.extend(variables(value));
+                }
+            }
+        }
+    }
+    arguments
+        .into_iter()
+        .filter(|(name, value, _)| seen.contains(name) && !value.is_empty())
+        .map(|(name, value, number)| (format!("{name}={value}"), number))
+        .collect()
+}
+
 fn dockerfile_sources(text: &str) -> Vec<(String, usize)> {
-    let mut out = Vec::new();
-    for (line, number) in logical_lines(text) {
+    let lines = logical_lines(text);
+    let mut out = image_arguments(&lines);
+    for (line, number) in lines {
         let words: Vec<&str> = line.split_whitespace().collect();
         let instruction = words.first().map(|word| word.to_ascii_uppercase());
         if instruction.as_deref() == Some("FROM") || line.starts_with("# syntax=") {

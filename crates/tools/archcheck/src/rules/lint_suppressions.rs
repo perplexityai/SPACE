@@ -143,6 +143,44 @@ fn item_name(keyword: &str, rest: &[Tree]) -> String {
     name.unwrap_or("_").to_owned()
 }
 
+/// Whether the attribute marks test code.
+fn is_test_attribute(attribute: &[Tree]) -> bool {
+    match attribute {
+        [only] => only.ident() == Some("test"),
+        [cfg, group] if cfg.ident() == Some("cfg") => group.group('(').is_some_and(only_in_tests),
+        _ => attribute.iter().rev().find_map(Tree::ident) == Some("test"),
+    }
+}
+
+/// Whether one of the attributes at the start of `rest` marks test code.
+fn followed_by_test(mut rest: &[Tree]) -> bool {
+    while let [hash, group, after @ ..] = rest
+        && hash.is_punct('#')
+        && let Some(attribute) = group.group('[')
+    {
+        if is_test_attribute(attribute) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Whether the keyword at `at` is part of a type, as in `fn()` or `*const u8`,
+/// and so declares no item.
+fn in_type(trees: &[Tree], at: usize) -> bool {
+    match trees.get(at).and_then(Tree::ident) {
+        Some("fn") => trees
+            .get(at + 1)
+            .is_some_and(|next| next.group('(').is_some()),
+        Some("const") => at
+            .checked_sub(1)
+            .and_then(|before| trees.get(before))
+            .is_some_and(|before| before.is_punct('*')),
+        _ => false,
+    }
+}
+
 /// Comma-separated parts of an attribute's arguments.
 fn arguments(trees: &[Tree]) -> impl Iterator<Item = &[Tree]> {
     trees
@@ -245,6 +283,8 @@ impl Walk {
         // Of the item being read: whether it is test code, and its name.
         let mut test_item = false;
         let mut name: Option<String> = None;
+        // The `<` still open, whose commas do not end what is read.
+        let mut angles = 0_usize;
         let mut index = 0;
         while let Some(tree) = trees.get(index) {
             index += 1;
@@ -257,13 +297,7 @@ impl Walk {
                     };
                     index += 1;
                     let rest = trees.get(index..).unwrap_or_default();
-                    let is_test = match attribute {
-                        [only] => only.ident() == Some("test"),
-                        [cfg, group] if cfg.ident() == Some("cfg") => {
-                            group.group('(').is_some_and(only_in_tests)
-                        }
-                        _ => attribute.iter().rev().find_map(Tree::ident) == Some("test"),
-                    };
+                    let is_test = is_test_attribute(attribute);
                     let mut at = scope.clone();
                     at.test |= test_item;
                     let mut on = scope.path.clone();
@@ -272,8 +306,8 @@ impl Walk {
                         at.test = scope.test;
                         on.push("#!".to_owned());
                     } else {
-                        test_item |= is_test;
-                        at.test |= is_test;
+                        test_item |= is_test || followed_by_test(rest);
+                        at.test |= test_item;
                         at.generated |= rest
                             .iter()
                             .find(|tree| tree.group('{').is_some() || tree.is_punct(';'))
@@ -283,7 +317,11 @@ impl Walk {
                     }
                     self.attribute(attribute, *line, &on.join("::"), &at);
                 }
-                Tree::Ident(word, _) if ITEMS.contains(&word.as_str()) && name.is_none() => {
+                Tree::Ident(word, _)
+                    if ITEMS.contains(&word.as_str())
+                        && name.is_none()
+                        && !in_type(trees, index - 1) =>
+                {
                     let rest = trees.get(index..).unwrap_or_default();
                     name = Some(item_name(word, rest));
                 }
@@ -301,7 +339,19 @@ impl Walk {
                 Tree::Punct(';', _) => {
                     name = None;
                     test_item = false;
+                    angles = 0;
                 }
+                Tree::Punct('<', _) => angles += 1,
+                Tree::Punct('>', _) => {
+                    match index.checked_sub(2).and_then(|at| trees.get(at)) {
+                        // `a < b =>` opened nothing.
+                        Some(before) if before.is_punct('=') => angles = 0,
+                        Some(before) if before.is_punct('-') => {}
+                        _ => angles = angles.saturating_sub(1),
+                    }
+                }
+                // A field, variant or match arm ends at its comma.
+                Tree::Punct(',', _) if name.is_none() && angles == 0 => test_item = false,
                 _ => {}
             }
         }
