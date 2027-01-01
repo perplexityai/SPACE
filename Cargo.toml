@@ -330,6 +330,7 @@ members = [
     "crates/l10_foundation/disk/pieces",
     "crates/l10_foundation/disk/record",
     "crates/l10_foundation/disk/handover",
+    "crates/l10_foundation/disk/launch",
 ]
 
 [workspace.package]

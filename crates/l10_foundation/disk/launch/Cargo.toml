@@ -1,0 +1,26 @@
+[package]
+name = "pplx-space-disk-launch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+uuid = { workspace = true, features = ["serde"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+nix = { workspace = true, features = ["signal", "user"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "process"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
