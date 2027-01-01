@@ -1,5 +1,9 @@
 //! The durable volume store: [`VolumeStore`] on Postgres.
 //!
+//! A create is refused, before it writes anything, where the volume would
+//! need a customer key: the deployment's BYOK switch is on, or the
+//! organization has BYOK. Volumes cannot use such a key yet.
+//!
 //! A create is one transaction. It takes the advisory lock of the
 //! idempotency key, deletes an expired record of the key and locks a live
 //! one, and then either replays the live record or inserts the volume row
@@ -45,6 +49,7 @@
 //! Nothing outside tests constructs this store yet.
 
 use pplx_space_accounts::{OrgId, SandboxOwnerSource, UserId};
+use pplx_space_accounts_store::organizations::organization_byok_enabled;
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::PublicVolumeId;
 use pplx_space_public_operation_store::idempotency::{self, IdempotencyKeyRef};
@@ -153,6 +158,7 @@ enum Deleted {
 
 enum CreateError {
     Conflict,
+    ByokUnsupported,
     Database(DbError),
     /// A size outside the range of the volume insert, or a record that cannot
     /// be read.
@@ -209,11 +215,17 @@ fn record_of(row: LiveVolume) -> Result<VolumeRecord, String> {
 
 pub struct PostgresVolumeStore {
     db: Db,
+    pub(super) byok_volume_encryption: bool,
 }
 
 impl PostgresVolumeStore {
     pub fn new(db: Db) -> Self {
-        Self { db }
+        Self {
+            db,
+            byok_volume_encryption: pplx_space_volume_settings::byok_volume_encryption(
+                &pplx_space_env_vars::ProcessEnvironment,
+            ),
+        }
     }
 
     async fn create(&self, input: CreateVolumeStoreInput) -> Result<VolumeRecord, CreateError> {
@@ -226,6 +238,17 @@ impl PostgresVolumeStore {
         let fingerprint = input.request_fingerprint.as_str();
         let limit_mib = i64::try_from(input.limit_mib)
             .map_err(|error| CreateError::Unusable(error.to_string()))?;
+
+        // Ahead of every write and of the replay of an earlier create. A
+        // failed read of the organization refuses the create too.
+        if self.byok_volume_encryption {
+            return Err(CreateError::ByokUnsupported);
+        }
+        match organization_byok_enabled(&self.db, input.org_id).await? {
+            Some(false) => {}
+            Some(true) => return Err(CreateError::ByokUnsupported),
+            None => return Err(CreateError::Unusable("organization not found".to_owned())),
+        }
 
         // An early return drops the transaction, which rolls it back.
         let mut tx = self.db.begin().await?;
@@ -321,6 +344,7 @@ impl VolumeStore for PostgresVolumeStore {
         Box::pin(async move {
             self.create(input).await.map_err(|error| match error {
                 CreateError::Conflict => VolumeStoreError::IdempotencyConflict,
+                CreateError::ByokUnsupported => VolumeStoreError::ByokUnsupported,
                 // The caller may retry with the same key and body. The retry replays the
                 // volume if this attempt's commit did land, and creates it if not.
                 CreateError::Database(error) => {

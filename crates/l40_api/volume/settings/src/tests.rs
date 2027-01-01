@@ -3,11 +3,13 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 
 use pplx_space_env_vars::Environment;
+use pplx_space_metrics_emit::test_capture::capture_counters_guard;
 
 use super::{
-    BUCKET, KEY_PREFIX, REGION, ROLE_ARN, VolumeAuthoritySettings, VolumeManagerSettings,
-    VolumeSettings, VolumeSettingsError, volume_authority_settings, volume_manager_settings,
-    volume_settings,
+    BUCKET, BYOK_VOLUME_ENCRYPTION, ByokRefusal, KEY_PREFIX, REGION, ROLE_ARN, SNAPSHOT_BUCKET,
+    VolumeAuthoritySettings, VolumeManagerSettings, VolumeSettings, VolumeSettingsError,
+    byok_refusal, report_byok_refusal, report_byok_refusal_volumes_unknown,
+    volume_authority_settings, volume_manager_settings, volume_settings,
 };
 
 struct Map(HashMap<&'static str, OsString>);
@@ -192,4 +194,47 @@ fn the_volume_settings_errors_read_as_they_did() {
     ] {
         assert_eq!(error.to_string(), text);
     }
+}
+
+#[test]
+fn byok_refusal_over_volumes_and_byok() {
+    let volumes = [(BUCKET, "volumes"), (SNAPSHOT_BUCKET, "snapshots")];
+    for (on, byok, expected) in [
+        (false, false, None),
+        (false, true, Some(ByokRefusal::VolumesOff)),
+        (true, false, None),
+        (true, true, Some(ByokRefusal::VolumesOn)),
+    ] {
+        let mut pairs = if on { volumes.to_vec() } else { Vec::new() };
+        pairs.push((BYOK_VOLUME_ENCRYPTION, if byok { "true" } else { "false" }));
+        assert_eq!(byok_refusal(&map(&pairs)), expected, "{pairs:?}");
+    }
+}
+
+#[test]
+fn byok_refusal_is_counted_with_what_the_process_knows() {
+    let byok = [(BYOK_VOLUME_ENCRYPTION, "true")];
+    let with_volumes = [byok[0], (BUCKET, "volumes"), (SNAPSHOT_BUCKET, "snapshots")];
+    let counted = |report: fn(&Map), pairs: &[(&'static str, &str)]| {
+        let capture = capture_counters_guard();
+        report(&map(pairs));
+        let counters = capture.finish().into_iter();
+        counters
+            .map(|counter| (counter.name, counter.value, counter.tags))
+            .collect::<Vec<_>>()
+    };
+    let expected = |volumes: &str| {
+        let name = "volume.byok_refusal_configured".to_owned();
+        vec![(name, 1, vec![format!("volumes:{volumes}")])]
+    };
+    assert_eq!(counted(report_byok_refusal, &byok), expected("off"));
+    assert_eq!(counted(report_byok_refusal, &with_volumes), expected("on"));
+    for pairs in [&byok[..], &with_volumes[..]] {
+        let unknown = counted(report_byok_refusal_volumes_unknown, pairs);
+        assert_eq!(unknown, expected("unknown"), "{pairs:?}");
+    }
+    assert_eq!(
+        counted(report_byok_refusal_volumes_unknown, &[]),
+        Vec::new()
+    );
 }

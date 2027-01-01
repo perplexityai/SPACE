@@ -216,6 +216,7 @@ fn main() -> anyhow::Result<()> {
             volume_manager_settings(&ProcessEnvironment)?;
             let config = cli.try_into()?;
             let telemetry = pplx_space_service_host::init_service(SERVICE_NAME)?;
+            pplx_space_volume_settings::report_byok_refusal(&ProcessEnvironment);
             let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
             let result = pplx_space_volmgr::run(config, shutdown_token).await;
             pplx_space_service_host::shutdown_telemetry(telemetry).await;

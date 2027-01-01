@@ -76,6 +76,9 @@ impl From<Cli> for ApiRunConfig {
 async fn main() -> anyhow::Result<()> {
     let config = ApiRunConfig::from(Cli::parse());
     let telemetry = pplx_space_service_host::init_service(config.service_name())?;
+    pplx_space_volume_settings::report_byok_refusal_volumes_unknown(
+        &pplx_space_env_vars::ProcessEnvironment,
+    );
     let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
 
     let result = pplx_space_api::run(config, shutdown_token).await;

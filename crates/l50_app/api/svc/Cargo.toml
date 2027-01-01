@@ -37,8 +37,10 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 # internal
 pplx-space-api = { workspace = true }
+pplx-space-env-vars = { workspace = true }
 pplx-space-service-host = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }
+pplx-space-volume-settings = { workspace = true }
 
 # jemalloc on glibc Linux targets — better fragmentation behavior for the
 # long-running HTTP service than the system glibc allocator.

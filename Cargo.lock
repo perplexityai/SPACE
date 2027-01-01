@@ -5433,8 +5433,10 @@ dependencies = [
  "anyhow",
  "clap",
  "pplx-space-api",
+ "pplx-space-env-vars",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
+ "pplx-space-volume-settings",
  "tikv-jemallocator",
  "tokio",
 ]
@@ -5941,8 +5943,10 @@ dependencies = [
  "anyhow",
  "clap",
  "pplx-space-cluster-controller-server",
+ "pplx-space-env-vars",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
+ "pplx-space-volume-settings",
  "tokio",
 ]
 
@@ -6277,6 +6281,7 @@ dependencies = [
  "pplx-space-tenant-http",
  "pplx-space-test-env",
  "pplx-space-test-hooks",
+ "pplx-space-volume-settings",
  "pplx-space-volume-store",
  "prost",
  "prost-types",
@@ -11657,6 +11662,7 @@ dependencies = [
  "pplx-space-common-jobs",
  "pplx-space-cpu-admission",
  "pplx-space-credmgr-client",
+ "pplx-space-env-vars",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
  "pplx-space-host-layout",
@@ -11681,6 +11687,7 @@ dependencies = [
  "pplx-space-unix-socket-bind",
  "pplx-space-volmgr-client",
  "pplx-space-volmgr-store",
+ "pplx-space-volume-settings",
  "pplx-space-zstd-stream",
  "rstest",
  "rusqlite",
@@ -11787,7 +11794,9 @@ name = "pplx-space-volume-settings"
 version = "0.8.4"
 dependencies = [
  "pplx-space-env-vars",
+ "pplx-space-metrics-emit",
  "thiserror 2.0.20",
+ "tracing",
 ]
 
 [[package]]

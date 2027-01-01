@@ -91,6 +91,7 @@ pub struct VolumeManagerService {
     staging: StagingDir,
     transfer_admission: TransferAdmission,
     peer_authorizer: UdsPeerAuthorizer,
+    byok_volume_encryption: bool,
 }
 
 pub struct VolumeManagerServiceConfig {
@@ -139,6 +140,9 @@ impl VolumeManagerService {
             stream_teardown_timeout: crate::btrfs_receive::TEARDOWN_DRAIN_TIMEOUT,
             staging,
             transfer_admission: TransferAdmission::open(),
+            byok_volume_encryption: pplx_space_volume_settings::byok_volume_encryption(
+                &pplx_space_env_vars::ProcessEnvironment,
+            ),
             peer_authorizer: UdsPeerAuthorizer::new(
                 crate::SERVICE_NAME,
                 [

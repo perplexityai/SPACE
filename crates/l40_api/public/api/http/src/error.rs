@@ -145,6 +145,12 @@ impl PublicApiError {
         Self::bad_request(message).with_status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
     }
 
+    /// An `invalid_request` with status 501: the deployment or organization
+    /// cannot serve this request as configured, and a retry will not help.
+    pub fn not_implemented(message: impl Into<String>) -> Self {
+        Self::bad_request(message).with_status(StatusCode::NOT_IMPLEMENTED)
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::from_contract(
             PublicErrorCode::NotFound,

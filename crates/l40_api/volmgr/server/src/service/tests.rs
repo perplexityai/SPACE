@@ -2908,3 +2908,40 @@ async fn pull_btrfs_receive_treats_node_deadline_exceeded_as_unconfirmed_teardow
         .expect_err("unconfirmed DeadlineExceeded teardown must fail subsequent cancel_transfer");
     assert_eq!(cancel_err.code(), tonic::Code::Aborted);
 }
+
+#[tokio::test]
+async fn attach_is_refused_where_byok_is_required() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut service = test_service(&temp).await;
+    let sandbox = "00000000-0000-4000-8000-000000000001";
+    for (byok_key_id, switch) in [(Some("key-1".to_string()), false), (None, true)] {
+        service.byok_volume_encryption = switch;
+        let refused = VolumeManager::attach_volume(
+            &service,
+            root_request(AttachVolumeRequest {
+                sandbox_id: sandbox.to_string(),
+                user_email: "test@example.com".to_string(),
+                volume: Some(VolumeSpec {
+                    name: "data".to_string(),
+                    s3_bucket: "bucket".to_string(),
+                    s3_prefix: String::new(),
+                    s3_region: "us-east-1".to_string(),
+                    read_only: true,
+                    byok_key_id,
+                }),
+            }),
+        )
+        .await
+        .expect_err("attach must be refused");
+        assert_eq!(refused.code(), tonic::Code::Unimplemented);
+        let attached = VolumeManager::list_volumes(
+            &service,
+            root_request(crate::proto::ListVolumesRequest {
+                sandbox_id: sandbox.to_string(),
+            }),
+        )
+        .await
+        .expect("list");
+        assert_eq!(attached.into_inner().volumes, Vec::new());
+    }
+}

@@ -12,6 +12,11 @@ workspace = true
 
 [dependencies]
 thiserror = { workspace = true }
+tracing = { workspace = true }
 
 # internal
 pplx-space-env-vars = { workspace = true }
+pplx-space-metrics-emit = { workspace = true }
+
+[dev-dependencies]
+pplx-space-metrics-emit = { workspace = true, features = ["test-capture"] }
