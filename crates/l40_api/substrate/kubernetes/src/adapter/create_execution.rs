@@ -50,7 +50,7 @@ impl KubernetesSubstrate {
         let gpu_requested = request
             .gpu
             .is_some_and(pplx_space_substrate::GpuExecutionSpec::is_enabled);
-        let result = self.execute_create_execution_inner(request).await;
+        let result = Box::pin(self.execute_create_execution_inner(request)).await;
         if gpu_requested {
             let outcome = match &result {
                 Ok(_) => crate::metrics::gpu::GpuAdmissionOutcome::Admitted,

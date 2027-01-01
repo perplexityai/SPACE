@@ -1497,8 +1497,22 @@ impl WarmPoolStore {
     where
         for<'a> &'a mut C: Executor<'a>,
     {
-        let row = sqlx::query_scalar::<_, Uuid>(sql!(
-            "SELECT id
+        Ok(Self::lock_open_slot_state_for_delete(tx, slot_id)
+            .await?
+            .is_some())
+    }
+
+    /// Locks an open slot (`warming` or `ready`) for deletion and returns its
+    /// current state. The caller must pass its open transaction.
+    pub async fn lock_open_slot_state_for_delete<C>(
+        tx: &mut C,
+        slot_id: Uuid,
+    ) -> Result<Option<PoolSlotState>>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        let row = sqlx::query_scalar::<_, String>(sql!(
+            "SELECT state
              FROM kubernetes_pool_slots
              WHERE id = $1
                AND state IN ('warming', 'ready')
@@ -1508,7 +1522,45 @@ impl WarmPoolStore {
         .fetch_optional(tx.into_sqlx())
         .await?;
 
-        Ok(row.is_some())
+        row.map(|state| state.parse::<PoolSlotState>()).transpose()
+    }
+
+    /// Checks whether `config_id` has at least `min_ready` other unlocked
+    /// `ready` slots besides `excluding_slot_id`, taking `FOR SHARE` locks on
+    /// them for the remainder of the caller's transaction so concurrent claims
+    /// or deletes cannot drop below `min_ready`.
+    pub async fn has_at_least_other_ready_slots<C>(
+        tx: &mut C,
+        config_id: Uuid,
+        excluding_slot_id: Uuid,
+        min_ready: i64,
+    ) -> Result<bool>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        if min_ready <= 0 {
+            return Ok(true);
+        }
+        let count = sqlx::query_scalar::<_, i64>(sql!(
+            "SELECT COUNT(*)
+             FROM (
+                 SELECT 1
+                 FROM kubernetes_pool_slots
+                 WHERE config_id = $1
+                   AND state = 'ready'
+                   AND id <> $2
+                 ORDER BY id
+                 FOR SHARE SKIP LOCKED
+                 LIMIT $3
+             ) AS other_ready"
+        ))
+        .bind(config_id)
+        .bind(excluding_slot_id)
+        .bind(min_ready)
+        .fetch_one(tx.into_sqlx())
+        .await?;
+
+        Ok(count >= min_ready)
     }
 
     /// The caller must pass its open transaction.
@@ -2027,7 +2079,7 @@ impl WarmPoolStore {
         for<'a> &'a mut C: Executor<'a>,
     {
         let claimed = PoolSlotState::Ready.claim()?;
-        Self::fence_slot_states(tx, slot_id, claimed, &[PoolSlotState::Ready.as_str()]).await
+        Self::fence_slot_states(tx, slot_id, claimed, &[PoolSlotState::Ready.as_str()], None).await
     }
 
     /// Fence an open (`warming` or `ready`) slot into unbound `claimed` so
@@ -2037,13 +2089,26 @@ impl WarmPoolStore {
     where
         for<'a> &'a mut C: Executor<'a>,
     {
+        Self::fence_open_slot_with_pod_uid(tx, slot_id, None).await
+    }
+
+    /// Fences an open slot (`warming` or `ready`) into unbound `claimed`,
+    /// atomically persisting `pod_uid` if the row does not already carry one.
+    pub async fn fence_open_slot_with_pod_uid<C>(
+        tx: &mut C,
+        slot_id: Uuid,
+        pod_uid: Option<&str>,
+    ) -> Result<bool>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
         let claimed = PoolSlotState::Warming.fence()?;
         debug_assert_eq!(claimed, PoolSlotState::Ready.fence()?);
         let states = [
             PoolSlotState::Warming.as_str(),
             PoolSlotState::Ready.as_str(),
         ];
-        Self::fence_slot_states(tx, slot_id, claimed, &states).await
+        Self::fence_slot_states(tx, slot_id, claimed, &states, pod_uid).await
     }
 
     async fn fence_slot_states<C>(
@@ -2051,19 +2116,27 @@ impl WarmPoolStore {
         slot_id: Uuid,
         claimed_state: PoolSlotState,
         allowed_states: &[&str],
+        pod_uid: Option<&str>,
     ) -> Result<bool>
     where
         for<'a> &'a mut C: Executor<'a>,
     {
+        let pod_uid = pod_uid.map(str::trim).filter(|uid| !uid.is_empty());
         let result = sqlx::query(sql!(
             "UPDATE kubernetes_pool_slots
-             SET state = $1, claim_id = NULL, claimed_at = NOW(), updated_at = NOW()
+             SET state = $1,
+                 claim_id = NULL,
+                 claimed_at = NOW(),
+                 pod_uid = COALESCE(NULLIF(BTRIM(pod_uid), ''), $4),
+                 updated_at = NOW()
              WHERE id = $2
-               AND state = ANY($3)"
+               AND state = ANY($3)
+               AND ($4::text IS NULL OR NULLIF(BTRIM(pod_uid), '') IS NULL OR BTRIM(pod_uid) = $4)"
         ))
         .bind(claimed_state.as_str())
         .bind(slot_id)
         .bind(allowed_states)
+        .bind(pod_uid)
         .execute(tx.into_sqlx())
         .await?;
 

@@ -18,13 +18,13 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
 
 use super::{client_live_pods::ClientLivePods, unscheduled_pods::UnscheduledPods};
-use k8s_openapi::api::core::v1::{Container, ContainerStatus, Pod, PodCondition};
+use k8s_openapi::api::core::v1::{Container, ContainerStatus, NodeSelectorTerm, Pod, PodCondition};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::runtime::{reflector, watcher};
 use pplx_space_sandbox_pod::{
@@ -33,9 +33,10 @@ use pplx_space_sandbox_pod::{
     SANDBOX_CLIENT_ID_LABEL, SANDBOX_ENVIRONMENT_ANNOTATION,
     SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION, SANDBOX_EXECUTION_GENERATION_ANNOTATION,
     SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION, SANDBOX_ID_ANNOTATION,
-    SANDBOX_MANAGED_BY_LABEL, SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_POOL_CONFIG_ID_KEY,
-    SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_SLOT_ID_KEY,
-    SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_ID_ANNOTATION,
+    SANDBOX_MANAGED_BY_LABEL, SANDBOX_NETWORK_POLICY_ANNOTATION,
+    SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION, SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
+    SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_POOL_CONFIG_ID_KEY, SANDBOX_POOL_ROLE_KEY,
+    SANDBOX_POOL_SLOT_ID_KEY, SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_ID_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_REASON_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_CHECKPOINT_LOCAL_ARTIFACT_ID_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_MEMORY_LOSS_ANNOTATION,
@@ -43,7 +44,8 @@ use pplx_space_sandbox_pod::{
     SANDBOX_RUNTIME_UPGRADE_TARGET_ENVIRONMENT_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_TARGET_STATE_ANNOTATION,
     SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION, SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION,
-    SANDBOX_TEARDOWN_PROTOCOL_ANNOTATION, SANDBOX_TRACEPARENT_ANNOTATION, is_environment_label_key,
+    SANDBOX_TEARDOWN_PROTOCOL_ANNOTATION, SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION,
+    SANDBOX_TRACEPARENT_ANNOTATION, is_environment_label_key,
 };
 
 /// Declares [`SandboxPodKey`] from one list, so a variant can't exist without
@@ -97,7 +99,6 @@ sandbox_pod_keys! {
     Environment => SANDBOX_ENVIRONMENT_ANNOTATION,
     EnvironmentRequired => SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION,
     ClientId => SANDBOX_CLIENT_ID_LABEL,
-    ExpectedNetworkPolicyRef => SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
 }
 
 impl SandboxPodKey {
@@ -182,6 +183,7 @@ pub struct SandboxPodView {
     resource_version: Option<Box<str>>,
     creation_timestamp: Option<jiff::Timestamp>,
     deleting: bool,
+    has_network_policy_annotations: bool,
     annotations: RetainedKeys,
     labels: RetainedKeys,
     node_name: Option<Box<str>>,
@@ -189,6 +191,7 @@ pub struct SandboxPodView {
     has_kueue_scheduling_gate: bool,
     requests_gpu: bool,
     required_source_pin: bool,
+    required_node_names: Option<Box<[Box<str>]>>,
     requires_environment_label: bool,
     requires_egress_forward_rules_label: bool,
     requires_node_services_ready: bool,
@@ -251,6 +254,10 @@ impl SandboxPodView {
         self.annotation(key).is_some()
     }
 
+    pub fn has_network_policy_annotations(&self) -> bool {
+        self.has_network_policy_annotations
+    }
+
     pub fn label(&self, key: SandboxPodKey) -> Option<&str> {
         find_key(&self.labels, key)
     }
@@ -310,6 +317,14 @@ impl SandboxPodView {
     /// count.
     pub fn has_required_source_pin(&self) -> bool {
         self.required_source_pin
+    }
+
+    /// Allowed Kubernetes node names when every required node-affinity term
+    /// constrains `metadata.name` via `matchFields` (`In`). `None` when there
+    /// are no required terms or at least one term has no `metadata.name` `In`
+    /// constraint.
+    pub fn required_node_names(&self) -> Option<&[Box<str>]> {
+        self.required_node_names.as_deref()
     }
 
     /// Whether a required node-affinity term asks for an environment label
@@ -499,6 +514,7 @@ impl From<Pod> for SandboxPodView {
                     .any(|field| field.key == NODE_NAME_MATCH_FIELD && field.operator == "In")
             })
         });
+        let required_node_names = extract_required_node_names(required_terms);
         let requires_environment_label = required_terms.iter().any(|term| {
             term.match_expressions.as_ref().is_some_and(|expressions| {
                 expressions
@@ -569,6 +585,13 @@ impl From<Pod> for SandboxPodView {
                 .unwrap_or_default()
                 .iter()
                 .any(container_requests_gpu);
+        let has_network_policy_annotations = metadata.annotations.as_ref().is_some_and(|map| {
+            map.contains_key(SANDBOX_NETWORK_POLICY_ANNOTATION)
+                || map.contains_key(SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION)
+                || map.contains_key(SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION)
+                || map.contains_key(SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION)
+                || map.contains_key(SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION)
+        });
         Self {
             name: metadata.name.unwrap_or_default().into(),
             namespace: metadata.namespace.map(Into::into),
@@ -576,6 +599,7 @@ impl From<Pod> for SandboxPodView {
             resource_version: metadata.resource_version.map(Into::into),
             creation_timestamp: metadata.creation_timestamp.map(|time| time.0),
             deleting: metadata.deletion_timestamp.is_some(),
+            has_network_policy_annotations,
             annotations: retain_keys(metadata.annotations),
             labels: retain_keys(metadata.labels),
             node_name: spec.node_name.map(Into::into),
@@ -583,6 +607,7 @@ impl From<Pod> for SandboxPodView {
             has_kueue_scheduling_gate,
             requests_gpu,
             required_source_pin,
+            required_node_names,
             requires_environment_label,
             requires_egress_forward_rules_label,
             requires_node_services_ready,
@@ -605,6 +630,50 @@ impl From<Pod> for SandboxPodView {
             },
         }
     }
+}
+
+fn extract_required_node_names(required_terms: &[NodeSelectorTerm]) -> Option<Box<[Box<str>]>> {
+    if required_terms.is_empty() {
+        return None;
+    }
+    let mut allowed = BTreeSet::new();
+    let mut saw_non_empty_term = false;
+    for term in required_terms {
+        let has_expressions = term
+            .match_expressions
+            .as_deref()
+            .is_some_and(|exprs| !exprs.is_empty());
+        let has_fields = term
+            .match_fields
+            .as_deref()
+            .is_some_and(|fields| !fields.is_empty());
+        if !has_expressions && !has_fields {
+            continue;
+        }
+        saw_non_empty_term = true;
+        let mut term_allowed: Option<BTreeSet<&str>> = None;
+        for field in term
+            .match_fields
+            .iter()
+            .flatten()
+            .filter(|field| field.key == NODE_NAME_MATCH_FIELD && field.operator == "In")
+        {
+            let values: BTreeSet<&str> = field
+                .values
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .filter(|value| !value.is_empty())
+                .collect();
+            term_allowed = Some(match term_allowed {
+                None => values,
+                Some(existing) => existing.intersection(&values).copied().collect(),
+            });
+        }
+        let term_allowed = term_allowed?;
+        allowed.extend(term_allowed.into_iter().map(Box::<str>::from));
+    }
+    saw_non_empty_term.then(|| allowed.into_iter().collect())
 }
 
 fn container_requests_gpu(container: &Container) -> bool {

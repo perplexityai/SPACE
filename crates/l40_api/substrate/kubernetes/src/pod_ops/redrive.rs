@@ -511,31 +511,55 @@ impl KubernetesSubstrate {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn redrive_unschedulable_restore_cross_node_with_predecessor(
         &self,
         path: crate::metrics::sandbox::restore::RedrivePath,
         sandbox: &Sandbox,
         claim: &SandboxExecutionClaim,
         claim_lifecycle: SandboxLifecycle,
+        source: RedriveSource<'_>,
+        caller: RedriveCaller<'_>,
+    ) -> Result<RedriveOutcome, SubstrateError> {
+        self.redrive_unschedulable_restore_cross_node_with_absence(
+            path,
+            sandbox,
+            claim,
+            claim_lifecycle,
+            source,
+            (caller, None),
+        )
+        .await
+    }
+
+    pub(super) async fn redrive_unschedulable_restore_cross_node_with_absence(
+        &self,
+        path: crate::metrics::sandbox::restore::RedrivePath,
+        sandbox: &Sandbox,
+        claim: &SandboxExecutionClaim,
+        claim_lifecycle: SandboxLifecycle,
         (caller_source_node, predecessor_uid, suspend_restore_storage_uri): RedriveSource<'_>,
-        (restore_lease_token, client_id, runtime_upgrade): RedriveCaller<'_>,
+        ((restore_lease_token, client_id, runtime_upgrade), upgrade_absent): (
+            RedriveCaller<'_>,
+            Option<&mut bool>,
+        ),
     ) -> Result<RedriveOutcome, SubstrateError> {
         let mut metric = RedriveMetricGuard {
             path,
             outcome: None,
         };
-        let result = self
-            .redrive_unschedulable_restore_cross_node(
-                sandbox,
-                claim,
-                claim_lifecycle,
-                (caller_source_node, predecessor_uid),
-                suspend_restore_storage_uri,
-                restore_lease_token,
-                client_id,
-                runtime_upgrade,
-            )
-            .await;
+        let result = Box::pin(self.redrive_unschedulable_restore_cross_node(
+            sandbox,
+            claim,
+            claim_lifecycle,
+            (caller_source_node, predecessor_uid),
+            suspend_restore_storage_uri,
+            restore_lease_token,
+            client_id,
+            runtime_upgrade,
+            upgrade_absent,
+        ))
+        .await;
         metric.outcome = Some(redrive_metric_outcome(&result));
         result
     }
@@ -779,6 +803,7 @@ impl KubernetesSubstrate {
         // drives this re-drive.
         client_id: Option<&ClientId>,
         runtime_upgrade: Option<&super::super::pod_runtime_upgrade::PodUpgrade>,
+        upgrade_absent: Option<&mut bool>,
     ) -> Result<RedriveOutcome, SubstrateError> {
         let pod_name = &claim.row.pod_name;
         let activation_attempt_id = claim.row.activation_attempt_id;
@@ -893,6 +918,7 @@ impl KubernetesSubstrate {
         // all**; if a successor appears before our POST, the 409 step-aside
         // below retains it.
         let deleted_uid = live_identity.as_ref().map(|(u, _)| u.clone());
+        let mut predecessor_deleted_by_this_call = false;
         if let Some(mut delete_identity) = live_identity {
             let mut precondition_retries = 0usize;
             loop {
@@ -904,7 +930,11 @@ impl KubernetesSubstrate {
                     .delete_sandbox_pod_for_redrive(pod_name, &uid, &resource_version)
                     .await
                 {
-                    Ok(K8sBlockingDeleteOutcome::Deleted | K8sBlockingDeleteOutcome::NotFound) => {
+                    Ok(K8sBlockingDeleteOutcome::Deleted) => {
+                        predecessor_deleted_by_this_call = true;
+                        break;
+                    }
+                    Ok(K8sBlockingDeleteOutcome::NotFound) => {
                         break;
                     }
                     Ok(K8sBlockingDeleteOutcome::PreconditionFailed) => {
@@ -1103,6 +1133,7 @@ impl KubernetesSubstrate {
         // waits on the pod, and the node's settle rolls back a boot the
         // delete interrupts.
         let mut upgrade_pod_sent = false;
+        let mut post_attempted = false;
         let mut may_abandon_claim = true;
         let redrive_result: Result<RedriveOutcome, SubstrateError> = async {
             // Build the successor context directly: keep the portable S3
@@ -1183,6 +1214,7 @@ impl KubernetesSubstrate {
                 )?;
             }
 
+            post_attempted = true;
             if runtime_upgrade.is_some() {
                 upgrade_pod_sent = true;
                 claim_guard.disarm();
@@ -1351,8 +1383,8 @@ impl KubernetesSubstrate {
                 // retirement CASes on `creating + pod_uid IS NULL + pod_ip IS
                 // NULL`, so a row a concurrent attempt already materialized is
                 // never touched.
-                if may_abandon_claim
-                    && let Err(abandon_error) = self
+                if may_abandon_claim {
+                    match self
                         .store
                         .abandon_claim_at((
                             (sandbox.id, claim.row.generation),
@@ -1360,13 +1392,26 @@ impl KubernetesSubstrate {
                             Some(claim_updated_at),
                         ))
                         .await
-                {
-                    tracing::warn!(
-                        sandbox_id = %sandbox.id,
-                        generation = claim.row.generation,
-                        error = %abandon_error,
-                        "failed to retire creating claim after cross-node re-drive failure"
-                    );
+                    {
+                        Ok(true)
+                            if claim.created
+                                && predecessor_deleted_by_this_call
+                                && !post_attempted =>
+                        {
+                            if let Some(absent) = upgrade_absent {
+                                *absent = true;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(abandon_error) => {
+                            tracing::warn!(
+                                sandbox_id = %sandbox.id,
+                                generation = claim.row.generation,
+                                error = %abandon_error,
+                                "failed to retire creating claim after cross-node re-drive failure"
+                            );
+                        }
+                    }
                 }
                 Err(err)
             }
