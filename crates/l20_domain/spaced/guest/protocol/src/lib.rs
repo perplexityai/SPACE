@@ -17,12 +17,23 @@ pub mod proto {
         tonic::include_proto!("space.spaced.operations.v1");
     }
     pub mod bridge_guest {
+        #![allow(
+            clippy::allow_attributes_without_reason,
+            reason = "tonic and prost emit bare allows"
+        )]
         // Legacy stat/list messages remain part of the deployed wire contract.
-        #![allow(deprecated)]
+        #![allow(
+            deprecated,
+            reason = "legacy stat and list messages remain part of the deployed wire contract"
+        )]
         tonic::include_proto!("space.spaced.bridge.guest.v1");
         pub use super::operations::*;
     }
     pub mod worker {
+        #![allow(
+            clippy::allow_attributes_without_reason,
+            reason = "tonic and prost emit bare allows"
+        )]
         tonic::include_proto!("space.spaced.worker.v1");
     }
 }

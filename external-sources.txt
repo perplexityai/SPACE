@@ -1,0 +1,410 @@
+# Where outside code comes from: one line per source, per file.
+# Regenerate with `cargo arch --write-external-sources`. A person reviews every
+# change to this file.
+.github/actions/bazel-diff-gate/install-bazel-diff.sh: BAZEL_DIFF_SHA256=271a9180644eb1a400faa5032426f8ad01e375874d10df8aa08660f911585314
+.github/actions/bazel-diff-gate/install-bazel-diff.sh: BAZEL_DIFF_VERSION=v83.0.0
+.github/actions/bazel-diff-gate/install-bazel-diff.sh: checksum 271a9180644eb1a400faa5032426f8ad01e375874d10df8aa08660f911585314
+.github/actions/bazel-diff-gate/install-bazel-diff.sh: https://github.com/Tinder/bazel-diff/releases/download/${BAZEL_DIFF_VERSION}/${BAZEL_DIFF_ASSET}
+Cargo.lock: sqlx git+https://github.com/launchbadge/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c
+Cargo.lock: sqlx-core git+https://github.com/launchbadge/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c
+Cargo.lock: sqlx-macros git+https://github.com/launchbadge/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c
+Cargo.lock: sqlx-macros-core git+https://github.com/launchbadge/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c
+Cargo.lock: sqlx-mysql git+https://github.com/launchbadge/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c
+Cargo.lock: sqlx-postgres git+https://github.com/launchbadge/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c
+Cargo.lock: sqlx-sqlite git+https://github.com/launchbadge/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c
+MODULE.bazel: apt.from_lock(name = "guest_kernel_qemu_apt", lock = "//bazel/guest_kernel:guest_kernel_qemu_apt.lock.json", manifest = "//bazel/guest_kernel:guest_kernel_qemu_apt.yaml")
+MODULE.bazel: apt.from_lock(name = "guest_kernel_toolchain_apt", lock = "//bazel/guest_kernel:guest_kernel_toolchain_apt.lock.json", manifest = "//bazel/guest_kernel:guest_kernel_toolchain_apt.yaml")
+MODULE.bazel: apt.from_lock(name = "ui_chromium_apt", lock = "//ui/tests:ui_chromium_apt.lock.json", manifest = "//ui/tests:ui_chromium_apt.yaml")
+MODULE.bazel: apt.from_lock(name = "worker_noble_apt", lock = "//bazel/worker:worker_noble_apt.lock.json", manifest = "//bazel/worker:worker_noble_apt.yaml")
+MODULE.bazel: archive_override(module_name = "gazelle_py", integrity = "sha256-MhzpprTalXGB9KuMqmbSKJLxAb10l5TWjjwF4ig7sxI=", strip_prefix = "gazelle_py-0.8.16", urls = ["https://github.com/perplexityai/gazelle_py/releases/download/v0.8.16/gazelle_py-v0.8.16.tar.gz"])
+MODULE.bazel: archive_override(module_name = "gazelle_rs", integrity = "sha256-sQ/NvYOy5W2StdPkePj+F9bFwPzqZ7hVvcv9JK3f2ss=", strip_prefix = "gazelle_rs-1.5.0", urls = ["https://github.com/perplexityai/gazelle_rs/releases/download/v1.5.0/gazelle_rs-v1.5.0.tar.gz"])
+MODULE.bazel: archive_override(module_name = "perplexity_rules_distroless", integrity = "sha256-tzkQCtVO3xHaKDMSgPR/qwwqL0pjX+DeQ3CZfyfoXCg=", strip_prefix = "rules_distroless-16821e094918084e6e7a4c52c98c5428462e839b", urls = ["https://github.com/perplexityai/rules_distroless/archive/16821e094918084e6e7a4c52c98c5428462e839b.tar.gz"])
+MODULE.bazel: archive_override(module_name = "rules_systemtest", integrity = "sha256-oUm5mMeMHrKifk+E5SuRi/1B78Mb14MgMnuTLtZaYJo=", patch_strip = 1, patches = ["//bazel/patches:rules-systemtest-env-inherit.patch"], strip_prefix = "rules_systemtest-76895139dfe35e6c59ae2f76228103bd401d2ac0", urls = ["https://github.com/hermeticbuild/rules_systemtest/archive/76895139dfe35e6c59ae2f76228103bd401d2ac0.tar.gz"])
+MODULE.bazel: archive_override(module_name = "rules_systemtest_src", integrity = "sha256-oUm5mMeMHrKifk+E5SuRi/1B78Mb14MgMnuTLtZaYJo=", strip_prefix = "rules_systemtest-76895139dfe35e6c59ae2f76228103bd401d2ac0/src", urls = ["https://github.com/hermeticbuild/rules_systemtest/archive/76895139dfe35e6c59ae2f76228103bd401d2ac0.tar.gz"])
+MODULE.bazel: crate.from_cargo(name = "space_crates", cargo_lock = "//:Cargo.lock", cargo_toml = "//:Cargo.toml", generate_lint_config = True, platform_triples = ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"])
+MODULE.bazel: go_deps.from_file(go_mod = "//shim:go.mod")
+MODULE.bazel: go_deps.module(path = "google.golang.org/grpc/cmd/protoc-gen-go-grpc", sum = "h1:/WILD1UcXj/ujCxgoL/DvRgt2CP3txG8+FwkUbb9110=", version = "v1.6.1")
+MODULE.bazel: go_deps_dev.archive_override(path = "google.golang.org/protobuf", sha256 = "517b935001f3d43640489cd1aab531a3ed5927fb34379fa6cb1c1a514e9cb8e8", strip_prefix = "protobuf-go-1.36.11", urls = ["https://github.com/protocolbuffers/protobuf-go/archive/refs/tags/v1.36.11.tar.gz"])
+MODULE.bazel: go_sdk.download(version = "1.26.0")
+MODULE.bazel: http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+MODULE.bazel: http_archive(name = "aws_cli_linux_x86_64", build_file_content = """\nfilegroup(\n    name = "dist",\n    srcs = glob(\n        ["aws/dist/**"],\n        exclude = [\n            "aws/dist/awscli/examples/**",\n            "aws/dist/awscli/topics/**",\n            "aws/dist/aws_completer",\n        ],\n    ),\n    visibility = ["//visibility:public"],\n)\n""", dev_dependency = True, sha256 = "15daae6cc803984064e3d4be9cfd07c4ae8ea703633c0a0b67acc6e321f706a3", urls = ["https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.27.41.zip"])
+MODULE.bazel: http_archive(name = "btrfs_progs_src", build_file = "//bazel/worker:btrfs_progs.BUILD.bazel", dev_dependency = True, sha256 = "d37b63403d25fe025704c758e6a3da0979ae50c30c5f02aa78e4410e7b346e3a", strip_prefix = "btrfs-progs-v7.3", urls = ["https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v7.3.tar.xz"])
+MODULE.bazel: http_archive(name = "cargo_deny_darwin_arm64", build_file_content = """\nexports_files(["cargo-deny"])\n""", dev_dependency = True, sha256 = "fe67d82a10d8597a3549364cb733a3f9cc1bfff9031b7ae46384a9f2a72090c3", strip_prefix = "cargo-deny-0.20.2-aarch64-apple-darwin", urls = ["https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-apple-darwin.tar.gz"])
+MODULE.bazel: http_archive(name = "cargo_deny_darwin_x86_64", build_file_content = """\nexports_files(["cargo-deny"])\n""", dev_dependency = True, sha256 = "248da7f581724e470071990c088ffc55c811981715f4cbdb258621fb79f8b7a6", strip_prefix = "cargo-deny-0.20.2-x86_64-apple-darwin", urls = ["https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-apple-darwin.tar.gz"])
+MODULE.bazel: http_archive(name = "cargo_deny_linux_aarch64", build_file_content = """\nexports_files(["cargo-deny"])\n""", dev_dependency = True, sha256 = "995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d", strip_prefix = "cargo-deny-0.20.2-aarch64-unknown-linux-musl", urls = ["https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-unknown-linux-musl.tar.gz"])
+MODULE.bazel: http_archive(name = "cargo_deny_linux_x86_64", build_file_content = """\nexports_files(["cargo-deny"])\n""", dev_dependency = True, sha256 = "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f", strip_prefix = "cargo-deny-0.20.2-x86_64-unknown-linux-musl", urls = ["https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz"])
+MODULE.bazel: http_archive(name = "cargo_vet_darwin_arm64", build_file_content = """\nexports_files(["cargo-vet"])\n""", dev_dependency = True, sha256 = "fdbd9cdff575bb3f326482d9e899c13236c90714291fce623c2afee0832d81da", strip_prefix = "cargo-vet-aarch64-apple-darwin", urls = ["https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-aarch64-apple-darwin.tar.xz"])
+MODULE.bazel: http_archive(name = "cargo_vet_darwin_x86_64", build_file_content = """\nexports_files(["cargo-vet"])\n""", dev_dependency = True, sha256 = "0ce829e233d8b72dff82cadfa635c3cdb87cd361a624811c8566199994a04fc9", strip_prefix = "cargo-vet-x86_64-apple-darwin", urls = ["https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-x86_64-apple-darwin.tar.xz"])
+MODULE.bazel: http_archive(name = "cargo_vet_linux_x86_64", build_file_content = """\nexports_files(["cargo-vet"])\n""", dev_dependency = True, sha256 = "b4f365ae6acf5f4600e3d4f39102e1ea01228e8b91690ca928324a0aadc267ae", strip_prefix = "cargo-vet-x86_64-unknown-linux-gnu", urls = ["https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-x86_64-unknown-linux-gnu.tar.xz"])
+MODULE.bazel: http_archive(name = "grpcurl_linux_arm64", build_file_content = """\nexports_files(["grpcurl"], visibility = ["//visibility:public"])\n""", dev_dependency = True, sha256 = "b20a00c1cb82ab81ec32696766d4076e99b4cb5ca0823a71767ba64dbea0f263", urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_linux_arm64.tar.gz"])
+MODULE.bazel: http_archive(name = "grpcurl_linux_x86_64", build_file_content = """\nexports_files(["grpcurl"], visibility = ["//visibility:public"])\n""", dev_dependency = True, sha256 = "a926b62a85787ccf73ef8736b3ae554f1242e39d92bb8767a79d6dd23b11d1d5", urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_linux_x86_64.tar.gz"])
+MODULE.bazel: http_archive(name = "grpcurl_osx_arm64", build_file_content = """\nexports_files(["grpcurl"], visibility = ["//visibility:public"])\n""", dev_dependency = True, sha256 = "d8391485e99a728a3a4e82af3fd621f9fdea0c417a74e5122803ad20b207b623", urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_osx_arm64.tar.gz"])
+MODULE.bazel: http_archive(name = "grpcurl_osx_x86_64", build_file_content = """\nexports_files(["grpcurl"], visibility = ["//visibility:public"])\n""", dev_dependency = True, sha256 = "246a6669e58c282dcaf0e9dcb06dd1c8681833d59df24eb83d3123ec64c2d2e5", urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_osx_x86_64.tar.gz"])
+MODULE.bazel: http_archive(name = "mdbook_darwin_arm64", build_file_content = """\nexports_files(["mdbook"])\n""", dev_dependency = True, sha256 = "4aee6a8ff54dc59fbe9bcf1c38b8f58583fba63535dff7a5ec8205f0cffc3fd4", urls = ["https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-aarch64-apple-darwin.tar.gz"])
+MODULE.bazel: http_archive(name = "mdbook_darwin_x86_64", build_file_content = """\nexports_files(["mdbook"])\n""", dev_dependency = True, sha256 = "4768a2a3cd6bff139feffd855dd8fb82ee356ecf822ae12ed9abcbde0633205b", urls = ["https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-x86_64-apple-darwin.tar.gz"])
+MODULE.bazel: http_archive(name = "mdbook_linux_aarch64", build_file_content = """\nexports_files(["mdbook"])\n""", dev_dependency = True, sha256 = "7273dda980915a1e2f114d63d432aa6284551e37f0358e3ce7653d1e49e6fa3f", urls = ["https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-aarch64-unknown-linux-musl.tar.gz"])
+MODULE.bazel: http_archive(name = "mdbook_linux_x86_64", build_file_content = """\nexports_files(["mdbook"])\n""", dev_dependency = True, sha256 = "c96bdabf3754d9e016fb803c1565a41050434479b2dc1e02a87c8d0da7524c6c", urls = ["https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-x86_64-unknown-linux-musl.tar.gz"])
+MODULE.bazel: http_archive(name = "packer_1_15_3_darwin_arm64", build_file_content = 'exports_files(["packer"])\n', dev_dependency = True, sha256 = "cca1601f2d187b084aa875183ae70e85521df0475fc0f61a7380e46df8980289", urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_darwin_arm64.zip"])
+MODULE.bazel: http_archive(name = "packer_1_15_3_darwin_x86_64", build_file_content = 'exports_files(["packer"])\n', dev_dependency = True, sha256 = "7718bee4a580d7c486263f10a28d00db7e8c600af08102ae118592ee30a50892", urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_darwin_amd64.zip"])
+MODULE.bazel: http_archive(name = "packer_1_15_3_linux_aarch64", build_file_content = 'exports_files(["packer"])\n', dev_dependency = True, sha256 = "ebf06f8f30a7e3bc69fa33ac8a5dfffefd70187df4541cccc6ef3f325b8ae4f1", urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_linux_arm64.zip"])
+MODULE.bazel: http_archive(name = "packer_1_15_3_linux_x86_64", build_file_content = 'exports_files(["packer"])\n', dev_dependency = True, sha256 = "9ed712c9a8f223c7985d7d21c6b65744bf1c66b8aca333232b96f5ae3fd9c90d", urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_linux_amd64.zip"])
+MODULE.bazel: http_archive(name = "packer_plugin_amazon_1_8_2_darwin_arm64", build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_darwin_arm64"])\n', dev_dependency = True, sha256 = "f0bfdedf37d840d82f2a9a75445d2878ee6561d5fa2158a4def1d2970d088f34", urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_darwin_arm64.zip"])
+MODULE.bazel: http_archive(name = "packer_plugin_amazon_1_8_2_darwin_x86_64", build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_darwin_amd64"])\n', dev_dependency = True, sha256 = "92d6ca4c8e60eab97b514a1d96a7531e52ad5be7cbd295c301efe621aba032e1", urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_darwin_amd64.zip"])
+MODULE.bazel: http_archive(name = "packer_plugin_amazon_1_8_2_linux_aarch64", build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_linux_arm64"])\n', dev_dependency = True, sha256 = "2887caaabb783ae4e98a6266e34ad7af700924ee9cad9e49b316f85a3fa388f6", urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_linux_arm64.zip"])
+MODULE.bazel: http_archive(name = "packer_plugin_amazon_1_8_2_linux_x86_64", build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_linux_amd64"])\n', dev_dependency = True, sha256 = "1b0f7af5fec3cfdb843c3dcf2fb9ab70bc634e6e27670893890af42b4a73e8bd", urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_linux_amd64.zip"])
+MODULE.bazel: http_archive(name = "postgresql_darwin_arm64", build_file = "//bazel/itest:postgres.BUILD.bazel", dev_dependency = True, sha256 = "b7f002d554cd8a916d189e24b8f885d088b7909bb6d2de092f82c10274cb8251", strip_prefix = "postgresql-16.16.0-aarch64-apple-darwin", urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-aarch64-apple-darwin.tar.gz"])
+MODULE.bazel: http_archive(name = "postgresql_linux_aarch64", build_file = "//bazel/itest:postgres.BUILD.bazel", dev_dependency = True, sha256 = "05f13472e1da9df11e801fc7b1ad92408ba02fb6af7f7cbaffd346934a5e5b0a", strip_prefix = "postgresql-16.16.0-aarch64-unknown-linux-gnu", urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-aarch64-unknown-linux-gnu.tar.gz"])
+MODULE.bazel: http_archive(name = "postgresql_linux_x86_64", build_file = "//bazel/itest:postgres.BUILD.bazel", dev_dependency = True, sha256 = "f668fbc685cdcb71d6a82f57035bed7d97b059e2d8a1d3adf317ec36c5e861d2", strip_prefix = "postgresql-16.16.0-x86_64-unknown-linux-gnu", urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-x86_64-unknown-linux-gnu.tar.gz"])
+MODULE.bazel: http_archive(name = "protoc_35_0_darwin_arm64", build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT, dev_dependency = True, sha256 = "45444963204757fd3e2fbe304bc1fdadfb488d8556ff099c4cc06575eab88976", urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-osx-aarch_64.zip"])
+MODULE.bazel: http_archive(name = "protoc_35_0_darwin_x86_64", build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT, dev_dependency = True, sha256 = "3580c2d115fccb5b0239960c8f70f8da14787b1973a46b2f39c315ad71c11e01", urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-osx-x86_64.zip"])
+MODULE.bazel: http_archive(name = "protoc_35_0_linux_aarch64", build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT, dev_dependency = True, sha256 = "36b518ac14d90351cc6598228ed2bbe5afe4e357b1af470b07e0ec1609875de2", urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-linux-aarch_64.zip"])
+MODULE.bazel: http_archive(name = "protoc_35_0_linux_x86_64", build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT, dev_dependency = True, sha256 = "a45cda0989c17dd950db55f6fbe1e5814c50fda08e87aa422980ac1f89dddbbc", urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-linux-x86_64.zip"])
+MODULE.bazel: http_archive(name = "shellcheck_0_11_0_darwin_arm64", build_file_content = 'exports_files(["shellcheck"])\n', dev_dependency = True, sha256 = "339b930feb1ea764467013cc1f72d09cd6b869ebf1013296ba9055ab2ffbd26f", strip_prefix = "shellcheck-v0.11.0", urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.darwin.aarch64.tar.gz"])
+MODULE.bazel: http_archive(name = "shellcheck_0_11_0_darwin_x86_64", build_file_content = 'exports_files(["shellcheck"])\n', dev_dependency = True, sha256 = "c2c15e08df0e8fbc374c335b230a7ee958c313fa5714817a59aa59f1aa594f51", strip_prefix = "shellcheck-v0.11.0", urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.darwin.x86_64.tar.gz"])
+MODULE.bazel: http_archive(name = "shellcheck_0_11_0_linux_aarch64", build_file_content = 'exports_files(["shellcheck"])\n', dev_dependency = True, sha256 = "68a8133197a50beb8803f8d42f9908d1af1c5540d4bb05fdfca8c1fa47decefc", strip_prefix = "shellcheck-v0.11.0", urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.aarch64.tar.gz"])
+MODULE.bazel: http_archive(name = "shellcheck_0_11_0_linux_x86_64", build_file_content = 'exports_files(["shellcheck"])\n', dev_dependency = True, sha256 = "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6", strip_prefix = "shellcheck-v0.11.0", urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.gz"])
+MODULE.bazel: http_archive(name = "terraform_1_14_9_darwin_arm64", build_file_content = 'exports_files(["terraform"])\n', dev_dependency = True, sha256 = "5bc0b11b7a63c8984a41d82523356df46f7833c2e9651a39a7f8919422de5cde", urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_darwin_arm64.zip"])
+MODULE.bazel: http_archive(name = "terraform_1_14_9_darwin_x86_64", build_file_content = 'exports_files(["terraform"])\n', dev_dependency = True, sha256 = "c15326e1af102d2767d40208a0157d1402057f80192991f56803b66457304cf3", urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_darwin_amd64.zip"])
+MODULE.bazel: http_archive(name = "terraform_1_14_9_linux_aarch64", build_file_content = 'exports_files(["terraform"])\n', dev_dependency = True, sha256 = "863002085b886453795d9ff4b8989b8468784478150b70ba8a1df3e3ad66da99", urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_linux_arm64.zip"])
+MODULE.bazel: http_archive(name = "terraform_1_14_9_linux_x86_64", build_file_content = 'exports_files(["terraform"])\n', dev_dependency = True, sha256 = "2e5cffc20a0b48a67a76268723bd5a10b8666f69b2aa4f04906e206726bedd63", urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_linux_amd64.zip"])
+MODULE.bazel: http_archive(name = "util_linux_src", build_file = "//bazel/worker:util_linux.BUILD.bazel", dev_dependency = True, sha256 = "5c1daf733b04e9859afdc3bd87cc481180ee0f88b5c0946b16fdec931975fb79", strip_prefix = "util-linux-2.40.4", urls = ["https://www.kernel.org/pub/linux/utils/util-linux/v2.40/util-linux-2.40.4.tar.xz"])
+MODULE.bazel: http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+MODULE.bazel: http_file(name = "ca_certificates_bundle", dev_dependency = True, downloaded_file_path = "ca-certificates.crt", sha256 = "f1407d974c5ed87d544bd931a278232e13925177e239fca370619aba63c757b4", urls = ["https://curl.se/ca/cacert-2025-12-02.pem"])
+MODULE.bazel: http_file(name = "chromium_headless_shell_1248_linux_x86_64", dev_dependency = True, downloaded_file_path = "chrome-headless-shell-linux64.zip", sha256 = "c3e50596aef52c58f8fda3c6b3411c33d34c88b177b3ed1c2243359fd3b8ba20", urls = ["https://cdn.playwright.dev/builds/cft/156.0.8078.4/linux64/chrome-headless-shell-linux64.zip"])
+MODULE.bazel: http_file(name = "datadog_helm_chart", dev_dependency = True, downloaded_file_path = "datadog-3.233.0.tgz", sha256 = "4a2d2fa9b1e5f40ca077b4ceef2dc704affccbd0c4dff28bb0e889b15da7c2a6", urls = ["https://github.com/DataDog/helm-charts/releases/download/datadog-3.233.0/datadog-3.233.0.tgz"])
+MODULE.bazel: http_file(name = "grpc_health_probe_linux_amd64", dev_dependency = True, downloaded_file_path = "grpc_health_probe", executable = True, sha256 = "ceeacfc858929b223f90a823e7da46ab34605ec7c2a9ee1dd272fa9e4fedf5e6", urls = ["https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/v0.4.48/grpc_health_probe-linux-amd64"])
+MODULE.bazel: http_file(name = "grpc_health_probe_linux_arm64", dev_dependency = True, downloaded_file_path = "grpc_health_probe", executable = True, sha256 = "98792fd8c3356991735df46c8d1fe415d7825ff7a988ac2ba18159ed801097a4", urls = ["https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/v0.4.48/grpc_health_probe-linux-arm64"])
+MODULE.bazel: http_file(name = "guest_kernel_base_config_aarch64", dev_dependency = True, downloaded_file_path = "vmlinux-6.1.155-aarch64.config", sha256 = "3bf796f6dd0d2449d596d688ea5be1a0996e3ed3f404f0cc1116d3a8fa1bc3a2", urls = ["https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-6.1.155.config"])
+MODULE.bazel: http_file(name = "guest_kernel_base_config_x86_64", dev_dependency = True, downloaded_file_path = "vmlinux-6.1.155-x86_64.config", sha256 = "024b2aae62fe7131f9a9ab80f27619c882c0a37265dd105adae01d2867bef7c3", urls = ["https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155.config"])
+MODULE.bazel: http_file(name = "guest_kernel_source", dev_dependency = True, downloaded_file_path = "linux-6.1.155.tar.gz", sha256 = "ceb46180eff2f733b8e95ac641d3640fca6473cb72dc48064a6fd39d16e696cf", urls = ["https://github.com/amazonlinux/linux/archive/069c93d2b7bddda87c472453c38c450faf86f999.tar.gz"])
+MODULE.bazel: http_file(name = "kind_darwin_arm64", dev_dependency = True, downloaded_file_path = "kind", executable = True, sha256 = "ceaf40df1d1551c481fb50e3deb5c3deecad5fd599df5469626b70ddf52a1518", urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-darwin-arm64"])
+MODULE.bazel: http_file(name = "kind_darwin_x86_64", dev_dependency = True, downloaded_file_path = "kind", executable = True, sha256 = "4f0b6e3b88bdc66d922c08469f05ef507d4903dd236e6319199bb9c868eed274", urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-darwin-amd64"])
+MODULE.bazel: http_file(name = "kind_linux_aarch64", dev_dependency = True, downloaded_file_path = "kind", executable = True, sha256 = "7ea2de9d2d190022ed4a8a4e3ac0636c8a455e460b9a13ccf19f15d07f4f00eb", urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-arm64"])
+MODULE.bazel: http_file(name = "kind_linux_x86_64", dev_dependency = True, downloaded_file_path = "kind", executable = True, sha256 = "517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889", urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64"])
+MODULE.bazel: http_file(name = "kubectl_darwin_arm64", dev_dependency = True, downloaded_file_path = "kubectl", executable = True, sha256 = "cf699c56340dc775230fde4ef84237d27563ea6ef52164c7d078072b586c3918", urls = ["https://dl.k8s.io/release/v1.35.0/bin/darwin/arm64/kubectl"])
+MODULE.bazel: http_file(name = "kubectl_darwin_x86_64", dev_dependency = True, downloaded_file_path = "kubectl", executable = True, sha256 = "2447cb78911b10a667202b078eeb30541ec78d1280c3682921dc81607e148d96", urls = ["https://dl.k8s.io/release/v1.35.0/bin/darwin/amd64/kubectl"])
+MODULE.bazel: http_file(name = "kubectl_linux_aarch64", dev_dependency = True, downloaded_file_path = "kubectl", executable = True, sha256 = "58f82f9fe796c375c5c4b8439850b0f3f4d401a52434052f2df46035a8789e25", urls = ["https://dl.k8s.io/release/v1.35.0/bin/linux/arm64/kubectl"])
+MODULE.bazel: http_file(name = "kubectl_linux_x86_64", dev_dependency = True, downloaded_file_path = "kubectl", executable = True, sha256 = "a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989", urls = ["https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl"])
+MODULE.bazel: http_file(name = "lefthook_darwin_arm64", dev_dependency = True, downloaded_file_path = "lefthook", executable = True, sha256 = "f76e07a5794decab594d5aa7f3b64b80228c2d5ff29e90dd341ab10a263c6ad0", urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_arm64"])
+MODULE.bazel: http_file(name = "lefthook_darwin_x86_64", dev_dependency = True, downloaded_file_path = "lefthook", executable = True, sha256 = "c219124f3f00cb8fb522b2557166d9297850006636558c95efbeb3776ac1e3c7", urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_x86_64"])
+MODULE.bazel: http_file(name = "lefthook_linux_aarch64", dev_dependency = True, downloaded_file_path = "lefthook", executable = True, sha256 = "260f8579a3e616a748b480dc2af7730d0436a835fe657fb9e42c9bc34b252395", urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_Linux_aarch64"])
+MODULE.bazel: http_file(name = "lefthook_linux_x86_64", dev_dependency = True, downloaded_file_path = "lefthook", executable = True, sha256 = "1e3fa8e82f7088a3a80811d32c2aeab3867b010c0fc184ef29cea8973a2caab4", urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_Linux_x86_64"])
+MODULE.bazel: http_file(name = "openapi_generator_cli", dev_dependency = True, downloaded_file_path = "openapi-generator-cli-7.25.0.jar", sha256 = "41ce4f6b07f196676439d710759fa1ced7a08066d06ff1bf314681470289efae", urls = ["https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/7.25.0/openapi-generator-cli-7.25.0.jar"])
+MODULE.bazel: http_file(name = "squawk_darwin_arm64", dev_dependency = True, downloaded_file_path = "squawk", executable = True, sha256 = "209158e42765fb6b2aeb5afff7ddd012f7a03d6bca06f0339204af87c45b5a52", urls = ["https://github.com/sbdchd/squawk/releases/download/v2.69.0/squawk-darwin-arm64"])
+MODULE.bazel: http_file(name = "squawk_darwin_x86_64", dev_dependency = True, downloaded_file_path = "squawk", executable = True, sha256 = "69de36b42e05363cab5933b98bfb7e3a59038b6a3677c97e2abe10d82928d444", urls = ["https://github.com/sbdchd/squawk/releases/download/v2.69.0/squawk-darwin-x64"])
+MODULE.bazel: http_file(name = "squawk_linux_aarch64", dev_dependency = True, downloaded_file_path = "squawk", executable = True, sha256 = "62ff9bc40a77a10b0a5b3784e81dbeca6b1c4225acf707791006a1d1feb59183", urls = ["https://github.com/sbdchd/squawk/releases/download/v2.69.0/squawk-linux-arm64"])
+MODULE.bazel: http_file(name = "squawk_linux_x86_64", dev_dependency = True, downloaded_file_path = "squawk", executable = True, sha256 = "9af8b2b54135ab236389122bce6c9edc40a8db4347e77d19079f19dcceddc737", urls = ["https://github.com/sbdchd/squawk/releases/download/v2.69.0/squawk-linux-x64"])
+MODULE.bazel: http_file(name = "tls_authority_identity_cert", dev_dependency = True, downloaded_file_path = "cert.pem", sha256 = "0294b5beca73f9509197621194cf68926fcf96f90f7c1b0bbd8de2372accd1fe", urls = ["https://raw.githubusercontent.com/appcove/127-0-0-1.dev/ed2033f452f389d6701d564123e440ed118543b8/cert.pem"])
+MODULE.bazel: http_file(name = "tls_authority_identity_key", dev_dependency = True, downloaded_file_path = "key.pem", sha256 = "38d486a39fc236573de43d463fcd74ed94c74a041f743c2d0a4f05d6a6357ef2", urls = ["https://raw.githubusercontent.com/appcove/127-0-0-1.dev/ed2033f452f389d6701d564123e440ed118543b8/key.pem"])
+MODULE.bazel: http_file(name = "tls_authority_identity_license", dev_dependency = True, downloaded_file_path = "LICENSE", sha256 = "0a95cdc913f29607f99ef2c520d413e49c839d9ec15117e3ef9724bb1dbf8a72", urls = ["https://raw.githubusercontent.com/appcove/127-0-0-1.dev/ed2033f452f389d6701d564123e440ed118543b8/LICENSE"])
+MODULE.bazel: include("//bazel:crates.MODULE.bazel")
+MODULE.bazel: npm.npm_translate_lock(name = "npm", pnpm_lock = "//:pnpm-lock.yaml", verify_node_modules_ignored = "//:.bazelignore")
+MODULE.bazel: oci.pull(name = "oci_debian_bookworm_slim", digest = "sha256:f3034a6ec3c1205360777c4aae76234998866ad18806ae62b63a3f84ccad782b", image = "docker.io/library/debian")
+MODULE.bazel: oci.pull(name = "oci_kindest_node", digest = "sha256:ede5bb6984830375d264e41b7169d03643f586d3e35316bf5229eaeb12bb18e0", image = "docker.io/kindest/node")
+MODULE.bazel: oci.pull(name = "oci_node_22_bookworm_slim", digest = "sha256:25330af3531fb5e23318554a0aa911125b6e91b1b777edf7655501d207c067a2", image = "docker.io/library/node")
+MODULE.bazel: oci.pull(name = "oci_python_3_14_slim", digest = "sha256:7bf6c3111fe094f8ee1a1cbcdc63c4cfb345b0e3df42d5aa9a90b3b4b022ab6d", image = "docker.io/library/python")
+MODULE.bazel: oci.pull(name = "oci_ubuntu_24_04", digest = "sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b", image = "public.ecr.aws/ubuntu/ubuntu")
+MODULE.bazel: pip.parse(hub_name = "pip", python_version = "3.11", requirements_lock = "//bazel:requirements_test.txt")
+MODULE.bazel: seed_apt.from_lock(name = "seed_resolute_apt", lock = "//bazel/seed:seed_resolute_apt.lock.json", manifest = "//bazel/seed:seed_resolute_apt.yaml")
+MODULE.bazel: single_version_override(module_name = "rules_rs", patch_strip = 1, patches = ["//bazel/patches:rules-rs-cfg-and-optional-deps.patch"])
+ci/Dockerfile.ci: CARGO_DENY_VERSION=0.20.2
+ci/Dockerfile.ci: CARGO_DENY_X86_64_SHA256=9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+ci/Dockerfile.ci: CARGO_NEXTEST_VERSION=0.9.133
+ci/Dockerfile.ci: CARGO_NEXTEST_X86_64_SHA256=a9f992321e8759818400d93abb9477b4b11422d18d216e8d208505bd73454103
+ci/Dockerfile.ci: CARGO_VET_VERSION=0.10.2
+ci/Dockerfile.ci: DEBIAN_SNAPSHOT=20260803T000000Z
+ci/Dockerfile.ci: DOCKER_BUILDX_VERSION=v0.30.1
+ci/Dockerfile.ci: DOCKER_BUILDX_X86_64_SHA256=c37114fcd034025ec68e224657c8a5a850df472ded3ddcbca75ad3a7ebb9710d
+ci/Dockerfile.ci: FROM docker.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+ci/Dockerfile.ci: FROM public.ecr.aws/ubuntu/ubuntu:24.04 AS space-btrfs-progs
+ci/Dockerfile.ci: GO_VERSION=1.25.0
+ci/Dockerfile.ci: GO_X86_64_SHA256=2852af0cb20a13139b3448992e69b868e50ed0f8a1e5940ee1de9e19a123b613
+ci/Dockerfile.ci: HELM_VERSION=v3.18.0
+ci/Dockerfile.ci: HELM_X86_64_SHA256=961e587fc2c03807f8a99ac25ef063fa9e6915f1894729399cbb95d2a79af931
+ci/Dockerfile.ci: PROTOC_GEN_GO_GRPC_VERSION=v1.6.1
+ci/Dockerfile.ci: PROTOC_GEN_GO_VERSION=v1.36.11
+ci/Dockerfile.ci: PROTOC_VERSION=35.0
+ci/Dockerfile.ci: PROTOC_X86_64_SHA256=a45cda0989c17dd950db55f6fbe1e5814c50fda08e87aa422980ac1f89dddbbc
+ci/Dockerfile.ci: SCCACHE_VERSION=0.16.0
+ci/Dockerfile.ci: SCCACHE_X86_64_SHA256=aec995a83ad3dff3d14b6314e08858b7b73d35ca85a5bcf3d3a9ec07dee35588
+ci/Dockerfile.ci: UV_VERSION=0.13.4
+ci/Dockerfile.ci: UV_X86_64_SHA256=2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f
+ci/Dockerfile.ci: WILD_VERSION=0.9.0
+ci/Dockerfile.ci: WILD_X86_64_SHA256=deb6ee0e5caec798053ec4aafaba042e20a8edf91f08cb4d36268571cc628d3b
+ci/Dockerfile.ci: checksum 2852af0cb20a13139b3448992e69b868e50ed0f8a1e5940ee1de9e19a123b613
+ci/Dockerfile.ci: checksum 2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f
+ci/Dockerfile.ci: checksum 961e587fc2c03807f8a99ac25ef063fa9e6915f1894729399cbb95d2a79af931
+ci/Dockerfile.ci: checksum 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+ci/Dockerfile.ci: checksum a45cda0989c17dd950db55f6fbe1e5814c50fda08e87aa422980ac1f89dddbbc
+ci/Dockerfile.ci: checksum a9f992321e8759818400d93abb9477b4b11422d18d216e8d208505bd73454103
+ci/Dockerfile.ci: checksum aec995a83ad3dff3d14b6314e08858b7b73d35ca85a5bcf3d3a9ec07dee35588
+ci/Dockerfile.ci: checksum c37114fcd034025ec68e224657c8a5a850df472ded3ddcbca75ad3a7ebb9710d
+ci/Dockerfile.ci: checksum deb6ee0e5caec798053ec4aafaba042e20a8edf91f08cb4d36268571cc628d3b
+ci/Dockerfile.ci: http://deb.debian.org/debian$
+ci/Dockerfile.ci: http://deb.debian.org/debian-security$
+ci/Dockerfile.ci: https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz
+ci/Dockerfile.ci: https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${package}.tar.gz
+ci/Dockerfile.ci: https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${package}.tar.gz
+ci/Dockerfile.ci: https://github.com/docker/buildx/releases/download/${DOCKER_BUILDX_VERSION}/buildx-${DOCKER_BUILDX_VERSION}.linux-amd64
+ci/Dockerfile.ci: https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${package}.tar.gz
+ci/Dockerfile.ci: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${CARGO_NEXTEST_VERSION}/cargo-nextest-${CARGO_NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz
+ci/Dockerfile.ci: https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip
+ci/Dockerfile.ci: https://github.com/wild-linker/wild/releases/download/${WILD_VERSION}/${package}.tar.gz
+ci/Dockerfile.ci: https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz
+ci/Dockerfile.ci: https://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}
+ci/Dockerfile.ci: https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}
+ci/scripts/ensure-uv.sh: UV_VERSION=${SPACE_UV_VERSION:-0.13.4}
+ci/scripts/ensure-uv.sh: checksum 1ae72b4718729e2ccc4f1ae2c6d1e531ca8467800e0546e9130b3886023a60ab
+ci/scripts/ensure-uv.sh: checksum 2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f
+ci/scripts/ensure-uv.sh: checksum 7be2dcd316122f4b3e5a0a7889f6248266c14425374e105ff7dc9779184603a6
+ci/scripts/ensure-uv.sh: checksum e0b1d4743ce64c55d9f0f4a444afa6b81125680070ee04e853fcd0f6c1ebf8f1
+ci/scripts/ensure-uv.sh: https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_target}.tar.gz
+ci/scripts/ensure-uv.sh: https://releases.astral.sh/github/uv/releases/download/${UV_VERSION}/uv-${uv_target}.tar.gz
+ci/scripts/ensure-uv.sh: uv_sha256=1ae72b4718729e2ccc4f1ae2c6d1e531ca8467800e0546e9130b3886023a60ab
+ci/scripts/ensure-uv.sh: uv_sha256=2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f
+ci/scripts/ensure-uv.sh: uv_sha256=7be2dcd316122f4b3e5a0a7889f6248266c14425374e105ff7dc9779184603a6
+ci/scripts/ensure-uv.sh: uv_sha256=e0b1d4743ce64c55d9f0f4a444afa6b81125680070ee04e853fcd0f6c1ebf8f1
+ci/scripts/install-tools.py: DOCKER_BUILDX_VERSION=os.environ.get("DOCKER_BUILDX_VERSION", "v0.30.1")
+ci/scripts/install-tools.py: GOLANGCI_LINT_VERSION=os.environ.get("GOLANGCI_LINT_VERSION", "2.8.0")
+ci/scripts/install-tools.py: HELM_DIFF_VERSION=os.environ.get("HELM_DIFF_VERSION", "v3.14.1")
+ci/scripts/install-tools.py: HELM_VERSION=os.environ.get("HELM_VERSION", "v3.18.0")
+ci/scripts/install-tools.py: KUBECTL_VERSION=os.environ.get("KUBECTL_VERSION", "v1.35.0")
+ci/scripts/install-tools.py: SCCACHE_VERSION=os.environ.get("SCCACHE_VERSION", "0.16.0")
+ci/scripts/install-tools.py: WILD_VERSION=os.environ.get("WILD_VERSION", "0.9.0")
+ci/scripts/install-tools.py: checksum 164c72806d0e31ab19da4f08fff748a3fdc57e241851279b666c945ed9b91830
+ci/scripts/install-tools.py: checksum 2a58388db8af5ab9330791cea0ebdd4100723cd05ad7185d92febaaee272ec9a
+ci/scripts/install-tools.py: checksum 6f8979a83117e0607d4b85ff486382ef0404440bbf54f0e6f003ceab6ccf641e
+ci/scripts/install-tools.py: checksum 7048bc6b25c9515ed092c83f9fa8709ca97937ead52d9ff317a143299ee97a50
+ci/scripts/install-tools.py: checksum 8855a347b9dfbc762e2492125ee82d09313124da3be616b1cd027a14eddfe8c0
+ci/scripts/install-tools.py: checksum aec995a83ad3dff3d14b6314e08858b7b73d35ca85a5bcf3d3a9ec07dee35588
+ci/scripts/install-tools.py: checksum deb6ee0e5caec798053ec4aafaba042e20a8edf91f08cb4d36268571cc628d3b
+ci/scripts/install-tools.py: checksum ded590cae2c72042c61178632906bef62d635fa20d45f8b22110a2241f430960
+ci/scripts/install-tools.py: checksum f73a5c39f96bb6ebb89cc7915cf182260d4cbf30765322c5e793d0fe8bd80784
+ci/scripts/install-tools.py: checksum f7dbd055db75a938ab1539f5316c5d08e73a1b94c40ab170ddcc617f5bf18343
+ci/scripts/install-tools.py: https://dl.k8s.io/release/{KUBECTL_VERSION}/bin/{os_name}/{arch}/kubectl
+ci/scripts/install-tools.py: https://download.docker.com/linux/{distro}
+ci/scripts/install-tools.py: https://get.helm.sh/helm-{HELM_VERSION}-{os_name}-{arch}.tar.gz
+ci/scripts/install-tools.py: https://github.com/databus23/helm-diff
+ci/scripts/install-tools.py: https://github.com/docker/buildx/releases/download/
+ci/scripts/install-tools.py: https://github.com/golangci/golangci-lint/releases/download/v{GOLANGCI_LINT_VERSION}/{package}.tar.gz
+ci/scripts/install-tools.py: https://github.com/mozilla/sccache/releases/download/
+ci/scripts/install-tools.py: https://github.com/wild-linker/wild/releases/download/
+ci/scripts/install-tools.py: https://go.dev/dl/go{go_version}.linux-amd64.tar.gz
+ci/scripts/install-tools.py: https://packages.cloud.google.com/apt
+ci/scripts/install-tools.py: https://packages.cloud.google.com/apt/doc/apt-key.gpg
+ci/scripts/run-python-tests.sh: https://sh.rustup.rs
+ci/scripts/test-ensure-uv.sh: VERSION=9.9.9
+ci/scripts/test-ensure-uv.sh: https://github.com/astral-sh/uv/releases/download/${VERSION}/uv-${TARGET}.tar.gz
+ci/scripts/test-ensure-uv.sh: https://releases.astral.sh/github/uv/releases/download/${VERSION}/uv-${TARGET}.tar.gz
+ci/scripts/tfswitch-lite.sh: https://releases.hashicorp.com/terraform/${version}
+docker/Dockerfile.api: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
+docker/Dockerfile.api: FROM ghcr.io/astral-sh/uv:0.9.9@sha256:f6e3549ed287fee0ddde2460a2a74a2d74366f84b04aaa34c1f19fec40da8652 AS uv
+docker/Dockerfile.api: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
+docker/Dockerfile.api: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS smoke-base
+docker/Dockerfile.api: FROM runtime-deps
+docker/Dockerfile.api: FROM smoke-base AS smoke-build
+docker/Dockerfile.api: FROM smoke-base AS smoke-requirements
+docker/Dockerfile.api: SPACE_RUST_BUILD_IMAGE=space-rust-build-api:local
+docker/Dockerfile.builder-bundle: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
+docker/Dockerfile.builder-bundle: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS build-identity
+docker/Dockerfile.builder-bundle: FROM scratch
+docker/Dockerfile.builder-bundle: SPACE_RUST_BUILD_IMAGE=space-rust-build-builder:local
+docker/Dockerfile.cluster-controller: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
+docker/Dockerfile.cluster-controller: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
+docker/Dockerfile.cluster-controller: FROM runtime-deps
+docker/Dockerfile.cluster-controller: SPACE_RUST_BUILD_IMAGE=space-rust-build-cluster-controller:local
+docker/Dockerfile.data-plane: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
+docker/Dockerfile.data-plane: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
+docker/Dockerfile.data-plane: FROM runtime-deps
+docker/Dockerfile.data-plane: SPACE_RUST_BUILD_IMAGE=space-rust-build-data-plane:local
+docker/Dockerfile.kind-fake-ec2: FROM public.ecr.aws/docker/library/debian:bookworm-slim
+docker/Dockerfile.kind-fake-ec2: FROM public.ecr.aws/docker/library/golang:1.25-bookworm AS build
+docker/Dockerfile.kind-key-broker: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
+docker/Dockerfile.kind-key-broker: FROM public.ecr.aws/docker/library/debian:bookworm-slim
+docker/Dockerfile.kind-key-broker: SPACE_RUST_BUILD_IMAGE=space-rust-build-kind:local
+docker/Dockerfile.kind-sts-bridge: FROM public.ecr.aws/docker/library/debian:bookworm-slim
+docker/Dockerfile.kind-sts-bridge: FROM public.ecr.aws/docker/library/golang:1.25-bookworm AS build
+docker/Dockerfile.openshell-driver: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
+docker/Dockerfile.openshell-driver: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
+docker/Dockerfile.openshell-driver: FROM runtime-deps
+docker/Dockerfile.openshell-driver: SPACE_RUST_BUILD_IMAGE=space-rust-build-openshell-driver:local
+docker/Dockerfile.rust-artifacts-host: --from=artifacts
+docker/Dockerfile.rust-artifacts-host: FROM ${SPACE_GRPC_HEALTH_PROBE_IMAGE} AS grpc-health-probe
+docker/Dockerfile.rust-artifacts-host: FROM scratch AS build-artifacts-kind-host
+docker/Dockerfile.rust-artifacts-host: SPACE_GRPC_HEALTH_PROBE_IMAGE=space-grpc-health-probe:local
+docker/Dockerfile.rust-build-common: CARGO_CHEF_VERSION=0.1.78
+docker/Dockerfile.rust-build-common: FROM binary-downloader-base AS grpc-health-probe-downloader
+docker/Dockerfile.rust-build-common: FROM build-context AS build-api
+docker/Dockerfile.rust-build-common: FROM build-context AS build-builder
+docker/Dockerfile.rust-build-common: FROM build-context AS build-cluster-controller
+docker/Dockerfile.rust-build-common: FROM build-context AS build-data-plane
+docker/Dockerfile.rust-build-common: FROM build-context AS build-openshell-driver
+docker/Dockerfile.rust-build-common: FROM build-context AS build-worker
+docker/Dockerfile.rust-build-common: FROM chef-base AS fetch-deps
+docker/Dockerfile.rust-build-common: FROM chef-base AS planner
+docker/Dockerfile.rust-build-common: FROM fetch-deps AS build-context
+docker/Dockerfile.rust-build-common: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS binary-downloader-base
+docker/Dockerfile.rust-build-common: FROM public.ecr.aws/docker/library/rust:1-bookworm AS rust-base
+docker/Dockerfile.rust-build-common: FROM rust-base AS chef-base
+docker/Dockerfile.rust-build-common: FROM scratch AS build-artifacts-api
+docker/Dockerfile.rust-build-common: FROM scratch AS build-artifacts-builder
+docker/Dockerfile.rust-build-common: FROM scratch AS build-artifacts-cluster-controller
+docker/Dockerfile.rust-build-common: FROM scratch AS build-artifacts-data-plane
+docker/Dockerfile.rust-build-common: FROM scratch AS build-artifacts-openshell-driver
+docker/Dockerfile.rust-build-common: FROM scratch AS build-artifacts-worker
+docker/Dockerfile.rust-build-common: GRPC_HEALTH_PROBE_VERSION=v0.4.48
+docker/Dockerfile.rust-build-common: SCCACHE_VERSION=0.16.0
+docker/Dockerfile.rust-build-common: SCCACHE_X86_64_SHA256=aec995a83ad3dff3d14b6314e08858b7b73d35ca85a5bcf3d3a9ec07dee35588
+docker/Dockerfile.rust-build-common: WILD_VERSION=0.9.0
+docker/Dockerfile.rust-build-common: WILD_X86_64_SHA256=deb6ee0e5caec798053ec4aafaba042e20a8edf91f08cb4d36268571cc628d3b
+docker/Dockerfile.rust-build-common: checksum 98792fd8c3356991735df46c8d1fe415d7825ff7a988ac2ba18159ed801097a4
+docker/Dockerfile.rust-build-common: checksum aec995a83ad3dff3d14b6314e08858b7b73d35ca85a5bcf3d3a9ec07dee35588
+docker/Dockerfile.rust-build-common: checksum ceeacfc858929b223f90a823e7da46ab34605ec7c2a9ee1dd272fa9e4fedf5e6
+docker/Dockerfile.rust-build-common: checksum deb6ee0e5caec798053ec4aafaba042e20a8edf91f08cb4d36268571cc628d3b
+docker/Dockerfile.rust-build-common: https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/${asset}
+docker/Dockerfile.rust-build-common: https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${package}.tar.gz
+docker/Dockerfile.rust-build-common: https://github.com/wild-linker/wild/releases/download/${WILD_VERSION}/${package}.tar.gz
+docker/Dockerfile.rust-build-kind: FROM ${SPACE_GRPC_HEALTH_PROBE_IMAGE} AS grpc-health-probe
+docker/Dockerfile.rust-build-kind: FROM ${SPACE_RUST_CHEF_IMAGE} AS cook
+docker/Dockerfile.rust-build-kind: FROM ${SPACE_RUST_CHEF_IMAGE} AS planner
+docker/Dockerfile.rust-build-kind: FROM cook AS build
+docker/Dockerfile.rust-build-kind: FROM scratch AS build-artifacts-kind
+docker/Dockerfile.rust-build-kind: SPACE_GRPC_HEALTH_PROBE_IMAGE=space-grpc-health-probe:local
+docker/Dockerfile.rust-build-kind: SPACE_RUST_CHEF_IMAGE=space-rust-chef-base:local
+docker/Dockerfile.seed-publish: --from=seed
+docker/Dockerfile.seed-publish: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS grpcurl-downloader
+docker/Dockerfile.seed-publish: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
+docker/Dockerfile.seed-publish: FROM runtime-deps
+docker/Dockerfile.seed-publish: GRPCURL_VERSION=1.9.3
+docker/Dockerfile.seed-publish: checksum a926b62a85787ccf73ef8736b3ae554f1242e39d92bb8767a79d6dd23b11d1d5
+docker/Dockerfile.seed-publish: checksum b20a00c1cb82ab81ec32696766d4076e99b4cb5ca0823a71767ba64dbea0f263
+docker/Dockerfile.seed-publish: https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/${asset}
+docker/Dockerfile.space-rollout-mng: FROM public.ecr.aws/docker/library/python:3.14-slim
+docker/Dockerfile.space-rollout-mng: KUBECTL_VERSION=v1.35.0
+docker/Dockerfile.space-rollout-mng: https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl
+docker/Dockerfile.space-rollout-mng: https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256
+docker/Dockerfile.ui: FROM deps AS builder
+docker/Dockerfile.ui: FROM public.ecr.aws/docker/library/node:22-bookworm AS deps
+docker/Dockerfile.ui: FROM public.ecr.aws/docker/library/node:22-bookworm-slim
+docker/Dockerfile.worker: AWS_CLI_IMAGE=public.ecr.aws/aws-cli/aws-cli:2.27.41
+docker/Dockerfile.worker: FROM ${AWS_CLI_IMAGE} AS aws-cli
+docker/Dockerfile.worker: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
+docker/Dockerfile.worker: FROM guest-bundle-deps AS guest-bundle
+docker/Dockerfile.worker: FROM public.ecr.aws/docker/library/python:3.14-slim AS guest-bundle-deps
+docker/Dockerfile.worker: FROM public.ecr.aws/ubuntu/ubuntu:24.04 AS runtime-deps
+docker/Dockerfile.worker: FROM public.ecr.aws/ubuntu/ubuntu:24.04 AS space-btrfs-progs
+docker/Dockerfile.worker: FROM public.ecr.aws/ubuntu/ubuntu:24.04 AS space-e2fsprogs
+docker/Dockerfile.worker: FROM runtime-deps
+docker/Dockerfile.worker: SPACE_RUST_BUILD_IMAGE=space-rust-build-worker:local
+docker/Dockerfile.worker: checksum fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b
+docker/Dockerfile.worker: https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz
+docker/build-btrfs-progs.sh: checksum d37b63403d25fe025704c758e6a3da0979ae50c30c5f02aa78e4410e7b346e3a
+docker/build-btrfs-progs.sh: https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v7.3.tar.xz
+infra/space/kind/scripts/install-fc-vendor.sh: FC_CI_VERSION=${SPACE_FC_CI_VERSION:-v1.15}
+infra/space/kind/scripts/install-fc-vendor.sh: FC_DEFAULT_VERSION=v1.15.1
+infra/space/kind/scripts/install-fc-vendor.sh: KERNEL_SHA256=${SPACE_FC_KERNEL_SHA256:-e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2}
+infra/space/kind/scripts/install-fc-vendor.sh: KERNEL_VERSION=${SPACE_FC_KERNEL_VERSION:-6.1.155}
+infra/space/kind/scripts/install-fc-vendor.sh: checksum 00654ac1e702a22744121ea9f10a4f792ebd7c3a744cba587dfac9fcb79b41a5
+infra/space/kind/scripts/install-fc-vendor.sh: checksum d4a32ab2322d887ca1bc4a4e7afa9cc35393e6362dfc2b3becb389d362e4275a
+infra/space/kind/scripts/install-fc-vendor.sh: checksum e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
+infra/space/kind/scripts/install-fc-vendor.sh: https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VERSION}/firecracker-${FC_VERSION}-${ARCH}.tgz
+infra/space/kind/scripts/install-fc-vendor.sh: https://s3.amazonaws.com/spec.ccfc.min/${kernel_key}
+infra/space/kind/scripts/install-prereqs.sh: GO_DEFAULT_VERSION=1.25.3
+infra/space/kind/scripts/install-prereqs.sh: GRPCURL_DEFAULT_VERSION=v1.9.3
+infra/space/kind/scripts/install-prereqs.sh: HELM_DEFAULT_VERSION=v3.16.4
+infra/space/kind/scripts/install-prereqs.sh: KIND_DEFAULT_VERSION=v0.30.0
+infra/space/kind/scripts/install-prereqs.sh: KUBECTL_DEFAULT_VERSION=v1.35.0
+infra/space/kind/scripts/install-prereqs.sh: TILT_DEFAULT_VERSION=0.37.5
+infra/space/kind/scripts/install-prereqs.sh: checksum 0335f314b6e7bfe08c3d0cfaa7c19db961b7b99fb20be62b0a826c992ad14e0f
+infra/space/kind/scripts/install-prereqs.sh: checksum 1d42ebc84999b5e2069f5e31b67d6fc5d67308adad3e178d5a2ee2c9ff2001f5
+infra/space/kind/scripts/install-prereqs.sh: checksum 1f9c62dcce0608aeb0c63533b14e260fc2e8c5797f81589b0914c398ba53d5b0
+infra/space/kind/scripts/install-prereqs.sh: checksum 2447cb78911b10a667202b078eeb30541ec78d1280c3682921dc81607e148d96
+infra/space/kind/scripts/install-prereqs.sh: checksum 246a6669e58c282dcaf0e9dcb06dd1c8681833d59df24eb83d3123ec64c2d2e5
+infra/space/kind/scripts/install-prereqs.sh: checksum 4f0b6e3b88bdc66d922c08469f05ef507d4903dd236e6319199bb9c868eed274
+infra/space/kind/scripts/install-prereqs.sh: checksum 517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889
+infra/space/kind/scripts/install-prereqs.sh: checksum 58f82f9fe796c375c5c4b8439850b0f3f4d401a52434052f2df46035a8789e25
+infra/space/kind/scripts/install-prereqs.sh: checksum 5db0bd3a690db4d12ddf22afbe14df5a56f0d6351731694c2e1e59158b3eb00c
+infra/space/kind/scripts/install-prereqs.sh: checksum 7ea2de9d2d190022ed4a8a4e3ac0636c8a455e460b9a13ccf19f15d07f4f00eb
+infra/space/kind/scripts/install-prereqs.sh: checksum 8dc25671120a4af197afe7ad9041fb8e1dd71bc01e5ef73dba1139cbc9e9f44b
+infra/space/kind/scripts/install-prereqs.sh: checksum 9efb56969c48ddea4adfb56a604b9ca5ed254924ddf140fc3e068a305cacf558
+infra/space/kind/scripts/install-prereqs.sh: checksum a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989
+infra/space/kind/scripts/install-prereqs.sh: checksum a926b62a85787ccf73ef8736b3ae554f1242e39d92bb8767a79d6dd23b11d1d5
+infra/space/kind/scripts/install-prereqs.sh: checksum b20a00c1cb82ab81ec32696766d4076e99b4cb5ca0823a71767ba64dbea0f263
+infra/space/kind/scripts/install-prereqs.sh: checksum ceaf40df1d1551c481fb50e3deb5c3deecad5fd599df5469626b70ddf52a1518
+infra/space/kind/scripts/install-prereqs.sh: checksum cf699c56340dc775230fde4ef84237d27563ea6ef52164c7d078072b586c3918
+infra/space/kind/scripts/install-prereqs.sh: checksum d3f8f15b3d9ec8c8678fbf3280c3e5902efabe5912e2f9fcf29107efbc8ead69
+infra/space/kind/scripts/install-prereqs.sh: checksum d8391485e99a728a3a4e82af3fd621f9fdea0c417a74e5122803ad20b207b623
+infra/space/kind/scripts/install-prereqs.sh: checksum d8c701ada9d3ee29c983651a8f344d8a4c13363e6c25a843b478aa4444ee6f30
+infra/space/kind/scripts/install-prereqs.sh: checksum e2442d8f05d53d84c39b869bc5fe5affad247ee2f4c706a040919c146edb1f94
+infra/space/kind/scripts/install-prereqs.sh: checksum fc307327959aa38ed8f9f7e66d45492bb022a66c3e5da6063958254b9767d179
+infra/space/kind/scripts/install-prereqs.sh: https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/${OS}/${ARCH}/kubectl
+infra/space/kind/scripts/install-prereqs.sh: https://get.helm.sh/helm-${HELM_VERSION}-${OS}-${ARCH}.tar.gz
+infra/space/kind/scripts/install-prereqs.sh: https://github.com/fullstorydev/grpcurl/releases/download/${GRPCURL_VERSION}/grpcurl_${GRPCURL_VERSION#v}_${capitalized_os}_${grpc_arch}.tar.gz
+infra/space/kind/scripts/install-prereqs.sh: https://github.com/tilt-dev/tilt/releases/download/v${TILT_VERSION}/tilt.${TILT_VERSION}.${tilt_os}.${tilt_arch}.tar.gz
+infra/space/kind/scripts/install-prereqs.sh: https://go.dev/dl/go${GO_VERSION}.${OS}-${ARCH}.tar.gz
+infra/space/kind/scripts/install-prereqs.sh: https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-${OS}-${ARCH}
+infra/space/packer/scripts/base/04-firecracker.sh: FIRECRACKER_DEFAULT_VERSION=$(normalize_version "${FIRECRACKER_DEFAULT_VERSION:-${FIRECRACKER_VERSION:-v1.15.1}}")
+infra/space/packer/scripts/base/04-firecracker.sh: checksum d4a32ab2322d887ca1bc4a4e7afa9cc35393e6362dfc2b3becb389d362e4275a
+infra/space/packer/scripts/base/04-firecracker.sh: checksum e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
+infra/space/packer/scripts/base/04-firecracker.sh: https://github.com/firecracker-microvm/firecracker/releases/download/${version}/firecracker-${version}-${ARCH}.tgz
+infra/space/packer/scripts/base/04-firecracker.sh: https://s3.amazonaws.com/spec.ccfc.min/${kernel_key}
+infra/space/packer/scripts/base/05-grpc-health-probe.sh: GRPC_HEALTH_PROBE_SHA256=ceeacfc858929b223f90a823e7da46ab34605ec7c2a9ee1dd272fa9e4fedf5e6
+infra/space/packer/scripts/base/05-grpc-health-probe.sh: GRPC_HEALTH_PROBE_VERSION=v0.4.48
+infra/space/packer/scripts/base/05-grpc-health-probe.sh: checksum ceeacfc858929b223f90a823e7da46ab34605ec7c2a9ee1dd272fa9e4fedf5e6
+infra/space/packer/scripts/base/05-grpc-health-probe.sh: https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/${GRPC_HEALTH_PROBE_ASSET}
+infra/space/packer/scripts/base/06-e2fsprogs.sh: ${E2FSPROGS_URL:-https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz}
+infra/space/packer/scripts/base/06-e2fsprogs.sh: E2FSPROGS_SHA256=144af53f2bbd921cef6f8bea88bb9faddca865da3fbc657cc9b4d2001097d5db
+infra/space/packer/scripts/base/06-e2fsprogs.sh: E2FSPROGS_URL=${E2FSPROGS_URL:-https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz}
+infra/space/packer/scripts/base/06-e2fsprogs.sh: E2FSPROGS_VERSION=${E2FSPROGS_VERSION:-1.47.0}
+infra/space/packer/scripts/base/06-e2fsprogs.sh: MIN_E2FSPROGS_VERSION=${MIN_E2FSPROGS_VERSION:-1.47.0}
+infra/space/packer/scripts/base/06-e2fsprogs.sh: checksum 144af53f2bbd921cef6f8bea88bb9faddca865da3fbc657cc9b4d2001097d5db
+scripts/bench-netgtw-throughput.sh: DOWNLOAD_URL=https://ash-speed.hetzner.com/100MB.bin
+scripts/bench-netgtw-throughput.sh: https://ash-speed.hetzner.com/100MB.bin
+scripts/bench-netgtw-throughput.sh: https://github.com
+scripts/bench-netgtw-throughput.sh: https://httpbin.org/get
+scripts/lib/space-smoke-prereqs.sh: SPACE_AWS_CLI_DEFAULT_VERSION=2.36.25
+scripts/lib/space-smoke-prereqs.sh: checksum 7c09cb85649d9fafef78993df08cd0672c8615c97f9b9f657c229fa5445f35c8
+scripts/lib/space-smoke-prereqs.sh: checksum f2eb71f9a9412d51670cd7f2f383691262c5c5f0646be60369499e6a9aaa7168
+scripts/lib/space-smoke-prereqs.sh: https://awscli.amazonaws.com/awscli-exe-linux-${arch}-${SPACE_AWS_CLI_VERSION}.zip
+scripts/netgtw/traffic/tls-authority/run.py: checksum 0294b5beca73f9509197621194cf68926fcf96f90f7c1b0bbd8de2372accd1fe
+scripts/netgtw/traffic/tls-authority/run.py: checksum 0a95cdc913f29607f99ef2c520d413e49c839d9ec15117e3ef9724bb1dbf8a72
+scripts/netgtw/traffic/tls-authority/run.py: checksum 38d486a39fc236573de43d463fcd74ed94c74a041f743c2d0a4f05d6a6357ef2
+scripts/netgtw/traffic/tls-authority/run.py: https://raw.githubusercontent.com/appcove/127-0-0-1.dev/{REVISION}
+scripts/space-stress-test.sh: http://1.1.1.1
+scripts/space-stress-test.sh: http://speedtest.tele2.net/10MB.zip
+scripts/tests/lib/kind-bench.sh: KIND_BENCH_DOCKER_VERSION=${KIND_BENCH_DOCKER_VERSION:-29.8.2}
+scripts/tests/lib/kind-bench.sh: checksum 76a624e4a8e5da654d1150e808175125efb5a6f1b6aa1cbd9caee18f51047a50
+scripts/tests/lib/kind-bench.sh: checksum 995d1ef289677f74fd58d8d2c35727b6a4ee389c69db8638a3e42d0487aa5b0f
+scripts/tests/lib/kind-bench.sh: https://download.docker.com/linux/static/stable/$arch/docker-${KIND_BENCH_DOCKER_VERSION}.tgz
+scripts/tests/observability/logs/fixture.Dockerfile: FIXTURE_RUNTIME_IMAGE=debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
+scripts/tests/observability/logs/fixture.Dockerfile: FROM ${FIXTURE_RUNTIME_IMAGE}
+scripts/tests/observability/logs/fixture.Dockerfile: checksum a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
+scripts/tests/observability/metrics/workload.Dockerfile: FROM ${WORKLOAD_RUNTIME_IMAGE}
+scripts/tests/observability/metrics/workload.Dockerfile: WORKLOAD_RUNTIME_IMAGE=debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
+scripts/tests/observability/metrics/workload.Dockerfile: checksum a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
+scripts/tests/smoke-kind-parallel.sh: REGISTRY_IMAGE=public.ecr.aws/docker/library/registry:2
+scripts/tests/smoke-kind-parallel.sh: REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io
+scripts/tests/test_kind_host_paths.py: FC_VERSION=v1.15.1
+scripts/tests/test_kind_host_paths.py: SPACE_FC_KERNEL_SHA256=FAKE_KERNEL_SHA256,
+scripts/tests/test_kind_host_paths.py: SPACE_FC_KERNEL_VERSION=6.1.999",
+scripts/tests/test_kind_host_paths.py: https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.999
+space_smoke/adapters.py: UNSELECTED_POD_IMAGE=registry.k8s.io/pause:3.10
+templates/firecracker/kernel/Dockerfile: FROM base AS smoke
+templates/firecracker/kernel/Dockerfile: FROM base AS toolchain
+templates/firecracker/kernel/Dockerfile: FROM scratch AS export
+templates/firecracker/kernel/Dockerfile: FROM toolchain AS build
+templates/firecracker/kernel/Dockerfile: FROM ubuntu:24.04@sha256:a2d43bffc46670d7108bb3c0468c67c5557c4c92e83e1e34cbff1322ad1b94dc AS base
+templates/firecracker/kernel/Dockerfile: UBUNTU_SNAPSHOT=20261020T200000Z
+templates/firecracker/kernel/Dockerfile: checksum 796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe
+templates/firecracker/kernel/Dockerfile: https://curl.se/ca/cacert-2026-10-20.pem
+templates/firecracker/kernel/Dockerfile: https://github.com/amazonlinux/linux.git
+templates/firecracker/kernel/Dockerfile: https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${FIRECRACKER_CI_VERSION}/${ARCH}/vmlinux-${KERNEL_VERSION}.config
+templates/firecracker/kernel/Dockerfile: https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/
+templates/firecracker/seed/Dockerfile: FROM builder
+templates/firecracker/seed/Dockerfile: FROM builder AS cloud-image-checksums
+templates/firecracker/seed/Dockerfile: FROM builder AS cloud-image-fetch
+templates/firecracker/seed/Dockerfile: FROM scratch AS cloud-image
+templates/firecracker/seed/Dockerfile: FROM ubuntu:26.04@sha256:da6fc2be547864451aa253836dd926da33623312df4a9a243e35dc877c378a78 AS builder
+templates/firecracker/seed/rootfs-builder.sh: ${SPACE_UBUNTU_APT_MIRROR:-https://archive.ubuntu.com/ubuntu}
+templates/firecracker/seed/rootfs-builder.sh: SEED_IMAGE_SIGNER=D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
+templates/firecracker/seed/rootfs-builder.sh: https://cloud-images.ubuntu.com/minimal/releases/${release}/${date}

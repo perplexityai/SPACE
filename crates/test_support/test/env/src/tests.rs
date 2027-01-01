@@ -22,6 +22,21 @@ fn unlisted_root_test_fails_even_as_container_root() {
     assert!(panic_message(&failure).contains("requires root to mount a fixture"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_root_run_of_the_unprivileged_partition_cannot_skip() {
+    let unprivileged = Some(OsStr::new("unprivileged"));
+    let failure =
+        std::panic::catch_unwind(|| check_unprivileged("be refused a file", true, unprivileged))
+            .unwrap_err();
+    assert!(panic_message(&failure).contains("requires unprivileged user to be refused a file"));
+    assert!(check_unprivileged("be refused a file", false, unprivileged));
+    // Privileged targets run their whole binary as root and skip these.
+    for policy in [None, Some(OsStr::new("1"))] {
+        assert!(!check_unprivileged("be refused a file", true, policy));
+    }
+}
+
 #[test]
 fn configuration_values_are_owned_and_preserve_non_unicode() {
     let mut first = TestEnv::default();
@@ -153,4 +168,75 @@ fn command_timeout_reports_output_and_terminates_child_group() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(terminated(), "descendant survived the command timeout");
+}
+
+/// The child that the tests of `run_selected` select.
+#[cfg(unix)]
+#[test]
+fn selected_child() {
+    match std::env::var("SPACE_TEST_SELECTED_CHILD").as_deref() {
+        Ok("helper") => assert!(!super::ran_as_another_user()),
+        told => {
+            if told != Ok("silent") {
+                super::acknowledge_user_child();
+            }
+            match told {
+                Ok("fail") => panic!("made-up failure"),
+                Ok("skip") => eprintln!("SKIPPED: made up"),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn select(name: &str, told: &str) {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env("SPACE_TEST_SELECTED_CHILD", told);
+    // nextest sets this for the parent, and it names the test a child runs.
+    command.env("NEXTEST_TEST_NAME", name);
+    let ack = tempfile::NamedTempFile::new().unwrap();
+    super::run_selected(&mut command, name, ack.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_selected_child_that_passes_is_accepted() {
+    select("tests::selected_child", "pass");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_helper_acknowledges_the_child_that_reaches_it() {
+    if unprivileged_or_skip("reach the helper without spawning again") {
+        select("tests::selected_child", "helper");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "did not run and pass in the child")]
+fn a_selected_child_that_never_reaches_the_helper_fails_the_parent() {
+    select("tests::selected_child", "silent");
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "did not run and pass in the child")]
+fn a_selected_child_that_fails_fails_the_parent() {
+    select("tests::selected_child", "fail");
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "did not run and pass in the child")]
+fn a_selected_child_that_skips_fails_the_parent() {
+    select("tests::selected_child", "skip");
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "did not run and pass in the child")]
+fn a_child_filter_that_selects_nothing_fails_the_parent() {
+    select("tests::no_such_test", "pass");
 }

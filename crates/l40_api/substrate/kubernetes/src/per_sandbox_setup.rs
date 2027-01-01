@@ -100,7 +100,10 @@ impl PerSandboxSetup {
     /// Resolve the setup intent from the inputs both create paths carry. This is
     /// the single place the intent is decided.
     // One argument per setup input, so neither create path can omit one.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per setup input, so neither create path can omit one"
+    )]
     fn resolve(
         actor: &ActorRef,
         process_env: EnvMap,

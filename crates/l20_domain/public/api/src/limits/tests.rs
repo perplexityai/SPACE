@@ -434,7 +434,10 @@ fn field_names_match_the_request_body() {
 }
 
 #[test]
-#[allow(deprecated)]
+#[allow(
+    deprecated,
+    reason = "covers the deprecated limit this test validates against"
+)]
 fn validate_idempotency_key_applies_the_header_rule() {
     let at_max = "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES);
     assert_eq!(

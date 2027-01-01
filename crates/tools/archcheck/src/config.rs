@@ -53,6 +53,64 @@ pub struct RulesConfig {
     /// `[rules.test_features]`; the rule checks nothing when absent.
     #[serde(default)]
     pub test_features: Option<TestFeaturesConfig>,
+    /// `[rules.lint_suppressions]`; the rule checks nothing when absent.
+    #[serde(default)]
+    pub lint_suppressions: Option<LintSuppressionsConfig>,
+    /// `[rules.test_early_return]`; the rule checks nothing when absent.
+    #[serde(default)]
+    pub test_early_return: Option<TestEarlyReturnConfig>,
+    /// `[rules.external_sources]`; the check does nothing when absent.
+    #[serde(default)]
+    pub external_sources: Option<ExternalSourcesConfig>,
+}
+
+/// `[rules.external_sources]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSourcesConfig {
+    /// The reviewed list, relative to the repository root.
+    pub list: String,
+    pub mode: Mode,
+}
+
+/// `[rules.lint_suppressions]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LintSuppressionsConfig {
+    /// Packages that only tests build.
+    pub test_support: PathGlobs,
+    /// Who answers for the listed exceptions, and until when.
+    pub owner: String,
+    pub expires: String,
+    pub reason: BehaviourConfig,
+    pub lints_opt_in: BehaviourConfig,
+    pub no_crossing: BehaviourConfig,
+    pub no_new_entries: BehaviourConfig,
+    pub stale_entries: BehaviourConfig,
+}
+
+/// `[rules.test_early_return]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestEarlyReturnConfig {
+    /// Gates a test returns from when they are false, by full path.
+    pub unless: Vec<String>,
+    /// Gates a test returns from when they are true, by full path.
+    pub when: Vec<String>,
+    /// Gates returning `None` where a test is not to run, by full path.
+    pub fixtures: Vec<String>,
+    /// Functions whose `?` fails a run that needs a dependency it lacks.
+    pub reports: Vec<String>,
+    /// Repository-relative path of the TOML giving each listed entry's reason,
+    /// as `["file"]` tables of `"entry" = "reason"`.
+    #[serde(default)]
+    pub reasons: Option<String>,
+    /// Who answers for the listed exceptions, and until when.
+    pub owner: String,
+    pub expires: String,
+    pub no_crossing: BehaviourConfig,
+    pub no_new_entries: BehaviourConfig,
+    pub stale_entries: BehaviourConfig,
 }
 
 /// One named instance of `pattern_ratchet`.
@@ -348,6 +406,8 @@ pub struct BasePolicies {
     pub layers: BasePolicy<LayersPolicy>,
     /// The instances `[rules.pattern_ratchet]` configures, by name.
     pub pattern_ratchet: BasePolicy<BTreeSet<String>>,
+    /// The rules that list violations by identity which the copy configures.
+    pub identity_rules: BasePolicy<BTreeSet<String>>,
 }
 
 /// One rule's table of the base branch's copy: `Ok(None)` when the copy has
@@ -370,6 +430,7 @@ impl BaseArchitecture {
             crate_names: CrateNamesPolicy::parse(&text).map_err(unusable),
             layers: LayersPolicy::parse(&text).map_err(unusable),
             pattern_ratchet: pattern_ratchet_instances(&text).map_err(unusable),
+            identity_rules: configured_rules(&text).map_err(unusable),
         })))
     }
 }
@@ -391,6 +452,15 @@ fn pattern_ratchet_instances(text: &str) -> Result<Option<BTreeSet<String>>, tom
         .rules
         .pattern_ratchet
         .map(|instances| instances.into_keys().collect()))
+}
+
+/// The names of the `[rules.<name>]` tables of `text`.
+fn configured_rules(text: &str) -> Result<Option<BTreeSet<String>>, toml::de::Error> {
+    let file: toml::Table = toml::from_str(text)?;
+    Ok(file
+        .get("rules")
+        .and_then(toml::Value::as_table)
+        .map(|rules| rules.keys().cloned().collect()))
 }
 
 /// `flatten` and `untagged` would lose the spans, so each behaviour is a

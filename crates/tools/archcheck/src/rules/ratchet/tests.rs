@@ -82,6 +82,7 @@ fn context(baseline: Baseline, files: &[(&str, &str)]) -> Context {
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Context {
+        early_return_reasons: None,
         config: toml::from_str(config).expect("the configuration parses"),
         baseline,
         base_baseline: BaseBaseline::NotGiven,
@@ -93,6 +94,9 @@ fn context(baseline: Baseline, files: &[(&str, &str)]) -> Context {
         crates: Vec::new(),
         catalogs: Vec::new(),
         sql_files: Vec::new(),
+        sources: Vec::new(),
+        manifests: Vec::new(),
+        build_files: Vec::new(),
     }
 }
 

@@ -12,6 +12,10 @@
 //! keep working.
 
 pub mod proto {
+    #![allow(
+        clippy::allow_attributes_without_reason,
+        reason = "tonic and prost emit bare allows"
+    )]
     /// Nonempty start token rejected safely by servers predating diagnostic scans.
     pub const DIAGNOSTIC_ORPHAN_START: &str = "diagnostic-start-v1";
     /// `ResourceExhausted` text of a node diagnostic refused before it ran,

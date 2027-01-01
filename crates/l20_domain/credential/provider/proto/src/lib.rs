@@ -3,6 +3,10 @@
 //! SPACE uses the generated client through its authenticated transport wrapper.
 
 pub mod v2 {
+    #![allow(
+        clippy::allow_attributes_without_reason,
+        reason = "tonic and prost emit bare allows"
+    )]
     tonic::include_proto!("space.credential.provider.v2");
 }
 

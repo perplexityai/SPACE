@@ -1719,7 +1719,10 @@ impl State {
             .collect()
     }
 
-    #[expect(clippy::too_many_arguments, reason = "the arguments of save_layer")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the same inputs as the save_layer trait method it implements"
+    )]
     fn save(
         &mut self,
         node_id: NodeId,

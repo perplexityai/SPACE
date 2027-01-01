@@ -1671,7 +1671,10 @@ mod kubernetes_tests {
     /// `lease_ttl_secs`), then the pod is recorded ([`record_test_pod`]).
     /// With `keep_attempt` `false` the attempt then finished and released its
     /// fence, keeping the route.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a test helper takes one argument per column it sets"
+    )]
     async fn insert_routed_execution(
         pool: &PgPool,
         sandbox_id: SandboxId,
@@ -17811,9 +17814,8 @@ mod kubernetes_tests {
             Some(14_400)
         );
         for bad in ["0", "-1", "abc", "14.5"] {
-            let err =
-                parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(bad))
-                    .unwrap_err();
+            let err = parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(bad))
+                .unwrap_err();
             assert!(
                 matches!(
                     err,

@@ -223,7 +223,6 @@ pub fn inventory_reconcile(
     );
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttemptDiskSweepOutcome {
     Settled,
@@ -249,7 +248,6 @@ impl fmt::Display for AttemptDiskSweepOutcome {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttemptDiskSweepReason {
     Discarded,
@@ -297,7 +295,6 @@ impl fmt::Display for AttemptDiskSweepReason {
     }
 }
 
-#[allow(dead_code)]
 pub fn attempt_disk_sweep(outcome: AttemptDiskSweepOutcome, reason: AttemptDiskSweepReason) {
     counter(
         "sandbox.worker.attempt_disk_sweep",
@@ -306,12 +303,10 @@ pub fn attempt_disk_sweep(outcome: AttemptDiskSweepOutcome, reason: AttemptDiskS
     );
 }
 
-#[allow(dead_code)]
 pub fn attempt_disk_sweep_queue_overflow() {
     counter("sandbox.worker.attempt_disk_sweep.queue_overflow", 1, &[]);
 }
 
-#[allow(dead_code)]
 pub fn attempt_disk_sweep_stuck() {
     counter("sandbox.worker.attempt_disk_sweep.stuck", 1, &[]);
 }

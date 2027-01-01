@@ -151,6 +151,14 @@ pub struct ProductionFile {
     pub text: String,
 }
 
+/// Whether a member's manifest takes the workspace's lints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    /// Repository-relative, `/`-separated.
+    pub path: String,
+    pub workspace_lints: bool,
+}
+
 /// A workspace member's package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Crate {
@@ -284,6 +292,13 @@ pub struct Context {
     pub base_architecture: BaseArchitecture,
     /// Every production Rust file of the workspace members, sorted by path.
     pub files: Vec<ProductionFile>,
+    /// Every Rust file of the workspace members, tests included, sorted by
+    /// path.
+    pub sources: Vec<ProductionFile>,
+    /// Each member's manifest, sorted by path.
+    pub manifests: Vec<Manifest>,
+    /// The `BUILD.bazel` of each member that has one.
+    pub build_files: Vec<ProductionFile>,
     /// The package of each workspace member, sorted by member path.
     pub crates: Vec<Crate>,
     /// The catalogs under `db/`, sorted by name; read only with
@@ -292,6 +307,8 @@ pub struct Context {
     /// Every `.sql` file under a member's `src/`, outside `tests/`
     /// directories, sorted by path; read only with `[rules.layers.state]`.
     pub sql_files: Vec<TextFile>,
+    /// The file `[rules.test_early_return]` names in `reasons`.
+    pub early_return_reasons: Option<String>,
 }
 
 impl Context {
@@ -346,6 +363,8 @@ impl Context {
         }
         let crates = workspace_crates(root)?;
         let files = production_files(root, &crates)?;
+        let sources = source_files(root, &crates)?;
+        let (manifests, build_files) = member_files(root, &crates)?;
         let layers = config.rules.layers.as_ref();
         let (catalogs, sql_files) = match layers.and_then(|layers| layers.state.as_ref()) {
             Some(state_config) => (
@@ -354,7 +373,16 @@ impl Context {
             ),
             None => (Vec::new(), Vec::new()),
         };
+        // A file that cannot be read gives no entry a reason, so every entry is
+        // reported.
+        let early_return_reasons = config
+            .rules
+            .test_early_return
+            .as_ref()
+            .and_then(|rule| rule.reasons.as_deref())
+            .map(|path| std::fs::read_to_string(root.join(path)).unwrap_or_default());
         Ok(Self {
+            early_return_reasons,
             config,
             baseline,
             base_baseline: BaseBaseline::default(),
@@ -363,6 +391,9 @@ impl Context {
             layers_policy,
             base_architecture: BaseArchitecture::NotGiven,
             files,
+            sources,
+            manifests,
+            build_files,
             crates,
             catalogs,
             sql_files,
@@ -706,6 +737,77 @@ fn production_files(root: &Path, crates: &[Crate]) -> Result<Vec<ProductionFile>
     // A member nested inside another member's `src/` is walked twice.
     files.dedup_by(|a, b| a.path == b.path);
     Ok(files)
+}
+
+/// Every Rust file below each member's directory, skipping Cargo's output.
+fn source_files(root: &Path, crates: &[Crate]) -> Result<Vec<ProductionFile>, LoadError> {
+    let mut paths = Vec::new();
+    for krate in crates.iter().filter(|krate| !krate.member.is_empty()) {
+        collect_sources(&root.join(&krate.member), &mut paths)?;
+    }
+    let mut files = paths
+        .into_iter()
+        .map(|path| {
+            let text = read(&path)?;
+            Ok(ProductionFile {
+                text,
+                path: relative_path(root, &path)?,
+            })
+        })
+        .collect::<Result<Vec<_>, LoadError>>()?;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.dedup_by(|a, b| a.path == b.path);
+    Ok(files)
+}
+
+fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), LoadError> {
+    let read_error = |source| LoadError::Read {
+        path: dir.to_path_buf(),
+        source,
+    };
+    for entry in std::fs::read_dir(dir).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(read_error)?;
+        if file_type.is_dir() {
+            if entry.file_name() != "target" {
+                collect_sources(&path, out)?;
+            }
+        } else if file_type.is_file() && path.extension() == Some(OsStr::new("rs")) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn member_files(
+    root: &Path,
+    crates: &[Crate],
+) -> Result<(Vec<Manifest>, Vec<ProductionFile>), LoadError> {
+    let (mut manifests, mut builds) = (Vec::new(), Vec::new());
+    for krate in crates {
+        let dir = root.join(&krate.member);
+        let manifest: toml::Table = parse_toml(&dir.join(ROOT_MANIFEST))?;
+        let workspace_lints = manifest
+            .get("lints")
+            .and_then(|lints| lints.get("workspace"))
+            .and_then(toml::Value::as_bool)
+            == Some(true);
+        manifests.push(Manifest {
+            path: krate.manifest(),
+            workspace_lints,
+        });
+        let build = dir.join("BUILD.bazel");
+        if build.is_file() {
+            builds.push(ProductionFile {
+                text: read(&build)?,
+                path: relative_path(root, &build)?,
+            });
+        }
+    }
+    manifests.sort_by(|a, b| a.path.cmp(&b.path));
+    builds.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((manifests, builds))
 }
 
 /// Symlinks are neither files nor directories here, so they are skipped.

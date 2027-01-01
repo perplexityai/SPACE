@@ -1,4 +1,7 @@
-#[allow(deprecated)]
+#[allow(
+    deprecated,
+    reason = "re-exports the deprecated name for callers not yet moved"
+)]
 pub use pplx_space_node_mgr_protocol::execution_fence::EXECUTION_AUTHORITY_CAPABILITY;
 pub use pplx_space_node_mgr_protocol::execution_fence::{
     EXECUTION_PREFLIGHT_LIMIT, ExecutionFence, InstanceTarget, execution_preflight_result,

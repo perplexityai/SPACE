@@ -1366,7 +1366,10 @@ impl SandboxController {
     /// slot this create will not adopt still owns a pod under the ID, answers
     /// a retryable error carrying [`ControllerRetryAfterCause::PoolSlotRelease`].
     // `create_with_sandbox_id`'s arguments plus the admitted claim.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "`create_with_sandbox_id`'s arguments plus the admitted claim"
+    )]
     pub async fn create_with_admitted_pool_claim(
         &self,
         db: &Db,

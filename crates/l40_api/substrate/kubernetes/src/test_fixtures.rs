@@ -1551,7 +1551,10 @@ pub mod pooled_adoption {
 
     impl PooledInputs {
         // Each call mints a fresh claim and slot, so there is no one default.
-        #[allow(clippy::new_without_default)]
+        #[allow(
+            clippy::new_without_default,
+            reason = "each call mints a fresh claim and slot, so there is no one default"
+        )]
         pub fn new() -> Self {
             let mut create = CreateInputs::new();
             create

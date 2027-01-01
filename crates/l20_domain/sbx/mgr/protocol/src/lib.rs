@@ -11,7 +11,11 @@ pub mod operations {
     pub use pplx_space_spaced_guest_protocol::proto::operations::*;
 }
 
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    clippy::allow_attributes_without_reason,
+    reason = "prost generates the enum layout, and tonic and prost emit bare allows"
+)]
 pub mod proto {
     tonic::include_proto!("space.sandbox.manager.v1");
     pub use pplx_space_net_gateway_protocol::proto::{SandboxSubstrateKind, SpaceApiRouteIdentity};

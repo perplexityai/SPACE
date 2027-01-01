@@ -25,7 +25,7 @@ pub const TEST_GUEST_ACTIVITY_HOLD_CAP: std::time::Duration =
     std::time::Duration::from_secs(5 * 60);
 
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "test setup: a failure fails the test")]
 pub fn test_guest_activity_hold_cap() -> pplx_space_durations::SimpleDuration {
     TEST_GUEST_ACTIVITY_HOLD_CAP.try_into().unwrap()
 }

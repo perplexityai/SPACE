@@ -516,7 +516,7 @@ impl KubernetesSubstrate {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "explicit started-recovery redrive inputs"
+        reason = "the sandbox, the retired generation, the join deadline, the metric identity, the recovery charge, the live-cap handoff, the materialization flag and the wake activity"
     )]
     async fn redrive_started_recovery_with_live(
         &self,

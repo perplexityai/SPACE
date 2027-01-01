@@ -1,6 +1,10 @@
 use pplx_space_accounts::JobId;
 
 pub mod proto {
+    #![allow(
+        clippy::allow_attributes_without_reason,
+        reason = "tonic and prost emit bare allows"
+    )]
     tonic::include_proto!("space.volume.manager.v1");
 }
 

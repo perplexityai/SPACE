@@ -390,10 +390,6 @@ impl K8sStore {
     /// as true afterwards as before, on every outcome. This is the shape
     /// [`Self::retire_executions_predating_current_stop`] gives an ordinary
     /// stop's execution.
-    #[allow(
-        dead_code,
-        reason = "wired by the stay-stopped runtime upgrade adapter"
-    )]
     pub(crate) async fn retire_stopped_upgrade_execution(
         &self,
         sandbox_id: SandboxId,
@@ -1120,7 +1116,10 @@ impl K8sStore {
             .ok_or(C::ExecutionChanged))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per fact the update is fenced on"
+    )]
     async fn finish_execution_and_clear_pod_tracking_if_generation(
         &self,
         sandbox_id: SandboxId,

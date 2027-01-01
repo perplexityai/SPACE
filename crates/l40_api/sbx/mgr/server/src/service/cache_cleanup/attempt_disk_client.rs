@@ -42,7 +42,10 @@ impl AttemptDiskNodeClient for NodeManagerAttemptDiskClient<'_> {
 
 /// Construct an opaque [`AttemptDiskNodeClient`] backed by `connector`.
 // Constructed by the per-sandbox sweep pass in 3b-2.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 pub(super) fn attempt_disk_node_client(
     connector: &NodeManagerConnector,
 ) -> impl AttemptDiskNodeClient + use<'_> {

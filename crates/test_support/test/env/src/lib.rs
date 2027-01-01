@@ -15,6 +15,8 @@ pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>
 
 const CHILD: &str = "SPACE_TEST_ENV_CHILD";
 const ACK: &str = "SPACE_TEST_ENV_CHILD_ACK";
+#[cfg(unix)]
+const USER_ACK: &str = "SPACE_TEST_OTHER_USER_ACK";
 
 /// Run the current libtest case with values set before the child starts.
 /// Returns true in the child; the parent waits for success and returns false.
@@ -23,12 +25,7 @@ const ACK: &str = "SPACE_TEST_ENV_CHILD_ACK";
 /// configurations. Child failure, timeout, or failure to enter this function
 /// fails the parent test as well.
 pub fn enter_test_process(vars: &[(&str, Option<&OsStr>)]) -> bool {
-    let thread = std::thread::current();
-    let name = std::env::var("NEXTEST_TEST_NAME")
-        .ok()
-        .or_else(|| thread.name().map(str::to_owned))
-        .expect("environment subprocess must be entered from a named test thread");
-    assert_ne!(name, "main", "call from a libtest test thread");
+    let name = test_name();
     if std::env::var(CHILD).ok().as_deref() == Some(name.as_str()) {
         std::fs::write(
             std::env::var_os(ACK).expect("child acknowledgement path"),
@@ -39,6 +36,70 @@ pub fn enter_test_process(vars: &[(&str, Option<&OsStr>)]) -> bool {
     }
     run_test(&name, vars);
     false
+}
+
+fn test_name() -> String {
+    let thread = std::thread::current();
+    let name = std::env::var("NEXTEST_TEST_NAME")
+        .ok()
+        .or_else(|| thread.name().map(str::to_owned))
+        .expect("environment subprocess must be entered from a named test thread");
+    assert_ne!(name, "main", "call from a libtest test thread");
+    name
+}
+
+/// Root writes and removes whatever a mode says, so a test of what a mode
+/// refuses runs as another user. As root, runs the calling test again as uid
+/// 65534, fails unless exactly that test ran and passed without a skip, and
+/// returns true: return from the test. Otherwise returns false.
+#[cfg(unix)]
+#[must_use = "return from the test when this returns true"]
+pub fn ran_as_another_user() -> bool {
+    use std::os::unix::process::CommandExt as _;
+
+    if !nix::unistd::geteuid().is_root() {
+        acknowledge_user_child();
+        return false;
+    }
+    // Owned by that user, who writes it.
+    let ack = tempfile::NamedTempFile::new_in("/tmp").expect("create child acknowledgement");
+    std::os::unix::fs::chown(ack.path(), Some(65534), Some(65534))
+        .expect("give away the child acknowledgement");
+    // Reached through `/proc`, whatever the folders above the binary allow.
+    let mut command = Command::new("/proc/self/exe");
+    // That user may be kept out of the temporary directory of root.
+    command.uid(65534).gid(65534).env("TMPDIR", "/tmp");
+    run_selected(&mut command, &test_name(), ack.path());
+    true
+}
+
+/// Tells the parent in `ran_as_another_user` that its child reached the call.
+#[cfg(unix)]
+fn acknowledge_user_child() {
+    if let Some(ack) = std::env::var_os(USER_ACK) {
+        std::fs::write(ack, test_name()).expect("acknowledge selected test");
+    }
+}
+
+#[cfg(unix)]
+#[allow(
+    clippy::panic,
+    reason = "Child failure must fail the parent libtest case"
+)]
+fn run_selected(command: &mut Command, name: &str, ack: &std::path::Path) {
+    command.args(["--exact", name, "--nocapture", "--include-ignored"]);
+    command.env(USER_ACK, ack);
+    let (_, output) = run_command(command, Duration::from_secs(60))
+        .unwrap_or_else(|error| panic!("test child {name}: {error}"));
+    let complained = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success()
+            && std::fs::read_to_string(ack).is_ok_and(|held| held == name)
+            && !complained.lines().any(|line| line.starts_with("SKIPPED:")),
+        "{name} did not run and pass in the child: {}\n{}",
+        output.status,
+        output_detail(&output.stdout, &output.stderr)
+    );
 }
 
 #[allow(
@@ -79,9 +140,11 @@ fn run_test(name: &str, vars: &[(&str, Option<&OsStr>)]) {
     );
 }
 
-/// Policy for `root_or_skip`. Unset, empty or `0` permits local skips without
-/// root. `1` requires root. `unprivileged` forbids reaching a root-only test,
-/// even as uid 0 in an ordinary container without the required capabilities.
+/// Policy for `root_or_skip` and `unprivileged_or_skip`. Unset, empty or `0`
+/// permits local skips. `1` requires root for root-only tests. `unprivileged`
+/// forbids reaching a root-only test, even as uid 0 in an ordinary container
+/// without the required capabilities, and forbids skipping a test that needs a
+/// non-root user.
 pub const REQUIRE_TEST_PRIVILEGE: &str = "SPACE_CI_REQUIRE_TEST_PRIVILEGE";
 
 /// Check [`REQUIRE_TEST_PRIVILEGE`] before trusting the effective uid.
@@ -121,14 +184,29 @@ fn check_root(requirement: &str, root: bool, policy: Option<&OsStr>) -> bool {
 /// Whether a test that needs an ordinary user can run: root bypasses
 /// permission checks, so a test of what an unprivileged caller is refused
 /// passes as root without testing anything. Returns true when not root, and
-/// otherwise reports the skip on stderr and returns false. CI runs such tests
-/// in its unprivileged step. Return from the test when this returns false.
+/// otherwise reports the skip on stderr and returns false. As root in the
+/// `unprivileged` partition it panics instead: nothing else would run the test
+/// there. Return from the test when this returns false.
 #[cfg(unix)]
 #[must_use = "return from the test when this returns false"]
 pub fn unprivileged_or_skip(requirement: &str) -> bool {
-    if !nix::unistd::geteuid().is_root() {
+    check_unprivileged(
+        requirement,
+        nix::unistd::geteuid().is_root(),
+        std::env::var_os(REQUIRE_TEST_PRIVILEGE).as_deref(),
+    )
+}
+
+#[cfg(unix)]
+fn check_unprivileged(requirement: &str, root: bool, policy: Option<&OsStr>) -> bool {
+    if !root {
         return true;
     }
+    assert!(
+        policy != Some(OsStr::new("unprivileged")),
+        "requires unprivileged user to {requirement}, but runs as root in the unprivileged \
+         partition: run this test target as a non-root user"
+    );
     eprintln!("SKIPPED: requires a non-root user to {requirement}");
     false
 }

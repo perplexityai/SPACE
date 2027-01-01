@@ -847,7 +847,10 @@ impl Clock {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "one call, each its own thing")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fetch of one layer: its volume, folder, the names held, what is wanted, its source and the bounds and stop signal of the whole fetch"
+)]
 async fn fetch_one(
     volume: &str,
     folder: &Path,

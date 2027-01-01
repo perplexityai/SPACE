@@ -160,7 +160,14 @@ impl RegistrySession {
 
 pub async fn session_for(
     reference: &OciReference,
-    #[cfg_attr(not(feature = "aws-ecr"), expect(unused_variables))] repositories_env: &'static str,
+    #[cfg_attr(
+        not(feature = "aws-ecr"),
+        expect(
+            unused_variables,
+            reason = "only an `aws-ecr` build reads the parameter"
+        )
+    )]
+    repositories_env: &'static str,
 ) -> Result<RegistrySession, RegistryError> {
     if reference.registry() == DOCKER_HUB_REGISTRY {
         let source = client::RegistryManifestSource::docker_hub(reference.repository()).await?;

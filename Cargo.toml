@@ -887,6 +887,7 @@ codegen-units = 16
 [workspace.lints.rust]
 
 [workspace.lints.clippy]
+allow_attributes_without_reason = "warn"
 # Panic / latent crash footguns
 string_slice = "warn"
 indexing_slicing = "warn"

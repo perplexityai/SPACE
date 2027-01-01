@@ -39,7 +39,10 @@ fn trim(v: Option<&str>) -> Option<&str> {
     v.map(str::trim).filter(|s| !s.is_empty())
 }
 /// [`record_pod_metadata`] when `pod_node_name` was observed alongside `pod_uid`, fenced on `(expected_pod_uid, expected_updated_at)` (or an idempotent match on `pod_uid`).
-#[allow(clippy::too_many_arguments, reason = "distinct fences and metadata")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the execution's id and generation, the pod UID and timestamp expected, and the pod UID, IP and node to record"
+)]
 pub async fn record_pod_metadata_on_node(
     ex: impl Executor<'_>,
     id: SandboxId,
@@ -140,7 +143,10 @@ async fn record_meta_in(executor: impl Executor<'_>, a: MetaIn<'_>) -> Result<bo
         > 0)
 }
 /// Conditional [`record_pod_metadata`] fenced by `(expected_pod_uid, expected_pod_ip, expected_updated_at)`.
-#[allow(clippy::too_many_arguments, reason = "distinct fences and metadata")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the execution's id and generation, the pod UID, IP and timestamp expected, and the pod UID and IP to record"
+)]
 pub async fn record_pod_metadata_if_pod_uid(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,

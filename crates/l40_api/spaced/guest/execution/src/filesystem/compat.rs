@@ -1,6 +1,5 @@
 //! SPACED_COMPAT_REMOVE_WHEN_MIN_GUEST_0_1_4: also requires MIN_HOST 0.1.4.
 //! Old hosts keep calling Stat/List; only these adapters emit their encodings.
-#![allow(deprecated)]
 
 use pplx_space_spaced_guest_protocol::proto::{bridge_guest, operations};
 use tonic::{Response, Status};

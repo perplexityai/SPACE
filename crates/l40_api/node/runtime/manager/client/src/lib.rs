@@ -8,6 +8,10 @@ use tonic::transport::{Channel, Endpoint};
 pub mod labels;
 
 pub mod proto {
+    #![allow(
+        clippy::allow_attributes_without_reason,
+        reason = "tonic and prost emit bare allows"
+    )]
     tonic::include_proto!("space.node.runtime.manager.v1");
 }
 

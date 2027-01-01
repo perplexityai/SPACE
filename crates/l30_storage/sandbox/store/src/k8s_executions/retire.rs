@@ -210,7 +210,10 @@ pub async fn finish_generation_pod_uid(
 /// [`finish_generation`] for passive missing-pod observations fenced by
 /// `(expected_pod_uid, expected_pod_ip, expected_updated_at)` and
 /// `creating_claim_ttl` under the caller's teardown locks.
-#[allow(clippy::too_many_arguments, reason = "distinct fences, ttl, and state")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the execution's id and generation, the pod UID, IP and timestamp expected, the ttl and the final state"
+)]
 pub async fn finish_missing_pod_generation_pod_uid(
     ex: impl Executor<'_>,
     id: SandboxId,

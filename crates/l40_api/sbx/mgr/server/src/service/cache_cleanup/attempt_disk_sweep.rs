@@ -23,7 +23,10 @@ use crate::btrfs_via_nodemgr::{AttemptDiskState, BtrfsViaNodemgrError};
 /// handles are returned as an opaque `impl AttemptDiskNodeClient` from the
 /// sibling-private `attempt_disk_client` module.
 // Used by the per-sandbox sweep pass in 3b-2.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "only tests reach it until the leftover attempt-disk sweep runs"
+)]
 pub(super) trait AttemptDiskNodeClient {
     fn inspect_attempt_disk<'a>(
         &'a self,

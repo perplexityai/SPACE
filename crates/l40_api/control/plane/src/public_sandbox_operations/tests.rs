@@ -1287,7 +1287,10 @@ fn create_operation_payload_is_wire_compatible_with_old_shape() {
 /// it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the test only parses it: the fields are the old payload's shape"
+)]
 struct PreRequesterCreateOperationPayload {
     sandbox_id: PublicSandboxId,
     request: pplx_space_public_api::CreateSandboxRequest,
@@ -1335,7 +1338,10 @@ fn create_payload_without_a_requester_is_wire_compatible_with_old_shape() {
 /// The wake payload as executors from before `wake_activity` parse it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the test only parses it: the fields are the old payload's shape"
+)]
 struct PreActivityLifecycleOperationPayload {
     sandbox_id: PublicSandboxId,
     action: SandboxLifecycleAction,

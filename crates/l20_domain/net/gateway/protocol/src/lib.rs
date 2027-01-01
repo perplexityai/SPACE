@@ -10,6 +10,10 @@
 //! `proto` module as `pplx_space_net_gateway_client::proto`.
 
 pub mod proto {
+    #![allow(
+        clippy::allow_attributes_without_reason,
+        reason = "tonic and prost emit bare allows"
+    )]
     tonic::include_proto!("space.net.gateway.v1");
 }
 

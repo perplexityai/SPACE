@@ -1005,7 +1005,10 @@ impl KubernetesSubstrate {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "explicit pre-pod cleanup inputs")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the sandbox, the restore claim, the assigned attempt, two progress flags, the error and the wake status the cleanup decides from"
+    )]
     pub(super) async fn cleanup_pre_pod_restore_failure(
         &self,
         sandbox_id: SandboxId,

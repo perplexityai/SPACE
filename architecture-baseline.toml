@@ -97,3 +97,706 @@ pplx-space-node-runtime-core = "crates/l40_api/node/runtime/core"
 # primary-key lookup by node and runtime.
 "crates/l30_storage/node/registration/store/src/direct/placement_candidates.rs" = 2
 "crates/l30_storage/sandbox/store/src/direct/restore_candidates.rs" = 3
+
+[lint_suppressions]
+"crates/l10_foundation/btrfs/src/send_stream.rs" = [
+  "impl SendStreamFraming::new: expect(clippy::new_without_default)",
+  "impl ValidatingCommandFilter::new: expect(clippy::new_without_default)",
+]
+"crates/l10_foundation/disk/device/end/src/program.rs" = [
+  "run_helper: expect(unused_variables)",
+]
+"crates/l10_foundation/disk/fetch/src/work.rs" = [
+  "fetch_one: expect(clippy::too_many_arguments)",
+]
+"crates/l10_foundation/disk/mergejob/src/helper_process.rs" = [
+  "free_bytes::Ok: allow(clippy::useless_conversion)",
+]
+"crates/l10_foundation/host/linux/src/disk.rs" = [
+  "impl DiskUsage::bytes_over_target::let: expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)",
+]
+"crates/l10_foundation/lru/reaper/src/lib.rs" = [
+  "headroom_target_bytes::let: expect(clippy::cast_sign_loss)",
+]
+"crates/l10_foundation/observability/src/sink/mod.rs" = [
+  "METRICS_NAMESPACE: expect(dead_code)",
+  "Metric: expect(dead_code)",
+  "MetricValue: expect(dead_code)",
+]
+"crates/l10_foundation/oci/registry/src/lib.rs" = [
+  "repositories_env: expect(unused_variables)",
+]
+"crates/l10_foundation/ublk/transport/src/end_device.rs" = [
+  "end_device: expect(clippy::too_many_arguments)",
+  "give_up_device: expect(clippy::too_many_arguments)",
+]
+"crates/l10_foundation/upload/writer/src/lib.rs" = [
+  "impl UploadBufferPool::new: expect(clippy::new_without_default)",
+]
+"crates/l20_domain/accounts/src/auth.rs" = [
+  "impl SandboxOwner::new_static: expect(clippy::indexing_slicing)",
+]
+"crates/l30_storage/cluster/pool/src/lib.rs" = [
+  "#!: allow(unused)",
+]
+"crates/l30_storage/sandbox/store/src/k8s_executions/materialize.rs" = [
+  "record_pod_metadata_if_pod_uid: allow(clippy::too_many_arguments)",
+  "record_pod_metadata_on_node: allow(clippy::too_many_arguments)",
+]
+"crates/l30_storage/sandbox/store/src/k8s_executions/retire.rs" = [
+  "finish_missing_pod_generation_pod_uid: allow(clippy::too_many_arguments)",
+]
+"crates/l30_storage/sandbox/store/src/test_support.rs" = [
+  "STORED_LIFECYCLES: allow(clippy::indexing_slicing)",
+]
+"crates/l30_storage/sbx/mgr/store/src/db/local_artifacts.rs" = [
+  "insert_local_artifact_at: allow(clippy::too_many_arguments)",
+]
+"crates/l30_storage/sbx/mgr/store/src/db/network_policy.rs" = [
+  "update_network_policy_override: allow(clippy::too_many_arguments)",
+]
+"crates/l30_storage/snapshot/test/fixtures/src/lib.rs" = [
+  "impl DbTime::fractional_secs_before_now::let: allow(clippy::cast_precision_loss)",
+]
+"crates/l30_storage/volume/store/src/contract.rs" = [
+  "VolumeSteps::record_saved_state: expect(clippy::too_many_arguments)",
+  "VolumeSteps::save_layer: expect(clippy::too_many_arguments)",
+]
+"crates/l30_storage/volume/store/src/memory/steps.rs" = [
+  "impl State::save: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/api/src/routes/admin/nodes/drain_v2.rs" = [
+  "drain_v2_write: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/api/src/routes/admin/rate_limits.rs" = [
+  "ReplaceRateLimitsRequest: expect(dead_code)",
+]
+"crates/l40_api/api/src/test_support.rs" = [
+  "#!: expect(dead_code)",
+]
+"crates/l40_api/cluster/controller/server/src/node_drain/v2/cleanup.rs" = [
+  "terminated_or_dispatch: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/cluster/controller/server/src/orphaned_sandboxes.rs" = [
+  "impl P PodPresence S OrphanActionSink Reconciler P S::give_up_lost: expect(clippy::too_many_arguments)",
+  "impl P PodPresence S OrphanActionSink Reconciler P S::record_live_outcome: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/cluster/controller/server/src/reconcilers.rs" = [
+  "run_reconcilers: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/cluster/reconciler/src/trigger_fanout.rs" = [
+  "TriggerEndpointResolver: allow(async_fn_in_trait)",
+]
+"crates/l40_api/control/plane/src/controllers/sandbox/lifecycle.rs" = [
+  "impl super lifecycle_controller LifecycleController::action: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/controllers/sandbox/lifecycle_delegates.rs" = [
+  "impl SandboxController::action: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/controllers/sandbox/memory_drop/restore.rs" = [
+  "impl MemoryDrop::commit_restore_drop: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/controllers/sandbox/queries.rs" = [
+  "impl SandboxController::create_with_admitted_pool_claim: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/controllers/sandbox/spaced/runtime_grant.rs" = [
+  "spaced_runtime_grant: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/controllers/test_fixtures.rs" = [
+  "ResolverWorld: allow(dead_code)",
+]
+"crates/l40_api/control/plane/src/routes/e2b/lifecycle/connect.rs" = [
+  "connect_sandbox_inner: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/routes/e2b/template_build/handlers.rs" = [
+  "BuildStatusQuery: allow(dead_code)",
+]
+"crates/l40_api/control/plane/src/routes/mod.rs" = [
+  "impl AppState::from_pools_with_lifecycle_and_feature_flags: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/routes/public/fork.rs" = [
+  "fork_sandbox: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/routes/public/sandboxes.rs" = [
+  "create_native_sandbox_operation: expect(clippy::too_many_arguments)",
+  "enqueue_lifecycle_operation: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/control/plane/src/routes/public/volumes.rs" = [
+  "postgres: expect(dead_code)",
+]
+"crates/l40_api/node/api/server/src/restart_handoff.rs" = [
+  "retry_restart_handoff: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/node/ctl/server/src/facets/network_policy.rs" = [
+  "PolicyManagers::apply_sandbox: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/node/disk/admission/src/lib.rs" = [
+  "impl CacheDiskAdmissionConfig::fraction_floor_bytes: expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)",
+]
+"crates/l40_api/node/mgr/client/src/execution_fence.rs" = [
+  "use: allow(deprecated)",
+]
+"crates/l40_api/node/mgr/server/src/service/cleanup_inspect.rs" = [
+  "impl NodeManagerService::inspect_sandbox::response: allow(deprecated)",
+]
+"crates/l40_api/public/operation/engine/src/fork_operations.rs" = [
+  "begin_fork_operation_admission_for_path: expect(clippy::too_many_arguments)",
+  "begin_native_fork_operation_admission: expect(clippy::too_many_arguments)",
+  "prepare_fork_operation_inner: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/sandbox/lifecycle/src/substrate.rs" = [
+  "impl Substrate::live_sandboxes_for_client: expect(unused_variables)",
+]
+"crates/l40_api/sandbox/lifecycle/src/user_admission.rs" = [
+  "admit_user_lifecycle: expect(unused_variables)",
+]
+"crates/l40_api/sbx/mgr/server/src/btrfs_via_nodemgr.rs" = [
+  "AttemptDiskState: allow(dead_code)",
+  "discard_attempt_disk: allow(dead_code)",
+  "impl AttemptDiskState::from_wire: allow(dead_code)",
+  "inspect_attempt_disk: allow(dead_code)",
+]
+"crates/l40_api/sbx/mgr/server/src/run.rs" = [
+  "impl ActiveResponseStreams::register: allow(clippy::expect_used)",
+  "impl ActiveResponseStreams::snapshot: allow(clippy::expect_used)",
+  "impl B Body for HandoffStreamCancellationBody B where B Body::poll_frame::let: allow(clippy::expect_used)",
+  "impl Drop for ActiveResponseStreamLease::drop: allow(clippy::expect_used)",
+  "run_with::let: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cache_cleanup/attempt_disk_client.rs" = [
+  "attempt_disk_node_client: allow(dead_code)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cache_cleanup/attempt_disk_sweep.rs" = [
+  "AttemptDiskNodeClient: allow(dead_code)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cache_cleanup/attempt_disk_sweep/queue.rs" = [
+  "AttemptDiskSweepClock: allow(dead_code)",
+  "AttemptDiskSweepQueue: allow(dead_code)",
+  "DrainLease: allow(dead_code)",
+  "DrainLeaseId: allow(dead_code)",
+  "EnqueueOutcome: allow(dead_code)",
+  "FailureOutcome: allow(dead_code)",
+  "MonotonicClock: allow(dead_code)",
+  "impl AttemptDiskSweepQueue: allow(dead_code)",
+  "impl DrainLease: allow(dead_code)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cleanup.rs" = [
+  "impl SandboxManagerService::cleanup_lock: allow(clippy::expect_used)",
+  "impl SandboxManagerService::prune_cleanup_lock: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cleanup_executor.rs" = [
+  "impl AwaitingSubmitter::register::let: allow(clippy::expect_used)",
+  "impl Drop for AwaitingSubmitter::drop::self: allow(clippy::expect_used)",
+  "impl Drop for CompletionSubscription::drop::let: allow(clippy::expect_used)",
+  "impl SandboxManagerService::cleanup_attempt_span::let: allow(clippy::expect_used)",
+  "impl SandboxManagerService::run_cleanup_executor::let: allow(clippy::expect_used)",
+  "impl SandboxManagerService::wait_cleanup_job_with_policy::let: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/cold_boot_restore_intent.rs" = [
+  "#!: expect(dead_code)",
+  "default_dm_mapper_present: expect(dead_code)",
+  "impl DurableCopyEvidence::is_satisfied_for: expect(dead_code)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/drain.rs" = [
+  "impl SandboxManagerService::active_state_transition_count: allow(clippy::expect_used)",
+  "impl SandboxManagerService::active_state_transition_methods: allow(clippy::expect_used)",
+  "release_state_writer: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/grpc_lifecycle/pause_resume.rs" = [
+  "pause_with_reconciliation: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/network_policy.rs" = [
+  "impl NetworkPolicyReconcileQueue::state: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/service/start/restore_upgrade_failure.rs" = [
+  "#!: expect(dead_code)",
+  "resolve_failed_restore_upgrade: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/sbx/mgr/server/src/snapshot_restore.rs" = [
+  "restore_pull_metadata_from_source_for_identity::let: allow(clippy::expect_used)",
+]
+"crates/l40_api/sbx/mgr/server/src/snapshot_restore/btrfs_staging.rs" = [
+  "ensure_stream_parent_template: expect(clippy::too_many_arguments)",
+  "stage_btrfs_send_restore: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/sbx/mgr/server/src/snapshot_scheduler/retention.rs" = [
+  "prune_and_capture: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/sbx/mgr/server/src/watchdog.rs" = [
+  "composed_health_loop: expect(clippy::too_many_arguments)",
+  "fill_sidecar_restart_slots: expect(clippy::too_many_arguments)",
+  "impl SandboxWatchdog::new: expect(clippy::too_many_arguments)",
+  "relaunch_netgtw: allow(clippy::too_many_arguments)",
+  "sidecar_loop: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/spaced/guest/execution/src/filesystem/router.rs" = [
+  "impl FilesystemHandle::guest_cgroups: expect(unused_variables)",
+  "impl FilesystemHandle::identity_policy: expect(unused_variables)",
+  "impl FilesystemHandle::worker_executable: expect(unused_variables)",
+]
+"crates/l40_api/spaced/guest/execution/src/placement.rs" = [
+  "ExecutionCgroups::filesystem_procs: expect(dead_code)",
+]
+"crates/l40_api/spaced/guest/server/src/platform/unix/cgroup.rs" = [
+  "SetupReport::unit_properties: expect(dead_code)",
+]
+"crates/l40_api/spaced/guest/server/src/platform/windows/filesystem.rs" = [
+  "impl filesystem_server Filesystem for Filesystem: allow(deprecated)",
+]
+"crates/l40_api/spaced/host/client/src/lib.rs" = [
+  "use: allow(unused_imports)",
+  "use: allow(unused_imports) #2",
+]
+"crates/l40_api/spaced/host/server/src/compat.rs" = [
+  "#!: allow(deprecated)",
+]
+"crates/l40_api/substrate/core/src/lib.rs" = [
+  "SubstrateAdapter: allow(async_fn_in_trait)",
+]
+"crates/l40_api/substrate/core/src/runtime_rpc.rs" = [
+  "RuntimeCall: allow(async_fn_in_trait)",
+]
+"crates/l40_api/substrate/core/src/wake_trace.rs" = [
+  "impl WakeTrace::new: expect(clippy::new_without_default)",
+]
+"crates/l40_api/substrate/kubernetes/src/execution.rs" = [
+  "impl KubernetesSubstrate::redrive_started_recovery_with_live: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/per_sandbox_setup.rs" = [
+  "impl PerSandboxSetup::resolve: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/pod_ops/ensure_pod.rs" = [
+  "impl KubernetesSubstrate::ensure_pod_inner: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/pod_ops/redrive.rs" = [
+  "impl KubernetesSubstrate::redrive_unschedulable_restore_cross_node: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/pod_reflector.rs" = [
+  "wait_for_pod_absence: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/runtime_upgrade.rs" = [
+  "impl KubernetesSubstrate::cleanup_pre_pod_restore_failure: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/store/pod_placement.rs" = [
+  "impl K8sStore::write_tracked_pod_in: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/store/pod_tracking.rs" = [
+  "impl K8sStore::finish_execution_and_clear_pod_tracking_if_generation: allow(clippy::too_many_arguments)",
+]
+"crates/l40_api/substrate/kubernetes/src/test_fixtures.rs" = [
+  "pooled_adoption::impl PooledInputs::new: allow(clippy::new_without_default)",
+]
+"crates/l40_api/template/mgr/server/src/eviction.rs" = [
+  "gc_tick: expect(clippy::too_many_arguments)",
+]
+"crates/l40_api/volmgr/server/src/artifact.rs" = [
+  "impl ArtifactId::new: allow(clippy::new_without_default)",
+]
+"crates/l40_api/volmgr/server/src/btrfs_receive.rs" = [
+  "run_supervised_pull_btrfs_receive: expect(clippy::too_many_arguments)",
+]
+"crates/l50_app/admin/cli/src/runtime/upgrade/rollback.rs" = [
+  "plan: allow(dead_code)",
+  "report: allow(dead_code)",
+]
+"crates/l50_app/admin/cli/src/runtime/upgrade/state.rs" = [
+  "impl UpgradeStateStore::load_locked: allow(dead_code)",
+]
+
+[test_early_return]
+"crates/l10_foundation/btrfs/src/fd/tests.rs" = [
+  "create_refuses_a_name_that_is_not_one_path_component_on_a_plain_directory: return under `if is_on_btrfs(&parent).unwrap()`",
+  "is_subvolume_probes_search_only_o_path_btrfs_subvolume: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NOCOW_TEST_BTRFS_DIR\")`",
+  "signal_during_backpressured_send_does_not_replay_the_ioctl: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NOCOW_TEST_BTRFS_DIR\")`",
+]
+"crates/l10_foundation/disk/engine/src/lsmt_file/backend/local/tests.rs" = [
+  "test_write_bytes_at_direct_io: return under `if direct_io_is_refused(\"test_write_bytes_at_direct_io\",temp.path())`",
+  "test_write_direct_at_aligned_ptr_fast_path: return under `if direct_io_is_refused(\"test_write_direct_at_aligned_ptr_fast_path\",temp.path())`",
+  "test_write_direct_at_unaligned_len_rejected: return under `if direct_io_is_refused(\"test_write_direct_at_unaligned_len_rejected\",temp.path())`",
+  "test_write_direct_at_unaligned_offset_rejected: return under `if direct_io_is_refused(\"test_write_direct_at_unaligned_offset_rejected\",temp.path(),)`",
+  "test_write_direct_at_unaligned_ptr_bounce: return under `if direct_io_is_refused(\"test_write_direct_at_unaligned_ptr_bounce\",temp.path())`",
+]
+"crates/l10_foundation/disk/engine/src/lsmt_file/tests/carried_file.rs" = [
+  "test_local_file_start_writeback_buffered_vs_direct: return under `if direct_io_is_refused(\"test_local_file_start_writeback_buffered_vs_direct\",temp_dir.path(),…`",
+]
+"crates/l10_foundation/disk/engine/src/lsmt_file/tests/carried_readwrite.rs" = [
+  "test_direct_io_close_seal: return under `if direct_io_is_refused(\"test_direct_io_close_seal\",temp.path())`",
+  "test_direct_io_create_open: return under `if direct_io_is_refused(\"test_direct_io_create_open\",temp.path())`",
+  "test_direct_io_write_and_read: return under `if direct_io_is_refused(\"test_direct_io_write_and_read\",temp.path())`",
+]
+"crates/l10_foundation/disk/engine/src/lsmt_file/tests/port_header.rs" = [
+  "write_header_block_and_verify_ht_agree_on_a_local_file_with_direct_io: return under `if direct_io_is_refused(\"write_header_block_and_verify_ht_agree_on_a_local_file_with_direct_i…`",
+]
+"crates/l10_foundation/disk/engine/src/lsmt_file/tests/port_local.rs" = [
+  "a_descriptor_with_o_direct_has_the_rules_of_direct_io: return under `if direct_io_is_refused(\"a_descriptor_with_o_direct\",dir.path())`",
+  "a_direct_open_asks_the_opened_file_and_a_refusal_keeps_its_bytes: return under `if direct_io_is_refused(\"a_direct_open_asks_the_opened_file_and_a_refusal_keeps_its_bytes\",di…`",
+  "a_direct_read_at_the_size_of_a_file_of_whole_sectors_is_empty: return under `if direct_io_is_refused(test,dir.path())`",
+  "a_direct_read_takes_any_range_and_stops_at_the_end_of_the_file: return under `if direct_io_is_refused(test,dir.path())`",
+  "a_direct_read_with_a_length_far_past_the_end_returns_the_bytes_to_the_end: return under `if direct_io_is_refused(test,dir.path())`",
+  "a_direct_write_at_half_a_sector_is_refused: return under `if direct_io_is_refused(test,dir.path())`",
+  "a_direct_write_names_the_offset_or_the_length_that_is_not_aligned: return under `if direct_io_is_refused(test,dir.path())`",
+  "an_open_with_truncate_empties_a_file_that_has_bytes_buffered_and_with_direct_io: return under `if direct_io_is_refused(\"an_open_with_truncate_empties_a_file_that_has_bytes_buffered_and_wit…`",
+  "direct_io_opens_the_file_with_the_direct_flag: return under `if direct_io_is_refused(\"direct_io_opens_the_file_with_the_direct_flag\",dir.path())`",
+  "evict_range_and_evict_all_drop_the_pages_from_the_page_cache: return under `if pages_stay`",
+  "evict_range_with_a_length_of_0_drops_the_pages_from_the_offset_to_the_end: return under `if pages_stay`",
+  "start_writeback_starts_it_for_a_buffered_file_and_not_for_direct_io: return under `if direct_io_is_refused(test,dir.path())`",
+]
+"crates/l10_foundation/disk/engine/src/lsmt_file/tests/port_local_offload.rs" = [
+  "a_direct_read_at_into_waits_for_the_blocking_pool: return under `if direct_io_is_refused(test,dir.path())`",
+  "a_direct_write_at_waits_for_the_blocking_pool: return under `if direct_io_is_refused(test,dir.path())`",
+  "a_dropped_write_at_still_writes_its_own_copy: return under `if direct_io_is_refused(test,dir.path())`",
+]
+"crates/l10_foundation/disk/engine/src/lsmt_file/tests/port_sys.rs" = [
+  "the_alignment_of_an_open_file_is_the_one_that_statx_reports_for_its_path: return under `if result!=_`",
+]
+"crates/l10_foundation/disk/engine/src/lsmt_file/tests/probe.rs" = [
+  "a_reported_alignment_above_512_is_checked_as_a_refusal_by_name: return in the else of `let Some(flag)=sys::direct_io_open_flag()`",
+  "a_reported_alignment_above_512_is_checked_as_a_refusal_by_name: return under `if lack_is_reported(\"a_reported_alignment_above_512_is_checked_as_a_refusal_by_name\",disk.pat…`",
+]
+"crates/l10_foundation/disk/merge/src/engine_files/tests.rs" = [
+  "a_kill_at_each_step_leaves_no_named_wrong_file: return under `if let Ok(spec)=std::env::var(CHILD)`",
+  "new_files_take_the_pace_of_the_environment: return in the else of `let Ok(mib)=std::env::var(PACED)`",
+]
+"crates/l10_foundation/disk/mergejob/src/helper_process/tests.rs" = [
+  "the_starter_that_is_killed: return in the else of `let Some(directory)=std::env::var_os(NODE_DIRECTORY)`",
+]
+"crates/l10_foundation/disk/mkfs/src/child/tests.rs" = [
+  "helper_process_that_runs_a_tool: return in the else of `let Some(dir)=env::var_os(HELPER_DIR)`",
+]
+"crates/l10_foundation/fs/verity/src/tests.rs" = [
+  "sealing_preserves_links_and_checks_the_actual_inode: return in the else of `let Some(directory)=verity_test_directory()`",
+]
+"crates/l10_foundation/grpc/lb/src/channel/tests.rs" = [
+  "discovery_failure_keeps_the_service_fallback_rotating: return under `if fallback.connections()>=_`",
+]
+"crates/l10_foundation/host/command/src/process_signals/tests.rs" = [
+  "shutdown_routing_preserves_workers_children_and_cleanup: return under `if let Ok(mode)=std::env::var(CHILD_MODE)`",
+]
+"crates/l10_foundation/host/command/src/tests.rs" = [
+  "spawn_preserves_errors_signal_defaults_and_child_ownership: return under `if std::env::var_os(CLOSED_STDIO).is_some()`",
+]
+"crates/l10_foundation/nofollow/fs/src/contained_copy/tests.rs" = [
+  "staging_preserves_nocow_sparse_files_and_clone_isolation: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NOCOW_TEST_BTRFS_DIR\")`",
+]
+"crates/l10_foundation/observability/src/log_filter_tests.rs" = [
+  "log_filters_apply_in_every_format_without_trace_export: return under `if std::env::var_os(CHILD).is_some()`",
+  "logging_layers_follow_resolved_destinations_even_when_created_early: return under `if let Ok(expected)=std::env::var(CHILD)`",
+  "trace_filter_validation_is_strict_and_does_not_disclose_values: return under `if std::env::var_os(CHILD).is_some()`",
+]
+"crates/l10_foundation/observability/src/trace_parity_fixture.rs" = [
+  "emit: return under `if std::env::var(\"SPACE_TRACE_PARITY_MODE\").is_err()`",
+]
+"crates/l10_foundation/observability/src/traces_tests.rs" = [
+  "disabling_traces_preserves_pool_metrics: return under `if std::env::var_os(\"SPACE_TRACE_OFF_METRICS_TEST\").is_none()`",
+  "plaintext_otlp_rejects_headers_without_exposing_values: return under `if let Some(expectation)=std::env::var_os(CHILD)`",
+]
+"crates/l10_foundation/observability/tests/otlp_process_lifecycle.rs" = [
+  "otlp_process_fixture_child: return in the else of `let Ok(mode)=std::env::var(CHILD_MODE_ENV)`",
+  "otlp_process_fixture_child: return under `if mode==\"no-runtime\"`",
+]
+"crates/l10_foundation/reflink/src/tests.rs" = [
+  "nocow_preparation_clones_shared_extents_and_rejects_aliases: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NOCOW_TEST_BTRFS_DIR\")`",
+]
+"crates/l10_foundation/service/lifecycle/src/shutdown/tests.rs" = [
+  "a_second_stop_signal_forces_and_none_is_lost_between_the_two: return under `if let Some(signal)=std::env::var_os(CHILD)`",
+  "stop_signals_are_handled_once_shutdown_token_returns: return under `if let Some(signal)=std::env::var_os(CHILD)`",
+]
+"crates/l10_foundation/service/mutex/src/tests.rs" = [
+  "acquires_on_fresh_file: return under `if std::env::var_os(\"SPACE_MUTEX_MODE_TEST_CHILD\").is_none()`",
+]
+"crates/l10_foundation/upload/writer/src/tests.rs" = [
+  "uploads_stay_direct_where_the_filesystem_allows_it: return under `if set_direct_io(&probe,true).is_err()`",
+]
+"crates/l30_storage/sandbox/store/src/drain_terminate/pin_repair/tests.rs" = [
+  "explain_the_repair_on_the_synthetic_pin_shape: return under `if std::env::var_os(\"SPACE_RUN_PIN_REPAIR_MEASUREMENT\").is_none()`",
+]
+"crates/l30_storage/sandbox/store/src/suspended_environment_pins/tests.rs" = [
+  "candidates_page_bounds_plan_rows_and_block_growth: return in the else of `let (Some(small_db),Some(large_db))=(try_pg_test_db().await?,try_pg_test_db().await?)`",
+]
+"crates/l30_storage/template/release/original/src/tests.rs" = [
+  "the_script_attaches_to_the_digest_original_under_the_other_spelling: return under `if !run_bootstrap(pool,work.path(),template,&format!(\"sha256:{BARE}\")).await?`",
+  "the_script_prefers_the_storage_owning_spelling: return under `if !run_bootstrap(pool,work.path(),template,&format!(\"sha256:{BARE}\")).await?`",
+  "the_script_registers_a_new_digest_once: return under `if !run_bootstrap(pool,work.path(),template,&hash).await?`",
+]
+"crates/l40_api/api/src/routes/admin/node_store/single_node_occupancy/tests.rs" = [
+  "benchmark_single_node_occupancy: return under `if std::env::var_os(\"SPACE_RUN_NODE_OCCUPANCY_BENCHMARK\").is_none()`",
+]
+"crates/l40_api/api/src/routes/admin/runtime_environments/tests/memory.rs" = [
+  "audit_persistence_is_atomic_with_memory_policy_commit_and_disconnect: return in the else of `let Some(h)=harness_with_state(db,state).await?`",
+  "direct_substrate_refuses_retire_with_501_and_allows_unretire: return in the else of `let Some(h)=harness_with_state(db,s).await?`",
+  "retire_enforces_coverage_if_match_catalog_lock_and_schema: return in the else of `let Some(h)=harness_with_state(db,base.clone()).await?`",
+  "retire_enforces_gates_certifications_and_in_use_templates: return in the else of `let Some(h)=harness_with_state(db,base.clone()).await?`",
+]
+"crates/l40_api/api/src/routes/admin/sandbox_list/tests.rs" = [
+  "an_empty_filter_parameter_is_unset: return in the else of `let Some(harness)=harness().await?`",
+  "created_before_keeps_a_row_inside_its_microsecond: return in the else of `let Some(harness)=harness().await?`",
+  "every_admin_sandbox_route_refuses_an_unknown_id_form: return in the else of `let Some(harness)=harness().await?`",
+  "every_admin_sandbox_route_takes_every_id_form: return in the else of `let Some(harness)=harness().await?`",
+  "malformed_list_parameters_answer_400: return in the else of `let Some(harness)=harness().await?`",
+  "the_lifecycle_filter_refuses_an_unknown_value_by_name: return in the else of `let Some(harness)=harness().await?`",
+  "the_list_and_the_count_require_a_managing_org_admin: return in the else of `let Some(harness)=harness().await?`",
+  "the_list_and_the_sandbox_name_the_owner_by_email: return in the else of `let Some(harness)=harness().await?`",
+  "the_list_pages_by_cursor_and_keeps_the_unpaged_array: return in the `ListView::Filtered` arm of `match view`",
+  "the_list_pages_by_cursor_and_keeps_the_unpaged_array: return in the else of `let Some(harness)=harness().await?`",
+  "the_sandbox_read_names_a_kubernetes_pool_slot: return in the else of `let Some(harness)=harness().await?`",
+  "the_spaced_version_count_is_served: return in the else of `let Some(harness)=harness().await?`",
+]
+"crates/l40_api/build/mgr/engine/src/oci/assembly/tests.rs" = [
+  "real_oci_image_assembles_with_the_space_guest_bundle: return in the else of `let Some(fixture)=real_assembly_fixture`",
+]
+"crates/l40_api/cluster/controller/server/src/public_operation_dispatcher/tests/keyed_queue.rs" = [
+  "a_claim_onto_a_key_busy_with_another_operation_retries_after_a_second: return in the else of `let Some((delay_secs,_))=busy_key_hand_back_delay(true).await?`",
+  "a_reclaim_of_a_locally_running_operation_waits_for_its_next_renewal: return in the else of `let Some((delay_secs,config))=busy_key_hand_back_delay(false).await?`",
+]
+"crates/l40_api/control/plane/src/routes/e2b/tests.rs" = [
+  "connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready: return under `if completes`",
+  "connect_route_redrives_when_suspend_finalization_retires_started_execution: return under `if lost`",
+  "template_alias_lookup_uses_authenticated_sdk_route_contract: return in the else of `let Some(public)=expected_public`",
+]
+"crates/l40_api/credmgr/server/src/auth/tests.rs" = [
+  "uds_peer_binary_check_is_reached_when_uids_match: return under `if euid==_`",
+]
+"crates/l40_api/credmgr/server/src/run/tests/volume_socket.rs" = [
+  "real_peers_obey_volume_listener_policy: return under `if let Ok(uid)=std::env::var(CHILD_UID)`",
+]
+"crates/l40_api/credmgr/server/src/run/volume_socket/tests.rs" = [
+  "preflight_checks_real_permissions_without_replacing_live_socket: return under `if let Some(root)=std::env::var_os(CHILD)`",
+]
+"crates/l40_api/internal/api/server/src/tests/release_twins.rs" = [
+  "a_registration_never_attaches_to_the_other_spellings_original: return under `if old_index.enforced()`",
+]
+"crates/l40_api/node/api/client/src/node_request_tests.rs" = [
+  "node_request_attaches_the_bearer_of_its_token_file: return under `if !enter_token_process(Some(OWNED_TOKEN))`",
+  "node_request_fails_loud_without_token: return under `if !enter_token_process(None)`",
+  "node_request_preserves_caller_metadata: return under `if !enter_token_process(Some(OWNED_TOKEN))`",
+]
+"crates/l40_api/node/api/client/src/volume/tests.rs" = [
+  "a_token_read_inside_the_time_limit_leaves_the_call_its_limit: return in the else of `let Some(pipe)=enter_client_process_with_token_pipe()`",
+  "a_volume_call_whose_token_read_stalls_ends_in_time_and_is_never_sent: return in the else of `let Some(pipe)=enter_client_process_with_token_pipe()`",
+  "stalled_token_reads_hold_no_more_than_their_cap_of_threads: return in the else of `let Some(pipe)=enter_client_process_with_token_pipe()`",
+]
+"crates/l40_api/node/mgr/server/src/device_backing/tests.rs" = [
+  "pinned_devices_survive_replacement_and_encrypted_reopen: return in the else of `let Some((root,sandbox_id))=enter_isolated_btrfs_test(\"device_backing::tests::pinned_devices_s…`",
+]
+"crates/l40_api/node/mgr/server/src/encrypted_volume/tests.rs" = [
+  "busy_close_refuses_to_seal_a_writable_holder_and_tracks_the_leak: return in the else of `let Some(fx)=BusyCloseFixture::enter(\"encrypted_volume::tests::busy_close_refuses_to_seal_a_wr…`",
+  "busy_close_reports_its_holders_and_recovers: return in the else of `let Some(fx)=BusyCloseFixture::enter(\"encrypted_volume::tests::busy_close_reports_its_holders_…`",
+  "busy_close_seals_a_raw_dm_holder_and_keeps_the_loop_writable: return in the else of `let Some(fx)=BusyCloseFixture::enter(\"encrypted_volume::tests::busy_close_seals_a_raw_dm_holde…`",
+  "busy_close_seals_a_read_only_private_mount_holder: return in the else of `let Some(fx)=BusyCloseFixture::enter(\"encrypted_volume::tests::busy_close_seals_a_read_only_pr…`",
+  "snapshot_volume_uses_direct_io: return in the else of `let Some((root,sandbox_id))=crate::device_backing::tests::enter_isolated_btrfs_test(\"encrypted…`",
+]
+"crates/l40_api/node/mgr/server/src/loop_devices/tests.rs" = [
+  "ensure_capacity_creates_attachable_devices_past_max_loop: return under `if std::env::var_os(\"SPACE_NODEMGR_TEST_LOOP_DEVICES\").is_none()`",
+]
+"crates/l40_api/node/mgr/server/src/rootfs_dmcrypt/fork/tests.rs" = [
+  "encrypted_disk_copy_is_independent_sparse_and_replay_safe: return in the else of `let Some((root,[source,child]))=crate::device_backing::tests::enter_isolated_btrfs_test_ids(\"r…`",
+]
+"crates/l40_api/node/mgr/server/src/run/tests.rs" = [
+  "handoff_mutex_probe: return in the else of `let Ok(path)=std::env::var(\"SPACE_NODEMGR_TEST_MUTEX\")`",
+  "main_loop_panic_exits_holding_the_service_mutex: return under `if let Ok(path)=std::env::var(PANIC_CHILD_MUTEX_ENV)`",
+]
+"crates/l40_api/node/mgr/server/src/service/artifact_fs/receive/tests.rs" = [
+  "a_restarted_send_restores_from_its_complete_stream: return in the else of `let Some(fixture)=receive_fixture()`",
+  "receive_keeps_destination_identity_through_scrub_and_publication: return in the else of `let Some(fixture)=receive_fixture()`",
+  "receiver_namespace_follows_host_unmounts_and_stays_contained: return in the else of `let Some(fixture)=receive_fixture()`",
+  "validation_pins_bytes_and_rejects_before_scrubbing: return in the else of `let Some(fixture)=receive_fixture()`",
+]
+"crates/l40_api/node/mgr/server/src/service/artifact_fs/tests.rs" = [
+  "btrfs_pinned_operations_survive_path_replacement_and_nested_cleanup: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NODEMGR_TEST_BTRFS_DIR\")`",
+]
+"crates/l40_api/node/mgr/server/src/service/attempt_discard/tests.rs" = [
+  "a_booted_unrelated_or_encrypted_clone_is_refused_unchanged: return in the else of `let Some(fx)=Fixture::new()`",
+  "a_delayed_or_replayed_discard_after_commit_keeps_the_displaced_original: return in the else of `let Some(fx)=Fixture::new()`",
+  "a_discard_before_commit_removes_only_the_clone_and_wins_the_race: return in the else of `let Some(fx)=Fixture::new()`",
+  "a_live_vm_proven_on_instance_doesnt_block_the_discard: return in the else of `let Some(fx)=Fixture::new()`",
+  "a_read_only_stand_in_or_a_nested_subvolume_is_refused_unchanged: return in the else of `let Some(fx)=Fixture::new()`",
+  "an_exchanged_but_unsealed_commit_isnt_discarded: return in the else of `let Some(fx)=Fixture::new()`",
+  "the_handler_path_refuses_a_clone_bound_into_the_jail: return in the else of `let Some(fx)=Fixture::new()`",
+]
+"crates/l40_api/node/mgr/server/src/service/btrfs_send_source/tests.rs" = [
+  "retained_source_regenerates_after_producer_deletion_and_receives_on_same_filesystem: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NODEMGR_TEST_BTRFS_DIR\")`",
+  "retained_sources_keep_the_template_receivable_past_the_uuid_item_search_limit: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NODEMGR_TEST_BTRFS_DIR\")`",
+  "stamped_parent_bundles_stay_sendable_and_restage_unstamped: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NODEMGR_TEST_BTRFS_DIR\")`",
+]
+"crates/l40_api/node/mgr/server/src/service/btrfs_send_transport/tests.rs" = [
+  "durable_lease_survives_producer_removal_and_cancelled_grpc_reader: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NODEMGR_TEST_BTRFS_DIR\")`",
+]
+"crates/l40_api/node/mgr/server/src/service/commit_exchange/tests.rs" = [
+  "a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanly: return in the else of `let Some(fx)=Fixture::new()`",
+  "a_commit_interrupted_after_the_exchange_seals_on_retry: return in the else of `let Some(fx)=Fixture::new()`",
+  "a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial: return in the else of `let Some(fx)=Fixture::new()`",
+  "a_refused_clone_leaves_the_jail_without_a_target_mount_or_descriptor: return in the else of `let Some(fx)=Fixture::new()`",
+  "a_renamed_writable_trial_refuses_when_backing_lookup_fails: return in the else of `let Some(fx)=Fixture::new()`",
+  "an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture: return in the else of `let Some((_,sbx))=crate::device_backing::tests::enter_isolated_btrfs_test(\"service::commit_exc…`",
+  "an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture: return in the else of `let Some(fx)=Fixture::new()`",
+  "an_exchange_that_publishes_a_replaced_name_is_reverted_only_when_instance_is_known: return in the else of `let Some(fx)=Fixture::new()`",
+  "clones_that_cant_boot_safely_are_refused_and_leave_instance_alone: return in the else of `let Some(fx)=Fixture::new()`",
+  "nested_deletes_in_booted_plain_snapshot_refuse_while_other_snapshot_deletes: return in the else of `let Some(fx)=Fixture::new()`",
+]
+"crates/l40_api/node/mgr/server/src/service/firewall_sync/fixture/tests/delivery.rs" = [
+  "a_pending_round_is_answered_with_the_managers_unfavorable_evidence: return in the else of `let Some(token)=node_ctl_process(dir.path())`",
+  "a_refused_ruleset_fails_its_item_with_nfts_error: return in the else of `let Some(token)=node_ctl_process(dir.path())`",
+]
+"crates/l40_api/node/mgr/server/src/service/gateway_isolation/tests.rs" = [
+  "isolated_gateway_cannot_access_vm_resources: return under `if let Some(root)=std::env::var_os(CHILD_ROOT)`",
+  "isolated_gateway_cannot_access_vm_resources: return under `if std::env::var_os(\"SPACE_TEST_GATEWAY_MANAGER\").is_some()`",
+]
+"crates/l40_api/node/mgr/server/src/service/node_disk_metrics/rootfs_backing/tests.rs" = [
+  "backing_inspection_reads_actual_btrfs_inode_policy: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NOCOW_TEST_BTRFS_DIR\")`",
+]
+"crates/l40_api/node/mgr/server/src/service/prepared_rootfs/tests.rs" = [
+  "prepared_instance_and_clone_use_real_btrfs_subvolumes: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NODEMGR_TEST_BTRFS_DIR\")`",
+]
+"crates/l40_api/node/mgr/server/src/service/snapshots/capture_tests.rs" = [
+  "encrypted_capture_publishes_only_the_copy_permissions: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NODEMGR_TEST_BTRFS_DIR\")`",
+]
+"crates/l40_api/node/mgr/server/src/service/volume_slots/handlers/tests.rs" = [
+  "a_firecracker_of_the_sandbox_user_is_pinned: return in the else of `let Some(user)=user_with_a_group_of_its_number(test)`",
+  "another_program_of_the_sandbox_user_is_not_the_hypervisor: return in the else of `let Some(user)=user_with_a_group_of_its_number(test)`",
+]
+"crates/l40_api/node/mgr/server/src/service/volume_slots/tests.rs" = [
+  "a_file_mounted_at_a_name_is_read_with_the_numbers_of_the_mounted_file: return in the else of `let Some(file)=mounted_file()`",
+  "the_root_of_a_running_process_is_opened_and_read_as_a_view: return in the `Err(error)` arm of `match std::process::Command::new(\"sleep\").arg(\"60\").spawn()`",
+  "the_root_of_a_running_process_is_opened_and_read_as_a_view: return under `if let Err(error)=shown`",
+]
+"crates/l40_api/node/mgr/server/src/slot_pool/startup_containment/tests/linux.rs" = [
+  "linux_containment_benchmark: return under `if std::env::var(\"SPACE_RUN_CONTAINMENT_BENCHMARK\").as_deref()!=Ok(\"1\")`",
+]
+"crates/l40_api/node/runtime/core/src/artifact_store/execution_cache/tests.rs" = [
+  "baked_kernel_sources_and_empty_targets_recover_without_weakening_store_protection: return in the else of `let Some(directory)=crate::tests::verity_test_directory()`",
+  "sealed_cache_reuses_authenticated_inodes_without_its_source: return in the else of `let Some(directory)=crate::tests::verity_test_directory()`",
+]
+"crates/l40_api/node/runtime/core/src/tests.rs" = [
+  "restored_nocow_file_remains_reflink_compatible: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NOCOW_TEST_BTRFS_DIR\")`",
+]
+"crates/l40_api/node/runtime/core/src/volume_slot/tests/volumes.rs" = [
+  "a_fresh_cleanup_of_a_predecessor_leaves_a_successor_under_the_same_attach_id: return under `if let Err(error)=&a2`",
+]
+"crates/l40_api/node/runtime/supervisor/src/contained_launcher/linux/tests.rs" = [
+  "runner_drops_privileges_without_procfs: return under `if let Some(root)=std::env::var_os(CHILD_ROOT)`",
+]
+"crates/l40_api/node/runtime/supervisor/src/service/tests.rs" = [
+  "incomplete_sidecar_launch_is_killed_and_reaped: return under `if tracked.lock().map_err(|error|error.to_string())?.is_empty()`",
+  "poisoned_tracker_recovers_and_reaps_child: return under `if tracked.lock().unwrap_or_else(|error|error.into_inner()).is_empty()`",
+]
+"crates/l40_api/oci/image/mount/src/tests.rs" = [
+  "real_containerd_exposes_a_flattened_read_only_rootfs: return under `if std::env::var_os(\"SPACE_TEST_REAL_CONTAINERD\").is_none()`",
+]
+"crates/l40_api/public/operation/engine/src/public_operations/sandbox_quota/plan_tests.rs" = [
+  "the_count_reads_only_the_orgs_rows_and_in_flight_operations: return in the else of `let (Some(small_db),Some(large_db))=tokio::try_join!(try_pg_test_db(),try_pg_test_db())?`",
+]
+"crates/l40_api/sbx/mgr/server/src/run/tests.rs" = [
+  "active_service_ownership_only_releases_after_quiescence: return under `if let Ok(mode)=std::env::var(MODE)`",
+]
+"crates/l40_api/sbx/mgr/server/src/service/create_support/tests.rs" = [
+  "retained_instance_permission_recovery_and_repair_preserve_disk: return under `if nix::unistd::geteuid().is_root()`",
+]
+"crates/l40_api/sbx/mgr/server/src/service/drain_node/tests.rs" = [
+  "a_tracked_cache_must_account_for_its_snapshots: return under `if state==SandboxState::Started`",
+]
+"crates/l40_api/sbx/mgr/server/src/service/fork_artifact/tests.rs" = [
+  "cancelled_copy_attempt_removes_its_staging_directory: return under `if !path.exists()`",
+]
+"crates/l40_api/sbx/mgr/server/src/service/tests.rs" = [
+  "service_tests::unchanged_guest_activity_does_not_wait_for_the_database: return unconditionally",
+]
+"crates/l40_api/sbx/mgr/server/src/sidecar_env/otlp_tests.rs" = [
+  "cleared_sidecar_environment_preserves_otlp_producer_identity: return under `if std::env::var(PHASE).as_deref()==Ok(\"manager\")`",
+  "cleared_sidecar_environment_preserves_otlp_producer_identity: return under `if std::env::var(PHASE).as_deref()==Ok(\"sidecar\")`",
+]
+"crates/l40_api/sbx/mgr/server/src/sidecar_env/tests.rs" = [
+  "sidecar_names_respect_explicit_identity_and_legacy_suffix_rules: return under `if std::env::var_os(CHILD).is_some()`",
+  "sidecars_inherit_metrics_transport_without_inheriting_unrelated_environment: return under `if std::env::var_os(CHILD).is_some()`",
+]
+"crates/l40_api/sbx/mgr/server/src/snapshot_restore/tests.rs" = [
+  "volume_manager_downloads_into_scoped_restore_staging_through_the_shared_cache_group: return under `if let Ok(stage)=std::env::var(STAGE)`",
+]
+"crates/l40_api/sbx/mgr/server/src/snapshot_upload/tests.rs" = [
+  "volume_manager_reads_deferred_metadata_through_the_shared_cache_group: return under `if let Ok(stage)=std::env::var(STAGE)`",
+]
+"crates/l40_api/sbx/mgr/server/src/transfer_directory/tests.rs" = [
+  "distinct_service_uids_can_exchange_downloads: return under `if let Ok(stage)=std::env::var(STAGE)`",
+]
+"crates/l40_api/service/host/tests/logging_process.rs" = [
+  "logging_child: return in the else of `let Ok(mode)=std::env::var(\"SPACE_LOGGING_TEST_CHILD\")`",
+]
+"crates/l40_api/snapshot/retention/src/tests.rs" = [
+  "postgres::benchmark_postgres_reconciler_current_and_week_policy: return under `if !super::main_only_tests()`",
+]
+"crates/l40_api/spaced/guest/execution/src/filesystem/write/tests.rs" = [
+  "a_directory_default_acl_does_not_reach_a_replaced_file: return under `if !set_acl(directory.path(),\"system.posix_acl_default\",&acl_with_named_user(_,_),)`",
+  "a_file_the_caller_cannot_write_is_not_replaced: return under `if nix::unistd::geteuid().is_root()`",
+  "a_file_with_an_access_acl_is_written_in_place: return under `if !set_acl(&path,\"system.posix_acl_access\",&acl)`",
+  "a_new_file_inherits_the_directory_default_acl: return under `if !set_acl(directory.path(),\"system.posix_acl_default\",&acl_with_named_user(_,_),)`",
+  "an_unreadable_directory_is_still_overwritten_by_replacement: return under `if nix::unistd::geteuid().is_root()`",
+]
+"crates/l40_api/spaced/guest/server/src/platform/unix/run/tests.rs" = [
+  "unix_stop_signals_drain_the_service: return under `if std::env::var_os(CHILD).is_some()`",
+]
+"crates/l40_api/substrate/direct/src/tests.rs" = [
+  "cross_node_restore_handles_candidate_failures: return under `if !alternate_support`",
+]
+"crates/l40_api/substrate/kubernetes/src/adapter_characterization_tests/create_readiness/node_refusal.rs" = [
+  "create_handles_node_refusal: return under `if !fails_fast`",
+  "create_handles_node_refusal: return under `if pod_has_ip`",
+]
+"crates/l40_api/substrate/kubernetes/src/adapter_characterization_tests/hydration_and_suspend.rs" = [
+  "suspend_execution_commits_the_durable_artifact_before_retiring_the_pod: return under `if matches!(answer,NodeSuspendAnswer::DeletedWithoutEvidence)`",
+]
+"crates/l40_api/substrate/kubernetes/src/pool/tests.rs" = [
+  "postgres_rollback_pooled_execution_claim_removes_the_adoption_label: return under `if bound`",
+]
+"crates/l40_api/substrate/kubernetes/src/tests.rs" = [
+  "kubernetes_tests::create_ending_early_gives_back_exactly_what_it_claimed: return under `if expected!=ClaimAfterEnd::Released`",
+]
+"crates/l40_api/substrate/kubernetes/src/tests/runtime_upgrade_dispatch/api_faults.rs" = [
+  "a_joined_start_refuses_a_predecessor_pod_its_owner_may_replace: return under `if !joiner_on`",
+  "a_kept_restore_pod_settles_even_once_the_sandbox_is_stranded: return under `if record==PodRecord::UnpersistedCachedGoneFromTheApi`",
+  "a_takeover_never_places_a_new_pod_for_its_kept_upgrade: return under `if matches!(report,Report::Absent)`",
+]
+"crates/l40_api/substrate/kubernetes/src/tests/stopped_runtime_upgrade/prechecks.rs" = [
+  "prechecks_refuse_before_placing_anything: return in the `\"allowed\"` arm of `match kind`",
+]
+"crates/l40_api/template/mgr/server/src/prefetch/environments/tests.rs" = [
+  "an_applied_lookup_is_recorded_as_answered: return under `if std::env::var_os(ANSWERED_CHILD).is_some()`",
+  "an_environment_lookup_whose_selector_is_ignored_keeps_only_its_verdict: return under `if std::env::var_os(IGNORED_CHILD).is_some()`",
+  "an_environment_s_lookups_overlap_rather_than_wait_in_turn: return under `if std::env::var_os(OVERLAP_CHILD).is_some()`",
+  "latest_n_zero_still_reads_the_environment_s_visibility_verdict: return under `if std::env::var_os(CHILD_ENDPOINT).is_some()`",
+]
+"crates/l40_api/template/mgr/server/src/rootfs_backing/tests.rs" = [
+  "materialization_preserves_bytes_sparsity_and_clone_isolation: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NOCOW_TEST_BTRFS_DIR\")`",
+]
+"crates/l40_api/template/mgr/server/src/service/tests.rs" = [
+  "delete_template_build_preserves_db_row_when_subvolume_removal_fails: return in the else of `let Some(bench)=BtrfsDeleteBench::try_new(\"tmplmgr-delete-build-abort\",template,content_hash)`",
+  "delete_template_build_preserves_db_row_when_subvolume_removal_fails: return under `if nix::unistd::Uid::effective().as_raw()==_`",
+  "delete_template_build_removes_read_only_btrfs_subvolume_build: return in the else of `let Some(bench)=BtrfsDeleteBench::try_new(\"tmplmgr-delete-build\",template,content_hash)`",
+  "delete_template_removes_read_only_btrfs_subvolume_builds: return in the else of `let Some(bench)=BtrfsDeleteBench::try_new(\"tmplmgr-delete-template\",template,content_hash)`",
+  "template_refresh_preserves_nocow_and_timestamps: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NOCOW_TEST_BTRFS_DIR\")`",
+]
+"crates/l40_api/template/mgr/server/src/service/tests/export.rs" = [
+  "export_resolves_catalog_tag: return under `if std::env::var_os(CHILD).is_none()`",
+]
+"crates/l40_api/template/mgr/server/src/service/tests/lookup_rpc.rs" = [
+  "cold_lookup_preserves_scope_at_catalog: return under `if std::env::var_os(CHILD).is_none()`",
+]
+"crates/l40_api/template/mgr/server/src/volume/tests/catalog.rs" = [
+  "final_catalog_resolution_controls_prefetch: return under `if std::env::var_os(CHILD_ENDPOINT).is_some()`",
+]
+"crates/l40_api/volmgr/server/src/executor/tests.rs" = [
+  "benchmark_production_shaped_sparse_accounting_with_metrics: return under `if std::env::var_os(\"SPACE_RUN_SPARSE_ACCOUNTING_BENCHMARK\").is_none()`",
+]
+"crates/l40_api/volmgr/server/src/staging/tests.rs" = [
+  "nocow_upload_and_shadow_staging_keep_reflinks: return in the else of `let Some(root)=std::env::var_os(\"SPACE_NOCOW_TEST_BTRFS_DIR\")`",
+]
+"crates/test_support/db/test/fixtures/tests/nextest_postgres.rs" = [
+  "nextest_postgres_reuses_server_with_isolated_databases: return under `if env::var_os(\"NEXTEST\").is_none()`",
+]
+"crates/test_support/db/test/fixtures/tests/nextest_postgres_raw.rs" = [
+  "raw_pg_test_db_reuses_server_but_skips_the_migrated_template: return under `if env::var_os(\"NEXTEST\").is_none()`",
+]
+"crates/test_support/test/env/src/tests.rs" = [
+  "child_environment_is_configured_without_changing_the_parent: return under `if enter_test_process(&[(KEY,Some(OsStr::new(\"child\"))),(\"PATH\",None)])`",
+]
+"crates/tools/archcheck/tests/cli.rs" = [
+  "layers_codec_facades: return under `if shard<CODEC_FACADE_SHARDS`",
+]

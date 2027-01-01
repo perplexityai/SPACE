@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn a_mark_changes_in_place_and_is_never_made_clear_again() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        if crate::run_mark::tests::ran_as_another_user() {
+        if pplx_space_test_env::ran_as_another_user() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn a_repeated_set_of_a_mark_that_takes_no_write_is_an_error() {
         use std::os::unix::fs::PermissionsExt as _;
-        if crate::run_mark::tests::ran_as_another_user() {
+        if pplx_space_test_env::ran_as_another_user() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

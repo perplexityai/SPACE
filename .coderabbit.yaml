@@ -148,6 +148,16 @@ reviews:
           # other non-crates.io source, a container image, or a pinned
           # download fails the "External code sources need a person" check.
           - "supply-chain/**"
+          # The list CI compares every source outside code comes from with,
+          # and Bazel's own declarations of them.
+          - "external-sources.txt"
+          # Why each early test return is tolerated, gaps included.
+          - "early-return-reasons.toml"
+          - "**/MODULE.bazel"
+          - "**/*.MODULE.bazel"
+          - "**/MODULE.bazel.lock"
+          - "bazel/bazel_files_repo.bzl"
+          - "bazel/dev_test_rules.bzl"
           - "**/pyproject.toml"
           - "**/uv.lock"
           - "**/package.json"
@@ -643,9 +653,12 @@ reviews:
           - the URL, version, or checksum of a binary or archive that a
             Dockerfile or script downloads;
           - the `name`, `repository`, or `version` of a Helm chart dependency
-            from outside this repository, in a Chart.yaml or Chart.lock.
-          cargo vet does not audit these, and no path a person approves
-          changes with them. Dependencies between workspace crates, crates.io
+            from outside this repository, in a Chart.yaml or Chart.lock;
+          - a Bazel source: an `http_archive`, `http_file`, `*_override`,
+            `oci.pull`, or download call, or its URL, patches, or checksum, in
+            MODULE.bazel, a *.MODULE.bazel file, or a .bzl file;
+          - a line of external-sources.txt.
+          cargo vet does not audit these. Dependencies between workspace crates, crates.io
           version changes, and images built from this repository pass. Pass
           otherwise. When failing, list each item with its file and line.
 

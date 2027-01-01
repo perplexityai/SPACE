@@ -14,9 +14,11 @@ when there is one. -->
 
 <!-- What you ran and what it showed at this head, or "CI on this head". For a
 bug fix, name a test that fails on main for the expected reason and passes
-here. For a Kind run, say where it ran (Pull CI, or a local or remote
-cluster), whether it ran every scenario or which ones, and which scenario
-reaches the changed code. Say what you did not validate. -->
+here. Optionally, for a bug fix, add a "Prevention:" line naming the check
+that catches this class of bug, red on the old head and green here. For a Kind
+run, say where it ran (Pull CI, or a local or remote cluster), whether it ran
+every scenario or which ones, and which scenario reaches the changed code. Say
+what you did not validate. -->
 
 ## Severity and risk
 

@@ -98,7 +98,10 @@ pub(in crate::routes::e2b) fn validate_connect_request(
 }
 
 // Mirrors the route extractors, retaining one acceptance timestamp across wake.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the route extractors and keeps one acceptance timestamp across wake"
+)]
 pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     State(state): State<AppState>,
     MatchedEcwHost(ecw_host_pair): MatchedEcwHost,

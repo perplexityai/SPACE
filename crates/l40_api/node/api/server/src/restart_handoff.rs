@@ -429,7 +429,7 @@ fn is_preview_evidence_error(method: &str, status: &Status) -> bool {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal core behind a thin public wrapper"
+    reason = "the retry core takes the method, its policy and replay safety, the request and both clients and closures that its callers bind"
 )]
 async fn retry_restart_handoff<C, Req, Resp, D, DFut, F, Fut>(
     method: &'static str,

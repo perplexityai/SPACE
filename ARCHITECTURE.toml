@@ -1107,3 +1107,66 @@ mode = "required"
 # (Test features).
 [rules.test_features.normal_edges]    # no test-only feature on a normal or build dependency
 mode = "required"
+
+# Every #[allow] and #[expect] says why, which is what a new one needs. One
+# in production code without an entry is reported, not refused. A listed
+# suppression is an exception: fix it and remove its entry.
+[rules.lint_suppressions]
+test_support = ["crates/test_support/**"]
+owner = "SPACE maintainers"
+expires = "2027-03-31"
+
+[rules.lint_suppressions.reason]
+mode = "required"
+
+[rules.lint_suppressions.lints_opt_in]
+mode = "required"
+
+[rules.lint_suppressions.no_crossing]
+mode = "advisory"
+
+[rules.lint_suppressions.no_new_entries]
+mode = "advisory"
+
+[rules.lint_suppressions.stale_entries]
+mode = "required"
+
+# A test does not pass by returning early. Each gate below fails instead of
+# skipping where CI provides what it asks for. A listed return is an
+# exception: make the test assert or gate it, and remove its entry.
+[rules.test_early_return]
+unless = [
+  "pplx_space_test_env::enter_test_process",
+  "pplx_space_test_env::root_or_skip",
+  "pplx_space_test_env::unprivileged_or_skip",
+]
+when = ["pplx_space_test_env::ran_as_another_user"]
+fixtures = [
+  "pplx_space_db_test_fixtures::try_pg_test_db",
+  "pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections",
+  "pplx_space_db_test_fixtures::try_raw_pg_test_db",
+  "pplx_space_db_test_fixtures::try_raw_pg_test_db_with_max_connections",
+  "pplx_space_db_test_fixtures::try_redis_cluster_url",
+  "pplx_space_db_test_fixtures::try_redis_url",
+]
+reports = ["pplx_space_db_test_fixtures::report_unavailable_dependency"]
+# Every baselined entry says why here, and a person approves it
+# (.coderabbit.yaml).
+reasons = "early-return-reasons.toml"
+owner = "SPACE maintainers"
+expires = "2027-03-31"
+
+[rules.test_early_return.no_crossing]
+mode = "required"
+
+[rules.test_early_return.no_new_entries]
+mode = "required"
+
+[rules.test_early_return.stale_entries]
+mode = "required"
+
+# Where outside code comes from. CI compares the tree with the list, which a
+# person approves (.coderabbit.yaml).
+[rules.external_sources]
+list = "external-sources.txt"
+mode = "required"

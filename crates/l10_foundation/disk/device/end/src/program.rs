@@ -24,7 +24,10 @@ const READ_AGAIN_AFTER: Duration = Duration::from_millis(50);
 /// Only Linux has the driver: elsewhere it fails and gives no answer.
 #[cfg_attr(
     not(target_os = "linux"),
-    expect(unused_variables, reason = "nothing to end")
+    expect(
+        unused_variables,
+        reason = "off Linux there is no ublk device to end, so `args` is unread"
+    )
 )]
 pub fn run_helper(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     #[cfg(target_os = "linux")]

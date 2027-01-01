@@ -1071,6 +1071,35 @@ so a new table is declared by its owner before its migration lands (see
   member paths of `[crate_names]` baseline entries. `scripts/move_crates.py`
   does this, and rewrites every other reference, from a reviewed mapping.
 
+## Lint suppressions
+
+`lint_suppressions` keeps every `allow` and `expect` explained. A new one with a reason passes, in production code too.
+
+- `reason`: each suppression in a member's Rust files has a non-empty `reason`, including in tests, macro bodies, `cfg_attr` and code no build compiles, which `clippy::allow_attributes_without_reason` cannot see.
+- `no_crossing`, `no_new_entries`, `stale_entries`: `[lint_suppressions]` of `architecture-baseline.toml` lists suppressions in production code by file, item and lints; a second identical one is `#2`. `no_crossing` reports one that has no entry, and `no_new_entries` an entry the base lacks; both are advisory. `stale_entries` is required. The list only shrinks: `--write-baseline=lint_suppressions` drops stale entries and adds none. The owner and expiry date of the listed exceptions are in `ARCHITECTURE.toml`; nothing fails when the date passes.
+- `lints_opt_in`: each member manifest has `lints.workspace = true`, and no member `BUILD.bazel` declares a target with a plain `rules_rust` rule.
+
+Test files, `#[cfg(test)]` items, items behind a `test-*` feature, `test_support` packages and the wrappers of generated code need only the reason.
+A test-only module declared in another file (`#[cfg(test)] mod test_support;`) is read as production code unless its path is a test path.
+
+## test_early_return
+
+`test_early_return` keeps a test from passing by returning before it asserts anything.
+Every `return` that leaves a test early needs a gate or an entry.
+
+- A gate is named by full path in `[rules.test_early_return]`: `unless` (`if !gate()`), `when` (`if gate()`), `fixtures` (`let Some(x) = gate() else`) and `reports` (`gate()?;` earlier in the block). Name a function only if it fails, rather than skips, in the CI lane that provides what it asks for.
+- A workspace function is a gate too when it can only pass one on: a `bool` function ending in a gate's call, or one returning an `Option` that asks a fixture gate and gives `None` only where a gate allows a return.
+- The last statement of a test, `return Err(…)` and `#[should_panic]` tests are never reported.
+- Not seen: `if probe { … }` with no `return`, returns a macro's expansion adds, and a gate re-exported through a module path the rule cannot follow.
+- `no_crossing`, `no_new_entries`, `stale_entries`: an entry in `[test_early_return]` of `architecture-baseline.toml` names the file, test and condition. The list only shrinks: `--write-baseline=test_early_return` drops stale entries and adds none. The owner and expiry date are in `ARCHITECTURE.toml`; nothing fails when the date passes.
+- `reasons`: a TOML file giving every entry its reason, as `["file"]` tables of `"entry" = "reason"`. An entry without one fails `missing_reason`, and a reason without an entry fails `stale_reason`. A person approves changes to it (`.coderabbit.yaml`).
+
+## External sources
+
+`external_sources` lists where outside code comes from in `external-sources.txt`, which a person approves, and fails when the tree differs from it. It reads, without evaluating anything: calls in `MODULE.bazel` files that name a URL, checksum, registry, override or lock file; download calls and URLs in `.bzl` files; non-crates.io packages in every `Cargo.lock`; `FROM` lines, the `ARG` defaults whose name `FROM` or `--from=` uses (matched by name across build stages, so a same-named default of another stage is listed too), every `--from=` that names no earlier stage, URLs, checksums and version pins in Dockerfiles; and the URLs, checksums and version pins of shell, Python and workflow files that download from a literal URL. An address of this machine is not a source, nor is a URL whose whole domain is filled in at run time unless its path names a version or a file, nor what an `awk` command reads. A URL whose host begins with a variable, such as `https://${MIRROR}/…`, is not read as a URL; a pin that holds it is. A pin's literal default, as in `${NAME:-1.2}`, counts. In a git checkout only tracked and staged files are read, so `git add` a new file before regenerating the list; the copy the Bazel test reads holds no `.git`, so a local Bazel run also reads untracked files. Regenerate the list with `cargo arch --write-external-sources`.
+
+It does not follow a URL built from parts, read patch files or package lock files, or see Helm chart dependencies. The hermetic Bazel test stages its inputs and runs it, as does the base-aware archcheck step in CI.
+
 ## Test features
 
 `test_features` keeps test-only features out of release binaries. Running

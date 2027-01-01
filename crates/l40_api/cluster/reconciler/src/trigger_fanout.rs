@@ -75,7 +75,10 @@ pub struct TriggerNodeApiTarget<'a> {
     pub node_name: Option<&'a str>,
 }
 
-#[allow(async_fn_in_trait)]
+#[allow(
+    async_fn_in_trait,
+    reason = "implementors and callers are in this workspace, and none needs a bound on the future"
+)]
 pub trait TriggerEndpointResolver: Send + Sync {
     fn live_node_names(&self) -> Option<HashSet<String>>;
 

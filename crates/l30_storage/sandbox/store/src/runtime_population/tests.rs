@@ -161,7 +161,7 @@ fn mk_row(
 
 macro_rules! case {
     ($sub:expr, $lc:expr $(; $k:ident $(: $v:expr)?)*) => {{
-        #[allow(unused_mut)]
+        #[allow(unused_mut, reason = "only a `kubernetes` build changes the binding")]
         let mut c = Case {
             substrate: $sub, lifecycle: $lc, on_node: false, evac: None, placed: None,
             last_cmd: None, obs: None, execs: &[], snaps: Vec::new(),

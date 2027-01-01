@@ -29,7 +29,9 @@ use toml::{
 
 use crate::{
     context::{LoadError, parse_toml_with_text, read},
-    rules::{self, CountRule, CrateNames, Layers, PatternRatchet},
+    rules::{
+        self, CountRule, CrateNames, Layers, LintSuppressions, PatternRatchet, TestEarlyReturn,
+    },
 };
 
 #[cfg(test)]
@@ -59,6 +61,17 @@ const LAYERS_COMMENT: &str = "\
 # a pull request that adds one is reported.
 ";
 
+/// Written above the identity tables, which follow the layers tables.
+const IDENTITY_COMMENT: &str = "\
+# [lint_suppressions] and [test_early_return] list each tolerated violation of
+# those rules by file and identity, so that removing one makes no room for
+# another. Their owners and expiry dates are in ARCHITECTURE.toml. Only remove
+# entries: a pull request that adds one is reported.
+";
+
+/// The rules that list violations by identity.
+const IDENTITY_RULES: [&str; 2] = [LintSuppressions::NAME, TestEarlyReturn::NAME];
+
 /// Written above `[crate_names]`, which follows the other tables.
 const CRATE_NAMES_COMMENT: &str = "\
 # [crate_names] maps each workspace package with a catch-all name (a part such
@@ -82,6 +95,9 @@ pub struct Baseline {
     /// Each `[layers.<check>]` table, by check. Written after the tables of
     /// caps.
     pub layers: BTreeMap<String, EdgeTable>,
+    /// Each table of violations listed by identity, by rule: a file to the
+    /// identities it may hold.
+    pub identities: BTreeMap<&'static str, EdgeTable>,
 }
 
 /// One `[layers.<check>]` table: each package to the packages its tolerated
@@ -166,6 +182,10 @@ struct BaselineFile {
     crate_names: BTreeMap<Spanned<String>, String>,
     #[serde(default)]
     layers: BTreeMap<String, BTreeMap<Spanned<String>, Vec<Spanned<String>>>>,
+    #[serde(default)]
+    lint_suppressions: Option<BTreeMap<Spanned<String>, Vec<Spanned<String>>>>,
+    #[serde(default)]
+    test_early_return: Option<BTreeMap<Spanned<String>, Vec<Spanned<String>>>>,
 }
 
 /// The base branch's baseline, given with `--base-baseline`.
@@ -195,6 +215,8 @@ pub struct BaseTables {
     /// Each `[layers.<check>]` table; `None` when the copy has no `[layers]`
     /// key, as before the layers rule existed.
     layers: Option<BTreeMap<String, BaseEdgeTable>>,
+    /// Each identity table the copy has, by rule.
+    identities: BTreeMap<&'static str, BaseEdgeTable>,
 }
 
 /// One `[layers.<check>]` table of the base branch's copy, or why it can't
@@ -297,6 +319,18 @@ impl BaseBaseline {
             .flat_map(|tables| tables.tables.keys().map(String::as_str))
     }
 
+    /// The base branch's identity table of `rule`, `None` if it has none.
+    pub fn identities(
+        &self,
+        rule: &str,
+    ) -> Result<Option<&BTreeMap<String, BTreeSet<String>>>, BaseSkip<'_>> {
+        match self.tables()?.identities.get(rule) {
+            None => Ok(None),
+            Some(Ok(table)) => Ok(Some(table)),
+            Some(Err(unusable)) => Err(BaseSkip::Unusable(unusable)),
+        }
+    }
+
     /// The base branch's `[layers.<check>]` table, or whether the copy lacks
     /// only that table or its whole `[layers]` key, as before the layers
     /// rule existed.
@@ -382,25 +416,21 @@ impl Baseline {
         let layers = file
             .layers
             .into_iter()
-            .map(|(check, entries)| {
-                let mut table = EdgeTable::default();
-                for (from, to) in entries {
-                    let from = from.into_inner();
-                    for to in to {
-                        let line = line_of(text, to.span().start);
-                        let to = to.into_inner();
-                        table.insert(&from, &to);
-                        table.lines.insert((from.clone(), to), line);
-                    }
-                }
-                (check, table)
-            })
+            .map(|(check, entries)| (check, edge_table(text, entries)))
             .collect();
+        let identities = [
+            (LintSuppressions::NAME, file.lint_suppressions),
+            (TestEarlyReturn::NAME, file.test_early_return),
+        ]
+        .into_iter()
+        .filter_map(|(rule, entries)| Some((rule, edge_table(text, entries?))))
+        .collect();
         Self {
             tables,
             crate_names: crate_names.caps,
             crate_names_lines: crate_names.lines,
             layers,
+            identities,
         }
     }
 
@@ -427,6 +457,7 @@ impl Baseline {
         let mut instances = Ok(());
         let mut crate_names = Ok(None);
         let mut layers = Ok(None);
+        let mut identities = BTreeMap::new();
         for (key, value) in document {
             match key.get_ref().as_ref() {
                 PatternRatchet::NAME => {
@@ -438,7 +469,14 @@ impl Baseline {
                 }
                 CrateNames::NAME => crate_names = base_crate_names(value).map(Some),
                 Layers::NAME => layers = base_edge_tables(value, &unusable).map(Some),
-                _ => {}
+                name => {
+                    if let Some(&rule) = IDENTITY_RULES.iter().find(|&&rule| rule == name) {
+                        let table = BTreeMap::<String, BTreeSet<String>>::deserialize(
+                            ValueDeserializer::from(value),
+                        );
+                        identities.insert(rule, table.map_err(unusable));
+                    }
+                }
             }
         }
         read.insert(PatternRatchet::NAME, instances);
@@ -462,6 +500,9 @@ impl Baseline {
                 None
             }
         };
+        for rule in IDENTITY_RULES {
+            read.insert(rule, Ok(()));
+        }
         if let Some(rule) = rules::registered()
             .iter()
             .filter_map(|rule| rule.baseline_rule())
@@ -477,6 +518,7 @@ impl Baseline {
             rules: read,
             crate_names,
             layers,
+            identities,
         }))
     }
 
@@ -491,6 +533,7 @@ impl Baseline {
             .map(|check| format!("{}.{check}", Layers::NAME));
         tables
             .chain(layers)
+            .chain(self.identities.keys().map(|rule| (*rule).to_owned()))
             .chain(std::iter::once(CrateNames::NAME.to_owned()))
             .collect()
     }
@@ -507,7 +550,7 @@ impl Baseline {
         if name == CrateNames::NAME {
             return Some(self.crate_names.len());
         }
-        if let Some(table) = self.layers_table(name) {
+        if let Some(table) = self.identities(name).or_else(|| self.layers_table(name)) {
             return Some(table.len());
         }
         self.table(name).map(BTreeMap::len)
@@ -533,6 +576,13 @@ impl Baseline {
             self.crate_names = fresh.crate_names.clone();
             return true;
         }
+        if let Some(&rule) = IDENTITY_RULES.iter().find(|&&rule| rule == name) {
+            let Some(table) = fresh.identities.get(rule) else {
+                return false;
+            };
+            self.identities.insert(rule, table.clone());
+            return true;
+        }
         if let Some(check) = layers_check(name) {
             let Some(table) = fresh.layers.get(check) else {
                 return false;
@@ -545,6 +595,16 @@ impl Baseline {
         };
         self.insert_table(name.to_owned(), caps.clone());
         true
+    }
+
+    /// The identity table of `rule`, if this baseline has it.
+    pub fn identities(&self, rule: &str) -> Option<&EdgeTable> {
+        self.identities.get(rule)
+    }
+
+    /// The identity table of `rule`, created if missing.
+    pub(crate) fn identities_mut(&mut self, rule: &'static str) -> &mut EdgeTable {
+        self.identities.entry(rule).or_default()
     }
 
     /// The `[layers.<check>]` table `name` (`layers.<check>`) names, if this
@@ -566,6 +626,7 @@ impl Baseline {
             HEADER.to_owned(),
             toml::to_string(self)?,
             self.layers_text(),
+            self.identities_text(),
             format!("{CRATE_NAMES_COMMENT}{crate_names}"),
         ];
         let text = parts
@@ -582,6 +643,20 @@ impl Baseline {
 }
 
 impl Baseline {
+    /// The identity tables in generated form, after their comment; empty
+    /// without any.
+    fn identities_text(&self) -> String {
+        if self.identities.is_empty() {
+            return String::new();
+        }
+        let tables: Vec<String> = self
+            .identities
+            .iter()
+            .map(|(rule, table)| format!("[{rule}]\n{}", edges_text(table)))
+            .collect();
+        format!("{IDENTITY_COMMENT}{}", tables.join("\n"))
+    }
+
     /// The `[layers.<check>]` tables in generated form, after their comment;
     /// empty without any.
     fn layers_text(&self) -> String {
@@ -591,20 +666,38 @@ impl Baseline {
         let tables: Vec<String> = self
             .layers
             .iter()
-            .map(|(check, table)| {
-                let mut text = format!("[{}.{check}]\n", Layers::NAME);
-                for (from, to) in &table.edges {
-                    text.push_str(&format!("{} = [\n", toml_key(from)));
-                    for to in to {
-                        text.push_str(&format!("  {},\n", toml::Value::from(to.as_str())));
-                    }
-                    text.push_str("]\n");
-                }
-                text
-            })
+            .map(|(check, table)| format!("[{}.{check}]\n{}", Layers::NAME, edges_text(table)))
             .collect();
         format!("{LAYERS_COMMENT}{}", tables.join("\n"))
     }
+}
+
+/// A table's entries, one edge per line.
+fn edges_text(table: &EdgeTable) -> String {
+    let mut text = String::new();
+    for (from, to) in &table.edges {
+        text.push_str(&format!("{} = [\n", toml_key(from)));
+        for to in to {
+            text.push_str(&format!("  {},\n", toml::Value::from(to.as_str())));
+        }
+        text.push_str("]\n");
+    }
+    text
+}
+
+/// `entries` with the line of each edge in `text`.
+fn edge_table(text: &str, entries: BTreeMap<Spanned<String>, Vec<Spanned<String>>>) -> EdgeTable {
+    let mut table = EdgeTable::default();
+    for (from, to) in entries {
+        let from = from.into_inner();
+        for to in to {
+            let line = line_of(text, to.span().start);
+            let to = to.into_inner();
+            table.insert(&from, &to);
+            table.lines.insert((from.clone(), to), line);
+        }
+    }
+    table
 }
 
 /// `key` bare if TOML allows it, quoted otherwise.

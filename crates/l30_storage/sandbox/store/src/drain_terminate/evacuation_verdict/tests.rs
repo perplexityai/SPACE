@@ -1415,7 +1415,10 @@ async fn insert_unmapped_node(pool: &PgPool) -> TestResult<NodeId> {
 /// A snapshot of the row of `snapshot_type`, for `artifact` of
 /// `artifact_kind`, in `state`, taken `age_secs` ago, with one location at
 /// `uri`, orphaned or live.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a test helper takes one argument per column it sets"
+)]
 async fn snapshot_of(
     pool: &PgPool,
     id: SandboxId,

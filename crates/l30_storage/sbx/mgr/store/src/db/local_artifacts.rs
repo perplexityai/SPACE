@@ -679,7 +679,10 @@ pub(super) fn insert_local_artifact(
 /// artifact and moves the row into `stopped` in one transaction. Both stamps
 /// have to come from the same clock read: two reads can straddle a second, and
 /// then a pin minted with its stop reads as captured before it and is refused.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per column of the row it inserts"
+)]
 fn insert_local_artifact_at(
     conn: &Connection,
     sandbox_id: &str,

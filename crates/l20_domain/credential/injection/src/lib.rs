@@ -7,6 +7,10 @@ pub mod validation;
 /// `space.credential.manager.v1.ResolvedNetworkCredential`. Crates that compile
 /// protobufs importing it map the message here with `extern_path`.
 pub mod proto {
+    #![allow(
+        clippy::allow_attributes_without_reason,
+        reason = "tonic and prost emit bare allows"
+    )]
     tonic::include_proto!("space.credential.manager.v1");
 
     // Generated code omits `debug_redact` until every production compiler

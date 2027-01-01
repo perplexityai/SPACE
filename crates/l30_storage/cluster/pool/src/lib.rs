@@ -1,4 +1,10 @@
-#![cfg_attr(not(feature = "kubernetes"), allow(unused))]
+#![cfg_attr(
+    not(feature = "kubernetes"),
+    allow(
+        unused,
+        reason = "without `kubernetes` most of the crate's items have no caller"
+    )
+)]
 
 #[cfg(feature = "kubernetes")]
 mod configs;

@@ -8,7 +8,10 @@
 //! in what order.
 
 // Test double: a poisoned lock means a test already panicked.
-#![allow(clippy::unwrap_used)]
+#![allow(
+    clippy::unwrap_used,
+    reason = "a test double: a poisoned lock means a test already panicked"
+)]
 
 use std::collections::HashMap;
 use std::convert::Infallible;

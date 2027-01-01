@@ -1256,7 +1256,10 @@ impl super::lifecycle_controller::LifecycleController {
     }
 
     // The activation request plus the client the activation is for.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the activation request plus the client the activation is for"
+    )]
     pub async fn action(
         &self,
         db: &Db,

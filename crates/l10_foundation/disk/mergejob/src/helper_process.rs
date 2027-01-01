@@ -653,9 +653,10 @@ fn remove_temporary(request: &BuildRequest) {
 /// The blocks that a process without privilege may take.
 fn free_bytes(directory: &Path) -> io::Result<u64> {
     let found = statvfs(directory)?;
-    // The counts are `u64` on x86-64 Linux, and narrower on some targets, so
-    // the conversion that clippy calls useless here is needed there.
-    #[allow(clippy::useless_conversion)]
+    #[allow(
+        clippy::useless_conversion,
+        reason = "the statvfs counts are u64 on x86-64 Linux and narrower on some targets, which need the conversion"
+    )]
     Ok(u64::from(found.blocks_available()).saturating_mul(u64::from(found.fragment_size())))
 }
 

@@ -5,6 +5,10 @@ pub mod node_status_freshness;
 pub mod volume;
 
 pub mod proto {
+    #![allow(
+        clippy::allow_attributes_without_reason,
+        reason = "tonic and prost emit bare allows"
+    )]
     tonic::include_proto!("space.node.api.v1");
 
     pub const WORKER_FILE_DESCRIPTOR_SET: &[u8] =

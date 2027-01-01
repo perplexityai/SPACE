@@ -71,6 +71,8 @@ space_rust_test(
     crate_name = "pplx_space_disk_merge",
     crate_root = "src/lib.rs",
     edition = "2024",
+    # Tests of what a non-root user is refused cannot run as the image's root.
+    exec_properties = {"test.dockerUser": "buildbuddy"},
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     visibility = ["//visibility:public"],
     deps = [

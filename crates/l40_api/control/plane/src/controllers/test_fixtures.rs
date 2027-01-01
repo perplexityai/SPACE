@@ -96,7 +96,10 @@ pub(super) fn hex(c: char) -> String {
 ///
 /// `template_releases_type_check` admits only `fc`, so no Cloud Hypervisor
 /// release can be stored beside these; runtime is exercised on the request.
-#[cfg_attr(not(feature = "kubernetes"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "kubernetes"),
+    allow(dead_code, reason = "only `kubernetes` tests read the fields")
+)]
 pub(super) struct ResolverWorld {
     pub(super) bare: Uuid,
     pub(super) prefixed: Uuid,

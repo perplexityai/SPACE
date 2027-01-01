@@ -1,3 +1,4 @@
+use pplx_space_test_env::ran_as_another_user;
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll, Waker};
@@ -387,34 +388,6 @@ fn a_failure_that_cannot_be_stored_removes_the_word_of_an_open_check() {
     let held = File::open(&path).unwrap();
     fails_unstored(&path, &mark, held);
     end_run_mark_check(&path, 7, "made-up-boot", check, CheckProof::UpToProgramEnd).unwrap_err();
-}
-
-/// Root writes and removes whatever a mode says, and CI runs as root. As root
-/// this runs the calling test again as another user, checks that it passed and
-/// answers true: the caller then returns.
-pub(crate) fn ran_as_another_user() -> bool {
-    use std::os::unix::process::CommandExt as _;
-
-    // The owner of this entry is the effective user.
-    if fs::metadata("/proc/self").unwrap().uid() != 0 {
-        return false;
-    }
-    let thread = std::thread::current();
-    let name = thread.name().unwrap();
-    let mut command = std::process::Command::new("/proc/self/exe");
-    command.args(["--exact", name]).uid(65534).gid(65534);
-    // That user may be kept out of the temporary directory of root.
-    command.env("TMPDIR", "/tmp");
-    let (_, output) =
-        pplx_space_test_env::run_command(&mut command, Duration::from_secs(60)).unwrap();
-    let said = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && said.contains("test result: ok. 1 passed;"),
-        "{name} as another user: {}\n{said}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    true
 }
 
 #[test]

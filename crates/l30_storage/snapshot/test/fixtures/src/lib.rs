@@ -129,7 +129,10 @@ impl DbTime {
 
     fn fractional_secs_before_now(self) -> f64 {
         // An `f64` holds every microsecond count a test uses exactly.
-        #[allow(clippy::cast_precision_loss)]
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "an `f64` holds every microsecond count a test uses exactly"
+        )]
         let micros = self.micros_before_now() as f64;
         micros / 1_000_000.0
     }

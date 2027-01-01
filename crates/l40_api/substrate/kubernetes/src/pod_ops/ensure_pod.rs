@@ -705,7 +705,7 @@ impl KubernetesSubstrate {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "explicit pod materialization inputs"
+        reason = "the sandbox, its restore intent and source, the materialization ownership, the upgrade witness and the hook that marks materialization"
     )]
     async fn ensure_pod_inner<F: Fn()>(
         &self,
