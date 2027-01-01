@@ -315,6 +315,10 @@ fn cancellation_start_request() -> Request<StartRequest> {
 }
 
 fn cancellation_service() -> ExecutionService {
+    service_with_retention(OutputRetention::default())
+}
+
+fn service_with_retention(output_retention: OutputRetention) -> ExecutionService {
     let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
         .expect("current user lookup")
         .expect("process tests require a passwd entry for the current uid");
@@ -322,6 +326,7 @@ fn cancellation_service() -> ExecutionService {
         CancellationToken::new(),
         ExecutionServiceConfig {
             default_operation_user: GuestUserName::parse(user.name).expect("valid current user"),
+            output_retention,
             filesystem_execution: FilesystemExecutionMode::Direct,
             identity_policy: IdentityPolicy::Guest,
             ..ExecutionServiceConfig::default()
@@ -748,6 +753,37 @@ async fn process_journal_reports_lag_when_local_ring_evicts_output() {
     }
 }
 
+// Removes the offset the journal stamped, leaving the event as it was sent.
+fn take_offset(event: &mut ProcessEvent) -> Option<u64> {
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event;
+    match event.event.as_mut()? {
+        Event::Stdout(output) | Event::Stderr(output) => output.offset.take(),
+        _ => None,
+    }
+}
+
+// A reader that resumes after evicted output learns from the next event how
+// many bytes of that stream it missed, so offsets count dropped output too.
+#[tokio::test]
+async fn output_offsets_count_each_stream_and_the_output_the_journal_dropped() {
+    let journal = ProcessEventJournal::new(Arc::new(Semaphore::new(PROCESS_OUTPUT_SHARED_BYTES)));
+    let id = ProcessId::new();
+    let too_large = PROCESS_OUTPUT_RETENTION_BYTES + 1;
+    journal.append_output(process_stdout_event(&id, Some(1), vec![b'a'; 3]));
+    journal.append_output(process_stderr_event(&id, Some(1), vec![b'b'; 2]));
+    journal.append_output(process_stdout_event(&id, Some(1), vec![b'c'; too_large]));
+    journal.append_output(process_stderr_event(&id, Some(1), vec![b'd'; 5]));
+    journal.append_output(process_stdout_event(&id, Some(1), vec![b'e'; 1]));
+    // The oversized event emptied the journal: only what followed remains.
+    let retained = (3..5)
+        .map(|sequence| match journal.read(sequence) {
+            ProcessJournalRead::Event(mut event) => take_offset(&mut event),
+            _ => panic!("output {sequence} is retained"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(retained, [Some(2), Some(3 + too_large as u64)]);
+}
+
 #[tokio::test]
 async fn attached_output_backpressures_and_disconnect_releases_the_producer() {
     // Exercise both the per-process limit and exhaustion of the shared pool.
@@ -765,7 +801,9 @@ async fn attached_output_backpressures_and_disconnect_releases_the_producer() {
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
         assert!(matches!(journal.read(0), ProcessJournalRead::Event(_)));
-        assert_eq!(stream.next().await.unwrap().unwrap(), event);
+        let mut first = stream.next().await.unwrap().unwrap();
+        assert_eq!(take_offset(&mut first), Some(0));
+        assert_eq!(first, event);
         pending.await;
         assert_eq!(journal.tail_cursor(), tail + 1);
 
@@ -2379,6 +2417,68 @@ async fn a_completed_process_exit_stays_connectable_until_its_retention_ends() {
         .expect("the record is gone once its retention ends");
     assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
     shut_down(&service).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exit_record_replay_keeps_offline_output_but_not_the_environment() {
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event;
+    let service = service_with_retention(OutputRetention::ExitRecord);
+    let id = ProcessId::new();
+    let start = Process::start(
+        &service,
+        Request::new(StartRequest {
+            command: vec!["/bin/echo".into(), "offline".into()],
+            process_id: Some(id.as_str().to_owned()),
+            idempotency_key: Some("offline".into()),
+            env: [("NAME".into(), "value".into())].into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut stream = start.into_inner();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+    let registry = &service.inner.processes;
+    let record = registry.get_record(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !record.journal.is_completed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(record.listed_info().env["NAME"], "value");
+    record.journal.backdate_completion(Duration::from_secs(600));
+    registry.remove_expired();
+    assert!(record.listed_info().env.is_empty());
+    let mut replay = Process::connect_process(
+        &service,
+        Request::new(ConnectProcessRequest {
+            process_id: id.as_str().to_owned(),
+            output_cursor: Some(0),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    let mut bytes = Vec::new();
+    while let Some(event) = replay.next().await {
+        if let Some(Event::Stdout(output)) = event.unwrap().event {
+            bytes.extend(output.data);
+        }
+    }
+    assert_eq!(bytes, b"offline\n");
+    record.journal.backdate_completion(Duration::from_secs(301));
+    // A lookup can evict before the reaper wakes, while a reader still holds the journal.
+    assert!(registry.get_record(&id).is_none());
+    assert!(!registry.is_published(&id));
+    assert!(matches!(
+        record.journal.read(0),
+        ProcessJournalRead::Lagged { .. }
+    ));
 }
 
 // A finished process keeps its output only for its start's idempotency

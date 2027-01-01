@@ -50,6 +50,8 @@ service WorkerApi {
 
   rpc SpacedGetStatus(space.sandbox.manager.v1.SpacedGetStatusRequest) returns (space.sandbox.manager.v1.SpacedGetStatusResponse);
   rpc SpacedWaitReady(space.sandbox.manager.v1.SpacedWaitReadyRequest) returns (space.sandbox.manager.v1.SpacedWaitReadyResponse);
+  rpc SpacedDiscover(space.sandbox.manager.v1.SpacedDiscoverRequest) returns (space.spaced.operations.v1.DiscoverResponse);
+  rpc SpacedWalk(space.sandbox.manager.v1.SpacedWalkRequest) returns (stream space.spaced.operations.v1.WalkEvent);
   rpc SpacedStat(space.sandbox.manager.v1.SpacedStatRequest) returns (space.spaced.operations.v1.StatResponse);
   rpc SpacedList(space.sandbox.manager.v1.SpacedListRequest) returns (stream space.spaced.operations.v1.FileInfo);
   rpc SpacedRead(space.sandbox.manager.v1.SpacedReadRequest) returns (stream space.spaced.operations.v1.FileChunk);

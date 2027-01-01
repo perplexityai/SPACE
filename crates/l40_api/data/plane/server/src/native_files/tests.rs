@@ -153,6 +153,115 @@ fn public_entry(info: FileInfo) -> Value {
     serde_json::to_value(pplx_space_native_files::public_file_info(info)).unwrap()
 }
 
+// A resolved stat is forwarded as one and takes only a resolved answer: a
+// runtime that predates resolution describes the link, which must not read
+// as the target.
+#[tokio::test]
+async fn a_resolved_stat_takes_only_a_resolved_answer() {
+    if !test_process() {
+        return;
+    }
+    let harness = Harness::start().await;
+    let target = file_info("/workspace/real.txt", 5);
+    for resolved in [true, false] {
+        harness.worker.reply(Reply::Stat(Ok(StatResponse {
+            resolved,
+            info: Some(target.clone()),
+        })));
+        let (status, _, body) = read_body(
+            harness
+                .send(harness.post("stat", json!({"path": "/workspace/link", "resolve": true})))
+                .await,
+        )
+        .await;
+        let body = serde_json::from_slice::<Value>(&body).unwrap();
+        if resolved {
+            assert_eq!(status, StatusCode::OK);
+            let entry = public_entry(target.clone());
+            assert_eq!(body, json!({ "entry": entry, "resolved": true }));
+        } else {
+            assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+        }
+    }
+    for call in harness.worker.calls() {
+        match call.request {
+            WorkerRequest::Stat(request) => assert!(request.operation.unwrap().resolve),
+            other => panic!("expected a stat, got {other:?}"),
+        }
+    }
+}
+
+// A walk answers with its entries and the summary that completes it, within
+// the entries one answer may carry. A walk cut off before its summary is no
+// answer, and a runtime without the walk is a failed precondition.
+#[tokio::test]
+async fn a_walk_answers_only_when_it_completed() {
+    use pplx_space_sbx_mgr_client::operations::{WalkEvent, WalkSummary, walk_event::Event};
+
+    if !test_process() {
+        return;
+    }
+    let harness = Harness::start().await;
+    let entry = file_info("/workspace/src/main.rs", 5);
+    let event = |event| Ok(WalkEvent { event: Some(event) });
+    let summary = Event::Summary(WalkSummary {
+        truncated: true,
+        scanned: 7,
+        unreadable: 1,
+    });
+    let walk = || {
+        harness.post(
+            "walk",
+            json!({
+                "path": "/workspace",
+                "include_globs": ["**/*.rs"],
+                "exclude_globs": ["target"],
+                "types": ["file"],
+                "max_results": 50_000,
+            }),
+        )
+    };
+    for (events, expected) in [
+        (
+            Some(vec![event(Event::Entry(entry.clone())), event(summary)]),
+            StatusCode::OK,
+        ),
+        (
+            Some(vec![event(Event::Entry(entry.clone()))]),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (None, StatusCode::PRECONDITION_FAILED),
+    ] {
+        if let Some(events) = events {
+            harness.worker.reply(Reply::Walk(Ok(events)));
+        }
+        let (status, _, body) = read_body(harness.send(walk()).await).await;
+        let body = serde_json::from_slice::<Value>(&body).unwrap();
+        assert_eq!(status, expected, "{body}");
+        if status == StatusCode::OK {
+            assert_eq!(
+                body,
+                json!({
+                    "entries": [public_entry(entry.clone())],
+                    "truncated": true,
+                    "scanned": 7,
+                    "unreadable": 1,
+                })
+            );
+        }
+    }
+    let calls = harness.worker.calls();
+    let WorkerRequest::Walk(request) = &calls[0].request else {
+        panic!("expected a walk, got {:?}", calls[0].request);
+    };
+    let asked = request.operation.as_ref().unwrap();
+    assert_eq!(asked.root, "/workspace");
+    assert_eq!(asked.include_globs, ["**/*.rs"]);
+    assert_eq!(asked.exclude_globs, ["target"]);
+    assert_eq!(asked.types, [entry.file_type]);
+    assert_eq!(asked.max_results, Some(10_000));
+}
+
 #[tokio::test]
 async fn reads_answer_through_the_granted_route_in_the_apis_shapes() {
     if !test_process() {
@@ -162,6 +271,7 @@ async fn reads_answer_through_the_granted_route_in_the_apis_shapes() {
     let a = file_info("/workspace/a.txt", 5);
     let b = file_info("/workspace/b.txt", 7);
     harness.worker.reply(Reply::Stat(Ok(StatResponse {
+        resolved: false,
         info: Some(a.clone()),
     })));
     harness
@@ -376,6 +486,7 @@ async fn a_body_too_large_to_check_first_is_authorized_before_it_is_read() {
 
         // Authorized, it is read and answered.
         harness.worker.reply(Reply::Stat(Ok(StatResponse {
+            resolved: false,
             info: Some(file_info("/workspace/a.txt", 5)),
         })));
         let read = Arc::new(AtomicBool::new(false));
@@ -441,6 +552,7 @@ async fn a_small_body_that_stalls_is_authorized_from_its_headers_before_the_rest
     // Authorized, it is answered once the rest arrives, from all of it.
     let a = file_info("/workspace/a.txt", 5);
     harness.worker.reply(Reply::Stat(Ok(StatResponse {
+        resolved: false,
         info: Some(a.clone()),
     })));
     let (body, sender) = stalled_body(first, stat_body.len());
@@ -1022,7 +1134,12 @@ async fn each_failure_answers_as_the_api_answers_it() {
         Row {
             name: "stat answer without an entry",
             request: stat,
-            reply: Some(|| Reply::Stat(Ok(StatResponse { info: None }))),
+            reply: Some(|| {
+                Reply::Stat(Ok(StatResponse {
+                    info: None,
+                    resolved: false,
+                }))
+            }),
             expected: answered(500, "internal", "internal server error", true),
             allow: None,
         },
@@ -1229,6 +1346,7 @@ async fn a_draining_runtime_is_reached_again_through_a_fresh_preparation() {
     // A unary call reconnects once when the node-api drains.
     harness.worker.reply(Reply::Stat(Err(draining())));
     harness.worker.reply(Reply::Stat(Ok(StatResponse {
+        resolved: false,
         info: Some(file_info("/a", 1)),
     })));
     let response = harness.send(stat(&harness)).await;

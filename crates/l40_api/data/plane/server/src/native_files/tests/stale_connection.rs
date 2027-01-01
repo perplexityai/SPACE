@@ -24,6 +24,7 @@ async fn a_connection_whose_far_end_went_quiet_does_not_carry_the_next_call() {
     ));
     for _ in 0..2 {
         harness.worker.reply(Reply::Stat(Ok(StatResponse {
+            resolved: false,
             info: Some(file_info("/workspace/a.txt", 5)),
         })));
     }

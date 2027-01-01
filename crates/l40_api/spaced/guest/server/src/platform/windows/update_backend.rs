@@ -49,6 +49,7 @@ impl SpacedGuestService {
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             filesystem.stat_info(Request::new(StatRequest {
+                resolve: false,
                 path: r"C:\".into(),
                 user: None,
             })),

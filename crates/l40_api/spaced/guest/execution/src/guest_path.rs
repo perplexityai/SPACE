@@ -8,6 +8,23 @@ use tonic::Status;
 
 use crate::identity::GuestAccount;
 
+pub(crate) fn launch_directory(
+    requested: Option<&str>,
+    configured: Option<&Path>,
+    account: &GuestAccount,
+) -> Result<Option<GuestPath>, Status> {
+    let default = configured
+        .map(|path| {
+            path.to_str()
+                .ok_or_else(|| Status::internal("image working directory is not UTF-8"))
+        })
+        .transpose()?;
+    requested
+        .or(default)
+        .map(|path| normalize_for_account(path, account))
+        .transpose()
+}
+
 pub(crate) fn effective_user(
     requested_user: Option<String>,
     default_user: &GuestUserName,

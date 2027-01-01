@@ -240,6 +240,7 @@ fn proto_operation(operation: FileOperation) -> NativeFileOperation {
     match operation {
         FileOperation::Stat => NativeFileOperation::Stat,
         FileOperation::List => NativeFileOperation::List,
+        FileOperation::Walk => NativeFileOperation::Walk,
         FileOperation::Read => NativeFileOperation::Read,
         FileOperation::Write => NativeFileOperation::Write,
         FileOperation::WriteBatch => NativeFileOperation::WriteBatch,

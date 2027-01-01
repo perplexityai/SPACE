@@ -1756,6 +1756,7 @@ async fn spawn_revocation_fake(session_id: DataPlaneSessionId) -> RevocationFake
                 event(spaced_process_event::Event::Stdout(
                     pplx_space_sbx_mgr_client::proto::SpacedProcessOutput {
                         data: data.as_bytes().to_vec(),
+                        offset: None,
                     },
                 ))
             });
@@ -2773,6 +2774,7 @@ fn stdout(line: &str) -> FakeReply {
     FakeReply::Event(spaced_process_event::Event::Stdout(
         pplx_space_sbx_mgr_client::operations::ProcessOutput {
             data: line.as_bytes().to_vec(),
+            offset: None,
         },
     ))
 }

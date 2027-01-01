@@ -92,10 +92,19 @@ pub fn allowed_guest_operations(
             InteractiveProcessControl,
             GuestConfig,
             ProcessConfinement,
+            Discover,
+            FileDiscovery,
+            FileMode,
         ],
-        QualifiedGuestAgent::WindowsV1 => {
-            &[Process, Files, Flush, Resume, InteractiveProcessControl]
-        }
+        QualifiedGuestAgent::WindowsV1 => &[
+            Process,
+            Files,
+            Flush,
+            Resume,
+            InteractiveProcessControl,
+            Discover,
+            FileDiscovery,
+        ],
     }
 }
 

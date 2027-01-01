@@ -51,6 +51,7 @@ async fn a_call_on_an_activation_connection_that_went_quiet_is_a_prompt_503() {
     let proxy = FaultyProxy::start(api_addr, Fault::Quiet).await;
     let harness = harness_reaching(api, worker, proxy.addr, FAST_KEEP_ALIVE).await;
     harness.worker.reply(Reply::Stat(Ok(StatResponse {
+        resolved: false,
         info: Some(file_info("/workspace/a.txt", 5)),
     })));
     assert_eq!(harness.send(stat(&harness)).await.status(), StatusCode::OK);

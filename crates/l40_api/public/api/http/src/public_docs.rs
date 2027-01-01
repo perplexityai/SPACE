@@ -187,9 +187,11 @@ pub fn public_openapi_value() -> Value {
             "/sandboxes/{sandbox_id}/files:stat": {
                 "post": {
                     "summary": "Stat a guest file path",
+                    "description": "With `resolve` set, symbolic links are followed and the entry describes the target at its absolute path; a sandbox whose runtime cannot resolve paths returns 412 rather than the link's own entry.",
                     "responses": {
                         "200": { "description": "File metadata" },
-                        "404": { "description": "Sandbox or file not found" }
+                        "404": { "description": "Sandbox or file not found" },
+                        "412": { "description": "The sandbox's runtime cannot resolve paths" }
                     }
                 }
             },
@@ -199,6 +201,17 @@ pub fn public_openapi_value() -> Value {
                     "responses": {
                         "200": { "description": "File metadata list" },
                         "404": { "description": "Sandbox or path not found" }
+                    }
+                }
+            },
+            "/sandboxes/{sandbox_id}/files:walk": {
+                "post": {
+                    "summary": "Walk a guest directory tree within bounds",
+                    "description": "Lists the tree under `path` without following symbolic links. `include_globs` are globs relative to `path`: an entry of any kind is returned when one matches it, and without them every entry is returned. `exclude_globs` leave matching entries out and matching directories unentered, so an excluded tree costs nothing. `types` limits the answer to those kinds of entry (`file`, `directory`, `symlink`, `other`); directories are entered either way. `depth`, `max_results` and `max_scanned` bound the walk, and entries arrive in no particular order. The answer carries at most 10,000 entries and says whether a bound ended the walk early (`truncated`), how many entries it examined (`scanned`) and how many directories the user could not read (`unreadable`). A sandbox whose runtime has no walk returns 412.",
+                    "responses": {
+                        "200": { "description": "Matching file metadata and the walk's summary" },
+                        "404": { "description": "Sandbox or path not found" },
+                        "412": { "description": "The sandbox's runtime cannot walk directories" }
                     }
                 }
             },
@@ -473,6 +486,28 @@ fn operations_openapi_value(keep: impl Fn(NativeOperationStatus) -> bool) -> Val
 }
 
 fn insert_sandbox_extra_paths(paths: &mut Map<String, Value>) {
+    paths.insert(
+        "/sandboxes/{sandbox_id}/launch-context".to_string(),
+        json!({
+            "get": {
+                "summary": "Get what a command starts with in the sandbox",
+                "description": "Reports the guest's operating system and architecture and, for one guest user, the home directory, the directory a command without `cwd` starts in, the login shell and how long output stays readable after exit. Use it to choose a shell and build paths instead of running a probe command. It grants nothing and does not promise that the shell can run. The sandbox must be running.",
+                "parameters": [{
+                    "name": "user",
+                    "in": "query",
+                    "required": false,
+                    "description": "Guest user to describe. Defaults to the sandbox's configured user.",
+                    "schema": { "type": "string" }
+                }],
+                "responses": {
+                    "200": { "description": "Launch context" },
+                    "404": { "description": "Sandbox not found" },
+                    "409": { "description": "Sandbox is not running" },
+                    "412": { "description": "The sandbox's runtime predates this operation" }
+                }
+            }
+        }),
+    );
     paths.insert(
         "/sandboxes/{sandbox_id}/stats".to_string(),
         json!({
@@ -864,7 +899,7 @@ fn insert_file_mutation_paths(paths: &mut Map<String, Value>, idempotency_key_pa
             "post": {
                 "summary": "Write bounded bytes to a guest file path",
                 "description": format!(
-                    "`data_base64` carries at most 16 MiB of file content. The request body limit covers that payload's base64 and the other fields, plus room for encoders that escape `/` as `\\/` at up to twice the rate of uniformly distributed data. A payload near 16 MiB whose base64 is mostly `/` (long runs of 0xff bytes) can exceed the limit when escaped; send it without escaping `/`, or split it across writes with `append`. Creating a file, or overwriting a regular file that the writing user owns with no other hard links and no access ACL, replaces the destination with a temporary file where it can, which publishes the new content atomically: readers see the previous content (or no file) or the new, never a partial file. A destination that cannot be renamed over (such as a bind mount), a directory that refuses the temporary file, appends and other files are written in place, without that guarantee, and synced before the write is acknowledged. Acknowledgement does not guarantee that a created or overwritten file persists across a sandbox crash, a forced stop or a host failure, and a writeback error can surface after it. An ordinary stop attempts to flush the sandbox's root filesystem first, but proceeds if that attempt fails or times out. No persistence deadline is promised. With `parents` set, missing parent directories of `path` are created first, as `files:mkdir` creates them for the same `user`; without it a missing parent returns 404. The request body is limited to {} bytes, counting any JSON escaping. {}",
+                    "`data_base64` carries at most 16 MiB of file content. The request body limit covers that payload's base64 and the other fields, plus room for encoders that escape `/` as `\\/` at up to twice the rate of uniformly distributed data. A payload near 16 MiB whose base64 is mostly `/` (long runs of 0xff bytes) can exceed the limit when escaped; send it without escaping `/`, or split it across writes with `append`. Creating a file, or overwriting a regular file that the writing user owns with no other hard links and no access ACL, replaces the destination with a temporary file where it can, which publishes the new content atomically: readers see the previous content (or no file) or the new, never a partial file. A destination that cannot be renamed over (such as a bind mount), a directory that refuses the temporary file, appends and other files are written in place, without that guarantee, and synced before the write is acknowledged. Acknowledgement does not guarantee that a created or overwritten file persists across a sandbox crash, a forced stop or a host failure, and a writeback error can surface after it. An ordinary stop attempts to flush the sandbox's root filesystem first, but proceeds if that attempt fails or times out. No persistence deadline is promised. With `parents` set, missing parent directories of `path` are created first, as `files:mkdir` creates them for the same `user`; without it a missing parent returns 404. To publish the file with explicit permission bits, send `publish` in place of `data_base64`: an object holding exactly `data_base64` and `mode` (0 to 0777). A request carries one of the two; `publish` cannot be combined with `append`, and a `mode` outside `publish` is refused. A server that predates `publish` rejects the request, and a sandbox whose runtime cannot apply the mode returns 412 without writing. The request body is limited to {} bytes, counting any JSON escaping. {}",
                     pplx_space_public_api::limits::WRITE_FILE_BODY_LIMIT_BYTES,
                     file_key_replayed()
                 ),
@@ -874,7 +909,7 @@ fn insert_file_mutation_paths(paths: &mut Map<String, Value>, idempotency_key_pa
                     "400": { "description": "Invalid sandbox id, or invalid file write request" },
                     "404": { "description": "Sandbox or parent path not found" },
                     "409": { "description": "Idempotency conflict" },
-                    "412": { "description": "The sandbox's disk or quota is full; free space before retrying" },
+                    "412": { "description": "The sandbox's disk or quota is full (free space before retrying), or its runtime cannot apply `mode`" },
                     "413": { "description": "The request body exceeds the write limit" }
                 }
             }

@@ -8,6 +8,7 @@ use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use crate::models::Sandbox;
 use axum::http::StatusCode;
 use futures_core::Stream;
+use futures_util::FutureExt as _;
 use pplx_space_api_route::{
     ed25519::SpaceApiRouteEd25519Authority, ed25519::SpaceApiRouteEd25519Token,
     ed25519::insert_space_api_route_ed25519_token,
@@ -22,7 +23,7 @@ use pplx_space_sandbox_store as sandbox_store;
 use pplx_space_sbx_mgr_client::operations as spaced_ops;
 use pplx_space_sbx_mgr_client::proto::{
     SpacedConnectProcessRequest, SpacedCreateWatcherRequest, SpacedCreateWatcherResponse,
-    SpacedDisableFileChangesRequest, SpacedDisableFileChangesResponse,
+    SpacedDisableFileChangesRequest, SpacedDisableFileChangesResponse, SpacedDiscoverRequest,
     SpacedEnableFileChangesRequest, SpacedEnableFileChangesResponse, SpacedFileChunk,
     SpacedFileEvent, SpacedFileInfo, SpacedGetModifiedFilesRequest, SpacedGetModifiedFilesResponse,
     SpacedGetWatcherEventsRequest, SpacedGetWatcherEventsResponse, SpacedKillProcessRequest,
@@ -32,8 +33,8 @@ use pplx_space_sbx_mgr_client::proto::{
     SpacedRemoveResponse, SpacedRemoveWatcherRequest, SpacedRemoveWatcherResponse,
     SpacedRenameRequest, SpacedRenameResponse, SpacedSendSignalRequest, SpacedSendSignalResponse,
     SpacedStartProcessRequest, SpacedStatRequest, SpacedStatResponse, SpacedWaitReadyRequest,
-    SpacedWaitReadyResponse, SpacedWatchRequest, SpacedWriteBatchRequest, SpacedWriteBatchResponse,
-    SpacedWriteRequest, SpacedWriteResponse,
+    SpacedWaitReadyResponse, SpacedWalkRequest, SpacedWatchRequest, SpacedWriteBatchRequest,
+    SpacedWriteBatchResponse, SpacedWriteRequest, SpacedWriteResponse,
 };
 #[cfg(test)]
 use pplx_space_substrate::fetch_sandbox;
@@ -48,6 +49,7 @@ const PROCESS_STREAM_OPEN_TIMEOUT_EVENT: &str = "sandbox_runtime_process_stream_
 
 pub type SpacedFileInfoStream = tonic::Streaming<SpacedFileInfo>;
 pub type SpacedFileChunkStream = tonic::Streaming<SpacedFileChunk>;
+pub type SpacedWalkEventStream = tonic::Streaming<spaced_ops::WalkEvent>;
 pub type SpacedFileEventStream = tonic::Streaming<SpacedFileEvent>;
 pub type SpacedProcessEventStream = tonic::Streaming<SpacedProcessEvent>;
 
@@ -65,14 +67,18 @@ impl GuestAccess<'_> {
         metric_identity: SandboxApiMetricIdentity,
         activity: Option<ExecutionActivityKind>,
     ) -> Result<SpacedSandboxClient, ControllerError> {
-        // Boxed: every spaced call awaits this, so inlining the grant future
-        // nests its whole layout into each caller's and can push the
-        // compiler's layout queries past the default recursion limit.
+        // Boxed as a trait object: every spaced call awaits this, so inlining
+        // the grant future nests its whole type into each caller's and can
+        // push the compiler's layout and `Send` queries past the default
+        // recursion limit.
         let SpacedRuntimeGrant {
             client,
             sandbox,
             space_api_route_token,
-        } = Box::pin(self.spaced_runtime_grant(db, sandbox, metric_identity, activity)).await?;
+        } = self
+            .spaced_runtime_grant(db, sandbox, metric_identity, activity)
+            .boxed()
+            .await?;
         Ok(SpacedSandboxClient {
             client,
             substrate: self.lifecycle.substrate.clone(),
@@ -189,9 +195,9 @@ impl GuestAccess<'_> {
         db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
-        id: SandboxId,
         path: String,
         user: Option<GuestUserName>,
+        resolve: bool,
     ) -> Result<SpacedStatResponse, ControllerError> {
         let mut client = self
             .spaced_client(
@@ -203,10 +209,39 @@ impl GuestAccess<'_> {
             .await?;
         client
             .spaced_stat(pplx_space_native_files::stat_request(
-                id,
+                sandbox.id,
                 path,
                 user.as_ref(),
+                resolve,
             ))
+            .await
+    }
+
+    /// What a command starts with for `user`, or for the sandbox's default
+    /// user.
+    pub async fn spaced_discover(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        metric_identity: SandboxApiMetricIdentity,
+        id: SandboxId,
+        user: Option<GuestUserName>,
+    ) -> Result<spaced_ops::DiscoverResponse, ControllerError> {
+        let mut client = self
+            .spaced_client(
+                db,
+                sandbox,
+                metric_identity,
+                Some(ExecutionActivityKind::Access),
+            )
+            .await?;
+        client
+            .spaced_discover(SpacedDiscoverRequest {
+                sandbox_id: id.to_string(),
+                operation: Some(spaced_ops::DiscoverRequest {
+                    user: user.map(|user| user.as_str().to_string()),
+                }),
+            })
             .await
     }
 
@@ -234,6 +269,24 @@ impl GuestAccess<'_> {
                 options.user.as_ref(),
             ))
             .await
+    }
+
+    pub async fn spaced_walk(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        metric_identity: SandboxApiMetricIdentity,
+        request: SpacedWalkRequest,
+    ) -> Result<SpacedWalkEventStream, ControllerError> {
+        let mut client = self
+            .spaced_client(
+                db,
+                sandbox,
+                metric_identity,
+                Some(ExecutionActivityKind::Access),
+            )
+            .await?;
+        client.spaced_walk(request).await
     }
 
     pub async fn spaced_read(
@@ -1036,6 +1089,12 @@ impl SpacedSandboxClient {
         SpacedStatResponse,
         NodeApiOperationBudget::FilesystemMetadata
     );
+    spaced_client_call!(
+        spaced_discover,
+        SpacedDiscoverRequest,
+        spaced_ops::DiscoverResponse,
+        NodeApiOperationBudget::FilesystemMetadata
+    );
     async fn spaced_write_batch(
         &mut self,
         request: SpacedWriteBatchRequest,
@@ -1137,6 +1196,12 @@ impl SpacedSandboxClient {
         spaced_list,
         SpacedListRequest,
         SpacedFileInfoStream,
+        NodeApiOperationBudget::FilesystemMetadata
+    );
+    spaced_stream_open_call!(
+        spaced_walk,
+        SpacedWalkRequest,
+        SpacedWalkEventStream,
         NodeApiOperationBudget::FilesystemMetadata
     );
     spaced_stream_open_call!(

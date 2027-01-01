@@ -10,6 +10,7 @@ load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 # gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/net/policy/v1 //shim/proto/net/policy/v1:policy
 # gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/sandbox/manager/v1 //shim/proto/sandbox/manager/v1:manager
 # gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/spaced/operations/v1 //shim/proto/spaced/operations/v1:operations
+# gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/spaced/platform/v1 //shim/proto/spaced/platform/v1:platform
 # gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/spaced/update/v1 //shim/proto/spaced/update/v1:update
 # gazelle:exclude env_contract_generated.go
 

@@ -173,6 +173,23 @@ impl GuestPlatformObservation {
                 ));
             }
         };
+        Ok(Self {
+            platform: Self::filter_platform(wire, policy)?,
+            interactive_upgrade_version,
+        })
+    }
+
+    pub(super) fn filter_platform(
+        wire: pplx_space_spaced_guest_protocol::proto::platform::GuestPlatformDescriptor,
+        policy: QualifiedGuestAgent,
+    ) -> Result<pplx_space_spaced_guest_protocol::platform::GuestPlatform, Status> {
+        let expected = match policy {
+            QualifiedGuestAgent::LinuxV1 => GuestOs::Linux,
+            QualifiedGuestAgent::WindowsV1 => GuestOs::Windows,
+            QualifiedGuestAgent::Absent => {
+                return Err(Status::failed_precondition("no qualified guest agent"));
+            }
+        };
         // Bound the received descriptor before filtering disallowed claims.
         let mut wire =
             pplx_space_spaced_guest_protocol::platform::GuestPlatform::parse(wire, expected)?
@@ -189,12 +206,7 @@ impl GuestPlatformObservation {
                     pplx_space_spaced_protocol::allowed_guest_settings(policy).contains(&setting)
                 })
         });
-        Ok(Self {
-            platform: pplx_space_spaced_guest_protocol::platform::GuestPlatform::parse(
-                wire, expected,
-            )?,
-            interactive_upgrade_version,
-        })
+        pplx_space_spaced_guest_protocol::platform::GuestPlatform::parse(wire, expected)
     }
 
     pub(super) fn require(

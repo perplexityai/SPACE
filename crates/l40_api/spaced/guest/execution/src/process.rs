@@ -49,9 +49,7 @@ const PROCESS_RECORD_LIMIT: usize = 128;
 const EVICTED_PROCESS_ID_LIMIT: usize = 4_096;
 // How long a completed record, and so its exit, stays connectable: a client
 // that reattaches after the command ends still reads `process_exited`. Its
-// output is released `COMPLETED_PROCESS_OUTPUT_RETENTION` after the exit, so
-// finished processes do not hold the shared output budget. The record limit
-// above still bounds what is retained.
+// output normally goes first, unless the service retains it with the exit.
 const COMPLETED_PROCESS_RETENTION: Duration = Duration::from_secs(15 * 60);
 // How long a completed record keeps its output. A retried start replays it,
 // so this is at least the start's idempotency window. A reconnect that resumes
@@ -889,6 +887,7 @@ fn bound_start_admission_hold(
 pub(super) struct ProcessRegistry {
     records: Arc<DashMap<ProcessId, ProcessEntry>>,
     evicted_ids: Arc<std::sync::Mutex<EvictedProcessIds>>,
+    output_retention: OutputRetention,
     record_slots: Arc<Semaphore>,
     shared_output_slots: Arc<Semaphore>,
     /// Whether the retention reaper is running. It runs only while a
@@ -1187,6 +1186,36 @@ impl ProcessRecord {
         }
     }
 
+    /// End replay and decide eviction from the same clock sample. A reader
+    /// can outlive registry removal, so clear its journal before eviction.
+    fn reap(&self, retention: OutputRetention) -> bool {
+        let mut state = self
+            .journal
+            .state
+            .lock()
+            .expect("process output journal lock poisoned");
+        let Some(completed_at) = state.completed_at else {
+            return false;
+        };
+        let age = completed_at.elapsed();
+        if age <= COMPLETED_PROCESS_OUTPUT_RETENTION {
+            return false;
+        }
+        let first = !std::mem::replace(&mut state.start_replay_ended, true);
+        if (first && retention == OutputRetention::StartReplay) || age > COMPLETED_PROCESS_RETENTION
+        {
+            state.output.clear();
+            state.retained_bytes = 0;
+            state.guaranteed_bytes = 0;
+            state.first_sequence = state.next_sequence;
+        }
+        drop(state);
+        if first {
+            self.release_env();
+        }
+        age > COMPLETED_PROCESS_RETENTION
+    }
+
     fn release_env(&self) {
         std::mem::take(
             &mut *self
@@ -1200,11 +1229,20 @@ impl ProcessRecord {
 impl Default for ProcessRegistry {
     /// The budget of a guest of unknown size: the full 64 MiB.
     fn default() -> Self {
-        Self::new(ProcessOutputBudget::for_guest_memory(None))
+        Self::new(
+            ProcessOutputBudget::for_guest_memory(None),
+            OutputRetention::default(),
+        )
     }
 }
 
 impl ProcessRegistry {
+    pub(super) fn output_retention(&self) -> Duration {
+        match self.output_retention {
+            OutputRetention::StartReplay => COMPLETED_PROCESS_OUTPUT_RETENTION,
+            OutputRetention::ExitRecord => COMPLETED_PROCESS_RETENTION,
+        }
+    }
     pub(super) fn has_records(&self) -> bool {
         !self.records.is_empty()
             || self
@@ -1214,9 +1252,13 @@ impl ProcessRegistry {
                 .any(|at| at.elapsed() <= COMPLETED_PROCESS_RETENTION)
     }
 
-    pub(super) fn new(output_budget: ProcessOutputBudget) -> Self {
+    pub(super) fn new(
+        output_budget: ProcessOutputBudget,
+        output_retention: OutputRetention,
+    ) -> Self {
         Self {
-            records: Arc::new(DashMap::new()),
+            output_retention,
+            records: Arc::default(),
             evicted_ids: Arc::default(),
             record_slots: Arc::new(Semaphore::new(PROCESS_RECORD_LIMIT)),
             shared_output_slots: Arc::new(Semaphore::new(output_budget.shared)),
@@ -1722,47 +1764,14 @@ impl ProcessEventJournal {
             .is_some()
     }
 
-    fn is_expired(&self) -> bool {
-        self.state
-            .lock()
-            .expect("process output journal lock poisoned")
-            .completed_at
-            .is_some_and(|completed_at| completed_at.elapsed() > COMPLETED_PROCESS_RETENTION)
-    }
-
-    /// Drops the retained output of a process that completed more than
-    /// `COMPLETED_PROCESS_OUTPUT_RETENTION` ago, keeping its exit, and says
-    /// whether this call released it. A reconnect without a cursor needs just
-    /// the start and the exit; one that resumes from a cursor reads the lagged
-    /// error from then on.
-    fn release_output_if_due(&self) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .expect("process output journal lock poisoned");
-        if state.output_released
-            || !state.completed_at.is_some_and(|completed_at| {
-                completed_at.elapsed() > COMPLETED_PROCESS_OUTPUT_RETENTION
-            })
-        {
-            return false;
-        }
-        state.output.clear();
-        state.retained_bytes = 0;
-        state.guaranteed_bytes = 0;
-        state.first_sequence = state.next_sequence;
-        state.output_released = true;
-        true
-    }
-
-    /// When the reaper next has work for this record: releasing its output,
+    /// When the reaper next has work for this record: ending start replay,
     /// then ending its retention (just after each, as both are strictly past).
     fn next_deadline(&self) -> Option<tokio::time::Instant> {
         let state = self
             .state
             .lock()
             .expect("process output journal lock poisoned");
-        let retained_for = if state.output_released {
+        let retained_for = if state.start_replay_ended {
             COMPLETED_PROCESS_RETENTION
         } else {
             COMPLETED_PROCESS_OUTPUT_RETENTION
@@ -1868,7 +1877,7 @@ impl ProcessEventJournal {
         assert!(self.try_append_output(event).is_none());
     }
 
-    fn try_append_output(&self, event: ProcessEvent) -> Option<ProcessEvent> {
+    fn try_append_output(&self, mut event: ProcessEvent) -> Option<ProcessEvent> {
         let output_bytes = match event.event.as_ref() {
             Some(
                 pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event::Stdout(
@@ -1895,7 +1904,7 @@ impl ProcessEventJournal {
                 state.output.clear();
                 state.retained_bytes = 0;
                 state.guaranteed_bytes = 0;
-                state.next_sequence += 1;
+                state.consume(&mut event);
                 state.first_sequence = state.next_sequence;
             }
             self.changed
@@ -1949,7 +1958,7 @@ impl ProcessEventJournal {
                 state.guaranteed_bytes += guaranteed_bytes;
                 break Some((guaranteed_bytes, shared_output_slot));
             };
-            state.next_sequence += 1;
+            state.consume(&mut event);
             let Some((guaranteed_bytes, shared_output_slot)) = shared_output_slot else {
                 drop(state);
                 self.changed
@@ -2034,7 +2043,25 @@ struct ProcessJournalState {
     // Tokio's clock, which is the reaper's, so tests can drive it.
     completed_at: Option<tokio::time::Instant>,
     ended_at: Option<SystemTime>,
-    output_released: bool,
+    start_replay_ended: bool,
+    // Bytes of stdout and of stderr the process has produced, kept or not.
+    produced: [u64; 2],
+}
+
+impl ProcessJournalState {
+    /// Numbers an output event the journal takes, whether it keeps or drops
+    /// it, so that offsets count what the process produced.
+    fn consume(&mut self, event: &mut ProcessEvent) {
+        use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event;
+        let (output, produced) = match event.event.as_mut() {
+            Some(Event::Stdout(output)) => (output, &mut self.produced[0]),
+            Some(Event::Stderr(output)) => (output, &mut self.produced[1]),
+            _ => unreachable!("process journal only retains output events"),
+        };
+        output.offset = Some(*produced);
+        *produced += output.data.len() as u64;
+        self.next_sequence += 1;
+    }
 }
 
 struct SequencedProcessEvent {
@@ -2233,7 +2260,7 @@ impl ProcessRegistry {
             .records
             .get(process_id)
             .and_then(|entry| entry.record().cloned())?;
-        if record.journal.is_expired() {
+        if record.reap(self.output_retention) {
             self.remove_instance(process_id, &record.instance);
             return None;
         }
@@ -2321,10 +2348,7 @@ impl ProcessRegistry {
             let Some(record) = entry.record() else {
                 return true;
             };
-            if record.journal.release_output_if_due() {
-                record.release_env();
-            }
-            !record.journal.is_expired()
+            !record.reap(self.output_retention)
         });
     }
 
@@ -2359,7 +2383,7 @@ impl ProcessRegistry {
                 if record.dispatch_id.as_ref().map(|id| id.as_slice()) != dispatch_id {
                     return None;
                 }
-                if record.journal.is_expired() {
+                if record.reap(self.output_retention) {
                     expired.push((entry.key().clone(), Arc::clone(&record.instance)));
                     return None;
                 }
@@ -2535,7 +2559,10 @@ fn process_stdout_event(process_id: &ProcessId, pid: Option<u32>, data: Vec<u8>)
         pid,
         event: Some(
             pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event::Stdout(
-                pplx_space_spaced_guest_protocol::proto::bridge_guest::ProcessOutput { data },
+                pplx_space_spaced_guest_protocol::proto::bridge_guest::ProcessOutput {
+                    data,
+                    offset: None,
+                },
             ),
         ),
     }
@@ -2547,7 +2574,10 @@ fn process_stderr_event(process_id: &ProcessId, pid: Option<u32>, data: Vec<u8>)
         pid,
         event: Some(
             pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event::Stderr(
-                pplx_space_spaced_guest_protocol::proto::bridge_guest::ProcessOutput { data },
+                pplx_space_spaced_guest_protocol::proto::bridge_guest::ProcessOutput {
+                    data,
+                    offset: None,
+                },
             ),
         ),
     }
@@ -3003,21 +3033,11 @@ impl Process for ExecutionService {
         let listed_command = process_command.argv().to_vec();
         let env = parse_env(requested_env);
         let listed_env = proto_env(&env);
-        let default_cwd = self
-            .inner
-            .default_working_dir
-            .as_deref()
-            .map(|path| {
-                path.to_str()
-                    .ok_or_else(|| Status::internal("image working directory is not UTF-8"))
-            })
-            .transpose()?;
-        // A command's explicit cwd wins over the image's WORKDIR.
-        let cwd = requested_cwd
-            .as_deref()
-            .or(default_cwd)
-            .map(|cwd| guest_path::normalize_for_account(cwd, &account))
-            .transpose()?;
+        let cwd = guest_path::launch_directory(
+            requested_cwd.as_deref(),
+            self.inner.default_working_dir.as_deref(),
+            &account,
+        )?;
         let listed_cwd = cwd.as_ref().map(|cwd| cwd.expose().to_string());
         let timeout = withdrawal
             .or(validate_optional_timeout(request.timeout)?.map(ProcessTimeout::Relative));

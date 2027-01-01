@@ -62,6 +62,26 @@ impl Filesystem {
         });
         !records.is_empty()
     }
+    pub(super) async fn discover(&self, user: Option<String>) -> Result<DiscoverResponse, Status> {
+        self.identity.check_user(user.as_deref())?;
+        self.work(move |identity| {
+            let home = identity
+                .home
+                .to_str()
+                .ok_or_else(|| Status::internal("guest path is not UTF-8"))?;
+            Ok(DiscoverResponse {
+                // Unknown: an exited process is forgotten when a later start
+                // or update check prunes, not when its retention ends.
+                output_retention: None,
+                architecture: std::env::consts::ARCH.to_owned(),
+                home_directory: home.to_owned(),
+                default_working_directory: home.to_owned(),
+                login_shell: None,
+                platform: None,
+            })
+        })
+        .await
+    }
     fn path(&self, path: &str, user: Option<&str>) -> Result<LocalPath, Status> {
         self.identity.check_user(user)?;
         LocalPath::parse(path, &self.identity.home)
@@ -73,6 +93,12 @@ impl Filesystem {
         let admission = self.admission.admit()?;
         self.work_admitted(admission, work).await
     }
+    fn slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit, Status> {
+        self.slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("Windows filesystem busy"))
+    }
     // An accepted stream keeps its admission while moving into a worker. A
     // concurrent idle probe may close the gate, but cannot revoke this work.
     async fn work_admitted<T: Send + 'static>(
@@ -80,11 +106,7 @@ impl Filesystem {
         admission: tokio_util::task::task_tracker::TaskTrackerToken,
         work: impl FnOnce(&Identity) -> Result<T, Status> + Send + 'static,
     ) -> Result<T, Status> {
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("Windows filesystem busy"))?;
+        let permit = self.slot()?;
         let identity = self.identity.clone();
         self.tasks
             .spawn_blocking(move || {
@@ -266,6 +288,61 @@ fn info_from_metadata(
         }),
     })
 }
+fn describe_entry(path: &Path, metadata: &std::fs::Metadata) -> Result<FileInfo, Status> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    info_from_metadata(path, name, metadata.clone()).map_err(io_status)
+}
+
+struct Entries {
+    events: tokio::sync::mpsc::Sender<Result<WalkEvent, Status>>,
+    shutdown: tokio_util::sync::CancellationToken,
+}
+impl Entries {
+    /// Waits for the reader, but not past shutdown.
+    fn send(&self, event: Result<WalkEvent, Status>) -> Result<(), Status> {
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => Err(Status::unavailable("file walk cancelled")),
+                sent = self.events.send(event) => {
+                    sent.map_err(|_| Status::cancelled("file walk reader is gone"))
+                }
+            }
+        })
+    }
+}
+impl pplx_space_spaced_guest_file_discovery::Visitor for Entries {
+    fn describe(&self, path: &Path, metadata: &std::fs::Metadata) -> Result<FileInfo, Status> {
+        describe_entry(path, metadata)
+    }
+    fn io_status(&self, error: io::Error) -> Status {
+        io_status(error)
+    }
+    fn cancelled(&self) -> bool {
+        self.shutdown.is_cancelled() || self.events.is_closed()
+    }
+    fn deliver(&mut self, entry: FileInfo) -> Result<(), Status> {
+        self.send(Ok(WalkEvent {
+            event: Some(walk_event::Event::Entry(entry)),
+        }))
+    }
+}
+/// Windows resolves to a `\\?\` path, which requests do not accept.
+fn local_path(path: &Path) -> io::Result<String> {
+    path.to_str()
+        .and_then(|path| path.strip_prefix(r"\\?\"))
+        .filter(|path| !path.starts_with(r"UNC\"))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path does not resolve to a local drive",
+            )
+        })
+}
 fn write_file(path: &Path, data: &[u8], append: bool) -> io::Result<()> {
     if append {
         let mut f = std::fs::OpenOptions::new()
@@ -324,10 +401,36 @@ impl filesystem_server::Filesystem for Filesystem {
     async fn stat_info(&self, r: Request<StatRequest>) -> Result<Response<StatResponse>, Status> {
         let r = r.into_inner();
         let p = self.path(&r.path, r.user.as_deref())?;
+        if r.resolve {
+            return self
+                .work(move |identity| {
+                    identity
+                        .run(|| {
+                            use pplx_space_spaced_guest_file_discovery::canonicalize;
+                            let Some((path, metadata)) = canonicalize(p.as_path())? else {
+                                return Ok(None);
+                            };
+                            let name = path.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+                            let mut info = info_from_metadata(&path, name, metadata)?;
+                            info.path = local_path(&path)?;
+                            Ok(Some(StatResponse {
+                                info: Some(info),
+                                resolved: true,
+                            }))
+                        })
+                        .map_err(io_status)?
+                        .ok_or_else(|| Status::aborted("path changed during resolution"))
+                })
+                .await
+                .map(Response::new);
+        }
         let info = self
             .work(move |i| i.run(|| info(p.as_path(), None)).map_err(io_status))
             .await?;
-        Ok(Response::new(StatResponse { info: Some(info) }))
+        Ok(Response::new(StatResponse {
+            info: Some(info),
+            resolved: false,
+        }))
     }
     async fn list_info(
         &self,
@@ -454,8 +557,12 @@ impl filesystem_server::Filesystem for Filesystem {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("write open missing"))?;
-        let Some(write_request::Message::Open(open)) = first.message else {
-            return Err(Status::invalid_argument("first write message must open"));
+        let open = match first.message {
+            Some(write_request::Message::Open(open)) => open,
+            Some(write_request::Message::OpenWithMode(_)) => {
+                return Err(super::unsupported("Windows files have no POSIX mode"));
+            }
+            _ => return Err(Status::invalid_argument("first write message must open")),
         };
         let p = self.path(&open.path, open.user.as_deref())?;
         if open.append && open.idempotency_key.is_none() {
@@ -585,6 +692,48 @@ impl filesystem_server::Filesystem for Filesystem {
         )
         .await?;
         Ok(Response::new(RenameResponse {}))
+    }
+    type WalkStream = Stream<WalkEvent>;
+    async fn walk(&self, r: Request<WalkRequest>) -> Result<Response<Self::WalkStream>, Status> {
+        let admission = self.admission.admit()?;
+        let r = r.into_inner();
+        let root = self.path(&r.root, r.user.as_deref())?;
+        let walk = pplx_space_spaced_guest_file_discovery::Walk::new(&r)?;
+        let permit = self.slot()?;
+        let identity = self.identity.clone();
+        let (events, receiver) = tokio::sync::mpsc::channel(32);
+        let mut entries = Entries {
+            events,
+            shutdown: self.admission.shutdown(),
+        };
+        // The stream starts before the walk ends, so a long walk is not held
+        // to the host's deadline for the call. The worker keeps the slot until
+        // it stops, and the admission is held until the response closes too.
+        let worker_admission = admission.clone();
+        let terminal = self.tasks.spawn_blocking(move || {
+            let _permit = permit;
+            let _admission = worker_admission;
+            identity
+                .run(|| Ok(walk.run(root.as_path(), &mut entries)))
+                .map_err(io_status)
+                .and_then(|summary| summary)
+                .map(|summary| WalkEvent {
+                    event: Some(walk_event::Event::Summary(summary)),
+                })
+        });
+        // The final result is not subject to entry backpressure or cancellation.
+        use futures_util::StreamExt;
+        let stream = tokio_stream::wrappers::ReceiverStream::new(receiver).chain(
+            futures_util::stream::once(async move {
+                terminal
+                    .await
+                    .map_err(|_| Status::internal("file walk worker failed"))?
+            }),
+        );
+        Ok(Response::new(super::execution::retain_stream(
+            Box::pin(stream),
+            admission,
+        )))
     }
     async fn normalize_watch_root(
         &self,

@@ -20,6 +20,7 @@ async fn bridge_guest_stat_returns_file_metadata() {
 
     let stat = client
         .stat_info(StatRequest {
+            resolve: false,
             path: file_path.display().to_string(),
             user: None,
         })
@@ -41,6 +42,7 @@ async fn bridge_guest_stat_returns_file_metadata() {
     #[allow(deprecated)]
     let legacy = client
         .stat(StatRequest {
+            resolve: false,
             path: file_path.display().to_string(),
             user: None,
         })
@@ -102,6 +104,7 @@ async fn bridge_guest_stat_resolves_relative_path_under_user_home() {
 
     let stat = client
         .stat_info(StatRequest {
+            resolve: false,
             path: format!("{relative_dir}/sample.txt"),
             user: Some(current.name),
         })
@@ -125,6 +128,7 @@ async fn bridge_guest_stat_maps_missing_path_to_not_found() {
 
     let error = client
         .stat_info(StatRequest {
+            resolve: false,
             path: temp_dir.path().join("missing").display().to_string(),
             user: None,
         })
@@ -859,6 +863,7 @@ async fn bridge_guest_reports_hard_link_count() {
 
     let stat = client
         .stat_info(StatRequest {
+            resolve: false,
             path: linked.display().to_string(),
             user: None,
         })

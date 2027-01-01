@@ -97,6 +97,7 @@ async fn start_resetting_runtime() -> (SocketAddr, Arc<AtomicU64>) {
 
 fn stat_ok(harness: &Harness) {
     harness.worker.reply(Reply::Stat(Ok(StatResponse {
+        resolved: false,
         info: Some(file_info("/workspace/a.txt", 5)),
     })));
 }

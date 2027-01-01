@@ -26,19 +26,19 @@ pub use failure::{
 pub use handoff::{RESTART_HANDOFF_RESEND_POLICY, resend_while_sandbox_manager_hands_over};
 pub use operation::FileOperation;
 pub use parents::{deepest_parent_directories, write_creating_parents, write_parent_directory};
-pub use read::start_read;
+pub use read::{metadata_response, start_read};
 pub use request::{
     FileRequestError, admit_list_entry, decode_write_batch_entries, decode_write_chunks,
     decode_write_payload, list_depth, parse_guest_path, parse_guest_user,
     validate_modified_filters, validate_read_length, validate_tracking_enabled,
-    validate_write_batch_shape,
+    validate_write_batch_shape, write_content,
 };
 pub use worker::{
-    disable_file_changes_request, enable_file_changes_request, list_request,
+    WalkAnswer, disable_file_changes_request, enable_file_changes_request, list_request,
     modified_files_request, modified_files_response, public_file_event_kind, public_file_info,
     public_file_type, read_request, remove_request, rename_request, shared_spaced_write_requests,
-    spaced_mkdir_request, spaced_write_requests, stat_request, timestamp_to_rfc3339,
-    write_batch_request,
+    spaced_mkdir_request, spaced_write_requests, stat_entry, stat_request, timestamp_to_rfc3339,
+    walk_request, walk_unsupported, write_batch_request,
 };
 
 use pplx_space_guest_process::{GuestUserName, IdempotencyKey, IdempotencyKeyParseError};
@@ -82,6 +82,7 @@ pub fn write_fingerprint(
     append: bool,
     parents: bool,
     user: Option<&GuestUserName>,
+    mode: Option<u32>,
     chunks: &[Vec<u8>],
 ) -> Result<RequestFingerprint, FingerprintError> {
     let mut fingerprint = RequestDigest::default();
@@ -91,6 +92,11 @@ pub fn write_fingerprint(
         .flag(parents)
         .user(user)
         .chunks(chunks);
+    // Read only when set, so a write without it keeps the fingerprint it had
+    // before the field existed.
+    if let Some(mode) = mode {
+        fingerprint.count(mode as usize);
+    }
     fingerprint.finish()
 }
 

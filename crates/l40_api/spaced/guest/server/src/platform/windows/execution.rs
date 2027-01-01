@@ -47,6 +47,9 @@ impl Admission {
             environment: Mutex::new(HashMap::new()),
         }))
     }
+    pub(super) fn shutdown(&self) -> CancellationToken {
+        self.0.shutdown.clone()
+    }
     pub(super) fn admit(&self) -> Result<TaskTrackerToken, Status> {
         let owner = self
             .0

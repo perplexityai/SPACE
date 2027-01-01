@@ -864,11 +864,13 @@ async fn read_guarded(
             frames.push(if stdout {
                 Frame::Stdout {
                     seq: cursor,
+                    offset: output.offset,
                     data_base64,
                 }
             } else {
                 Frame::Stderr {
                     seq: cursor,
+                    offset: output.offset,
                     data_base64,
                 }
             });

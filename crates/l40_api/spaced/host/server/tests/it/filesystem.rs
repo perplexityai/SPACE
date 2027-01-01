@@ -1,5 +1,6 @@
 use crate::fixture::HostFixture;
 use crate::mock_bridge_guest::start_mock_bridge_guest;
+use crate::mock_bridge_guest::{MockBridgeGuest, start_mock_bridge_guest_with_service};
 use crate::time::timestamp_from_millis;
 use std::time::Duration;
 
@@ -152,6 +153,67 @@ impl Guest {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn discovery_and_file_publication_reach_the_guest() {
+    use pplx_space_spaced_host_client::proto::{WalkRequest, walk_event};
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("guest.sock");
+    let guest = Guest::start(directory.path(), &socket).await;
+    let host = HostFixture::start(Some(socket)).await;
+    let client = host.client().await;
+    client.wait_ready(Duration::from_secs(5)).await.unwrap();
+    let facts = client.discover(None).await.unwrap();
+    assert_eq!(facts.output_retention.unwrap().seconds, 60);
+    let root = directory.path().join("work");
+    let path = root.join("upload");
+    std::fs::create_dir(&root).unwrap();
+    client
+        .write_stream_with_idempotency(
+            path.display().to_string(),
+            false,
+            Some("upload".into()),
+            None,
+            Some(0o600),
+            futures_util::stream::iter([Ok(b"file".to_vec())]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    // Resolution follows the link and answers at the target's own path.
+    std::os::unix::fs::symlink(&path, directory.path().join("link")).unwrap();
+    let resolved = client
+        .stat_resolved_as_user(directory.path().join("link").display().to_string(), None)
+        .await
+        .unwrap()
+        .info
+        .unwrap();
+    assert_eq!(
+        (resolved.path.as_str(), resolved.name.as_deref()),
+        (
+            path.canonicalize().unwrap().to_str().unwrap(),
+            Some("upload")
+        )
+    );
+    let mut walk = client
+        .walk_stream(WalkRequest {
+            root: root.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(walk.message().await.unwrap().unwrap().event,Some(walk_event::Event::Entry(entry)) if entry.path==resolved.path)
+    );
+    assert!(
+        matches!(walk.message().await.unwrap().unwrap().event,Some(walk_event::Event::Summary(summary)) if summary.scanned==1 && !summary.truncated)
+    );
+    assert!(walk.message().await.unwrap().is_none());
+    host.stop().await;
+    guest.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn interrupted_upload_through_host_and_guest_is_not_successful_eof() {
     use pplx_space_spaced_host_client::proto::{
         WriteOpen, WriteRequest, filesystem_client::FilesystemClient, write_request::Message,
@@ -172,7 +234,7 @@ async fn interrupted_upload_through_host_and_guest_is_not_successful_eof() {
                 path: path.display().to_string(),
                 append: true,
                 idempotency_key: Some(format!("host-upload-{invalid_input}")),
-                user: None,
+                ..Default::default()
             })),
         };
         let data = WriteRequest {
@@ -216,6 +278,7 @@ async fn interrupted_upload_through_host_and_guest_is_not_successful_eof() {
             let probe = tokio::time::timeout(
                 Duration::from_secs(2),
                 client.stat(pplx_space_spaced_host_client::proto::StatRequest {
+                    resolve: false,
                     path: path.display().to_string(),
                     user: None,
                 }),
@@ -250,7 +313,7 @@ async fn interrupted_upload_through_host_and_guest_is_not_successful_eof() {
                     path: completed.display().to_string(),
                     append: true,
                     idempotency_key: Some("normal-eof".into()),
-                    user: None,
+                    ..Default::default()
                 })),
             },
             WriteRequest {
@@ -311,6 +374,7 @@ async fn failed_input_mid_stream_commits_nothing_in_the_guest() {
             client.write_stream_with_idempotency(
                 target.display().to_string(),
                 false,
+                None,
                 None,
                 None,
                 data,
@@ -571,5 +635,152 @@ async fn windows_policy_dispatches_files_and_only_advertised_flush() {
         );
         fixture.stop().await;
         guest.abort();
+    }
+}
+
+// The guest is untrusted: the host relays a well-formed walk and ends one that
+// is not, instead of passing on whatever the guest sends.
+#[tokio::test]
+async fn a_walk_is_relayed_within_the_hosts_bounds() {
+    use futures_util::StreamExt;
+    use pplx_space_spaced_guest_protocol::proto::operations::{
+        FileInfo, FileType, WalkEvent, WalkRequest, WalkSummary, walk_event::Event,
+    };
+    let entry = || WalkEvent {
+        event: Some(Event::Entry(FileInfo {
+            path: "/tmp/entry".into(),
+            file_type: FileType::File.into(),
+            ..Default::default()
+        })),
+    };
+    let summary = || WalkEvent {
+        event: Some(Event::Summary(WalkSummary {
+            scanned: 1,
+            ..Default::default()
+        })),
+    };
+    let too_many = std::iter::repeat_with(entry).take(10_001).collect();
+    for (name, max_results, events, relayed, failure) in [
+        ("complete", Some(1), vec![entry(), summary()], 2, None),
+        (
+            "undercount",
+            None,
+            vec![
+                entry(),
+                WalkEvent {
+                    event: Some(Event::Summary(WalkSummary::default())),
+                },
+            ],
+            1,
+            Some(tonic::Code::DataLoss),
+        ),
+        (
+            "without its summary",
+            None,
+            vec![entry()],
+            1,
+            Some(tonic::Code::DataLoss),
+        ),
+        (
+            "past its summary",
+            None,
+            vec![summary(), entry()],
+            1,
+            Some(tonic::Code::DataLoss),
+        ),
+        (
+            "empty event",
+            None,
+            vec![WalkEvent { event: None }],
+            0,
+            Some(tonic::Code::DataLoss),
+        ),
+        (
+            "more than requested",
+            Some(1),
+            vec![entry(), entry()],
+            1,
+            Some(tonic::Code::ResourceExhausted),
+        ),
+        (
+            "too many entries",
+            None,
+            too_many,
+            10_000,
+            Some(tonic::Code::ResourceExhausted),
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("bridge.sock");
+        let platform = pplx_space_spaced_guest_protocol::platform::GuestPlatform::linux().wire();
+        let task = start_mock_bridge_guest_with_service(
+            socket.clone(),
+            MockBridgeGuest {
+                platform: Some(platform),
+                walk_events: events.clone(),
+                ..MockBridgeGuest::default()
+            },
+        )
+        .await;
+        let fixture = HostFixture::start(Some(socket)).await;
+        let client = fixture.client().await;
+        let answered = client
+            .walk_stream(WalkRequest {
+                root: "/tmp".into(),
+                max_results,
+                ..Default::default()
+            })
+            .await
+            .expect(name)
+            .collect::<Vec<_>>()
+            .await;
+        let relayed_events: Vec<_> = answered
+            .iter()
+            .filter_map(|event| event.as_ref().ok())
+            .collect();
+        assert_eq!(relayed_events.len(), relayed, "{name}");
+        assert!(
+            relayed_events.into_iter().eq(&events[..relayed]),
+            "{name}: relayed unchanged and in order"
+        );
+        assert_eq!(
+            answered
+                .iter()
+                .find_map(|event| event.as_ref().err())
+                .map(tonic::Status::code),
+            failure,
+            "{name}"
+        );
+        fixture.stop().await;
+        task.abort();
+    }
+}
+
+// A resolved stat never returns the link's own answer. A guest without the
+// capability and a responder that ignores `resolve` (the mock, as a host
+// that predates the field does) both end in the capability refusal.
+#[tokio::test]
+async fn a_resolved_stat_is_refused_unless_the_route_resolved_it() {
+    let linux = pplx_space_spaced_guest_protocol::platform::GuestPlatform::linux().wire();
+    for platform in [None, Some(linux)] {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("bridge.sock");
+        let guest = MockBridgeGuest {
+            platform,
+            ..MockBridgeGuest::default()
+        };
+        let task = start_mock_bridge_guest_with_service(socket.clone(), guest).await;
+        let fixture = HostFixture::start(Some(socket)).await;
+        let client = fixture.client().await;
+        let error = client
+            .stat_resolved_as_user("/tmp".into(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error).is_some(),
+            "{error:?}"
+        );
+        fixture.stop().await;
+        task.abort();
     }
 }

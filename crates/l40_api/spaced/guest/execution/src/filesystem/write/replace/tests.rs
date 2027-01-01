@@ -1,6 +1,61 @@
 use super::*;
 use std::io::Write;
 
+#[tokio::test]
+async fn explicit_mode_refuses_a_replaced_upload_name() {
+    use std::os::unix::fs::MetadataExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("target");
+    std::fs::write(&path, b"previous").unwrap();
+    let uid = path.metadata().unwrap().uid();
+    let (mut file, guard) =
+        open_replacement(path.clone(), Some(0o700), uid, Default::default(), None)
+            .unwrap()
+            .unwrap();
+    file.write_all(b"approved").unwrap();
+    let temporary = guard.temporary.clone();
+    std::fs::remove_file(&temporary).unwrap();
+    std::fs::write(&temporary, b"substitute").unwrap();
+    guard.commit().await.unwrap_err();
+    assert_eq!(std::fs::read(path).unwrap(), b"previous");
+    assert_eq!(std::fs::read(temporary).unwrap(), b"substitute");
+}
+
+#[tokio::test]
+async fn explicit_mode_requires_private_staging_and_never_falls_back() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("target");
+    let alias = directory.path().join("alias");
+    std::fs::write(&path, b"previous").unwrap();
+    let uid = path.metadata().unwrap().uid();
+    let tasks = tokio_util::task::TaskTracker::new();
+    std::fs::hard_link(&path, &alias).unwrap();
+    assert!(
+        open_write_target(
+            path.clone(),
+            false,
+            Some(0o755),
+            uid,
+            tasks.clone(),
+            crate::filesystem::Resolution::Normal
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&alias).unwrap(), b"previous");
+    std::fs::remove_file(alias).unwrap();
+    let (mut file, guard) = open_replacement(path.clone(), Some(0o755), uid, tasks, None)
+        .unwrap()
+        .unwrap();
+    file.write_all(b"new").unwrap();
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+    guard.commit().await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+}
+
 // Another user who may write the directory replaces the temporary name during
 // the upload, with a file or a symlink to one the writer can read. The
 // bind-mount fallback must copy only the uploaded bytes, and leave the

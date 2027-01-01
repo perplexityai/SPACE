@@ -57,6 +57,9 @@ expression: paths_by_method
   "/sandboxes/{sandbox_id}/files:stat": [
     "post"
   ],
+  "/sandboxes/{sandbox_id}/files:walk": [
+    "post"
+  ],
   "/sandboxes/{sandbox_id}/files:write": [
     "post"
   ],
@@ -71,6 +74,9 @@ expression: paths_by_method
   ],
   "/sandboxes/{sandbox_id}/guest-config/ssh": [
     "put"
+  ],
+  "/sandboxes/{sandbox_id}/launch-context": [
+    "get"
   ],
   "/sandboxes/{sandbox_id}/lifecycle-events": [
     "get"

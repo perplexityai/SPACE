@@ -1,5 +1,48 @@
 use super::*;
 
+// The shell the guest reports for an account: `/bin/sh` when it has none.
+fn login_shell_of(shell: &std::path::Path) -> &std::path::Path {
+    if shell.as_os_str().is_empty() {
+        std::path::Path::new("/bin/sh")
+    } else {
+        shell
+    }
+}
+
+#[tokio::test]
+async fn launch_defaults_use_the_selected_account_and_respect_close() {
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .unwrap()
+        .unwrap();
+    let account = GuestUserName::parse(user.name).unwrap();
+    for configured in [None, Some(std::path::PathBuf::from("/work/./project"))] {
+        let service = ExecutionService::with_config(
+            CancellationToken::new(),
+            ExecutionServiceConfig {
+                default_operation_user: account.clone(),
+                default_working_dir: configured.clone(),
+                identity_policy: IdentityPolicy::Guest,
+                filesystem_execution: FilesystemExecutionMode::Direct,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let defaults = service.launch_defaults(None).await.unwrap();
+        assert_eq!(defaults.home, user.dir);
+        assert_eq!(defaults.login_shell, login_shell_of(&user.shell));
+        assert_eq!(
+            defaults.working_directory,
+            configured.as_deref().unwrap_or(&user.dir)
+        );
+        assert!(!service.inner.processes.has_records());
+        service.close();
+        assert!(
+            matches!(service.launch_defaults(Some(account.clone())).await,
+            Err(error) if error.code() == tonic::Code::Unavailable)
+        );
+    }
+}
+
 #[test]
 fn identity_configuration_is_checked_before_construction() {
     for execution in [
@@ -121,6 +164,7 @@ async fn closed_services_refuse_every_operation_through_existing_handles() {
                 ..Default::default()
             })),
             files.rename(Request::new(protocol::RenameRequest::default())),
+            files.walk(Request::new(protocol::WalkRequest::default())),
             files
                 .normalize_watch_root(Request::new(protocol::NormalizeWatchRootRequest::default())),
             files.watch(Request::new(protocol::WatchRequest::default())),
@@ -207,6 +251,55 @@ async fn close_allows_an_admitted_upload_to_finish() {
     upload.await.unwrap();
     assert_eq!(tokio::fs::read(&path).await.unwrap(), b"complete");
     service.drain().await.expect("complete drain");
+}
+
+#[tokio::test]
+async fn a_write_sets_the_mode_or_is_refused() {
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::{WriteOpen, WriteRequest};
+    use std::os::unix::fs::PermissionsExt;
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .unwrap()
+        .unwrap();
+    let service = ExecutionService::with_config(
+        CancellationToken::new(),
+        ExecutionServiceConfig {
+            filesystem_execution: FilesystemExecutionMode::Direct,
+            identity_policy: IdentityPolicy::Guest,
+            default_operation_user: GuestUserName::parse(user.name).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    for (name, mode, append, applied) in [
+        ("private", 0o600, false, true),
+        ("special-bits", 0o1000, false, false),
+        ("append", 0o600, true, false),
+    ] {
+        let path = directory.path().join(name);
+        let open = WriteOpen {
+            path: path.display().to_string(),
+            append,
+            ..Default::default()
+        };
+        let messages = [Ok(WriteRequest {
+            message: Some(pplx_space_spaced_guest_protocol::write_opener(
+                open,
+                Some(mode),
+            )),
+        })];
+        let input = Request::new(futures_util::stream::iter(messages));
+        let result = service.write_file(input).await.map(drop);
+        let written = std::fs::metadata(&path)
+            .ok()
+            .map(|file| file.permissions().mode() & 0o7777);
+        assert_eq!(written, applied.then_some(mode), "{path:?}: {result:?}");
+        assert_eq!(
+            result.err().map(|error| error.code()),
+            (!applied).then_some(tonic::Code::InvalidArgument),
+            "{path:?}"
+        );
+    }
 }
 
 // A FIFO makes the physical syscall outlive cancellation without depending on
@@ -303,4 +396,28 @@ async fn drain_retains_cancelled_direct_io_and_temporary_file_cleanup() {
     names.sort();
     assert_eq!(names, ["blocked", "started"]);
     assert_eq!(tokio::fs::read(&marker).await.unwrap(), b"first effect");
+}
+
+#[tokio::test]
+async fn discover_reports_the_account_and_output_retention() {
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .unwrap()
+        .unwrap();
+    let service = ExecutionService::with_config(
+        CancellationToken::new(),
+        ExecutionServiceConfig {
+            filesystem_execution: FilesystemExecutionMode::Direct,
+            identity_policy: IdentityPolicy::Guest,
+            default_operation_user: GuestUserName::parse(user.name).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let discovered = service.discover(None).await.expect("discover");
+    assert_eq!(discovered.output_retention.unwrap().seconds, 60);
+    assert_eq!(discovered.home_directory, user.dir.to_str().unwrap());
+    assert_eq!(
+        discovered.login_shell.as_deref(),
+        login_shell_of(&user.shell).to_str()
+    );
 }

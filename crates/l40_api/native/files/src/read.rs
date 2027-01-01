@@ -3,6 +3,20 @@
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt as _, stream};
+use pplx_space_public_api_http::PublicApiError;
+
+/// List and walk buffer a single response. Opening, reconnecting and draining
+/// share one deadline; receiving another entry must not reset the budget.
+pub async fn metadata_response<T, E: From<PublicApiError>>(
+    budget: Duration,
+    response: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tokio::time::timeout(budget, response).await.map_err(|_| {
+        PublicApiError::from(crate::FileCallError::from(
+            crate::FileCallErrorKind::TimedOut { retry_after: None },
+        ))
+    })?
+}
 
 /// Wait at most `budget` for a read's first message before its response
 /// starts. A read the sandbox refuses at once (a directory, a FIFO, a socket)

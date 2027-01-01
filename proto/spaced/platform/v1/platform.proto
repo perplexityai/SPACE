@@ -32,6 +32,12 @@ enum GuestOperation {
   // Mount and unmount the block device of a disk slot at a guest path.
   GUEST_OPERATION_VOLUME_MOUNT = 10;
   GUEST_OPERATION_PROCESS_CONFINEMENT = 11;
+  // Stat.resolve and bounded Walk.
+  GUEST_OPERATION_FILE_DISCOVERY = 12;
+  // WriteRequest.open_with_mode.
+  GUEST_OPERATION_FILE_MODE = 13;
+  // Meta.Discover.
+  GUEST_OPERATION_DISCOVER = 14;
 }
 
 // Individual guest OS settings that a guest agent can apply via ConfigureGuest.
