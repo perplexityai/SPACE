@@ -78,3 +78,23 @@ and reason without the URL or payload.
 Run `cargo test --locked -p pplx-space-sdk` for the lifecycle, resource and
 policy tests. The revocation test uses a loopback TLS server with an
 ephemeral certificate and counts requests at the receiving end.
+
+## Measure locally
+
+On macOS or Linux with `ps`, run the opt-in test by itself:
+
+```sh
+SPACE_SDK_BENCH=1 cargo test --release --locked -p pplx-space-sdk --lib \
+  tests::measure::embedded_cost -- --exact --ignored --nocapture
+```
+
+Record the CPU, OS and Rust toolchain with the output. The harness times
+uncached preparation on fresh clients (excluding engine construction),
+creation from prepared code, the first call and repeated calls. RSS is a
+process snapshot before, during and after 64 live instances, including
+allocator retention. It is not a per-guest memory guarantee.
+
+The same synthetic counter runs with and without a GET at concurrency one
+and eight. The loopback case includes a new TLS connection, a serial test
+server and a one-byte response. It measures that complete path, not the
+cost of the authorization check alone.

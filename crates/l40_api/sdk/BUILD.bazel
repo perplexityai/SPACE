@@ -39,6 +39,7 @@ space_rust_test(
         "src/policy.rs",
         "src/runtime.rs",
         "src/tests.rs",
+        "src/tests/measure.rs",
     ],
     aliases = {
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",

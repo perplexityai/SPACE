@@ -8,6 +8,9 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+#[cfg(unix)]
+mod measure;
+
 // A real component, including canonical lowering of the host result. Byte 0
 // selects count, GET, loop, grow or trap. Return count plus a two-byte status.
 const COUNTER: &str = r#"
@@ -29,7 +32,7 @@ const COUNTER: &str = r#"
       (local $op i32)
       local.get $len if local.get $ptr i32.load8_u local.set $op end
       global.get $count i32.const 1 i32.add global.set $count
-      i32.const 32 global.get $count i32.store
+      i32.const 32 global.get $count i32.const 255 i32.and i32.store
       local.get $op i32.const 1 i32.eq if
         i32.const 16 call $get
         i32.const 16 i32.load8_u if
