@@ -1,0 +1,15 @@
+# Changes to these paths bring outside code into the build, or say who reviews
+# them. The last matching line wins.
+/external-sources.txt      @perplexityai/space
+MODULE.bazel*              @perplexityai/space
+/bazel/**/*.bzl            @perplexityai/space
+*.MODULE.bazel             @perplexityai/space
+Dockerfile*                @perplexityai/space
+*.Dockerfile               @perplexityai/space
+/.bazelrc                  @perplexityai/space
+/.github/workflows/**      @perplexityai/space
+/supply-chain/**           @perplexityai/space
+rust-toolchain.toml        @perplexityai/space
+deny.toml                  @perplexityai/space
+/.coderabbit.yaml          @perplexityai/space
+/.github/CODEOWNERS        @perplexityai/space
