@@ -633,13 +633,15 @@ func TestGuardedColdCreateAcceptsTheSeedOfTheNamedBody(t *testing.T) {
 func TestWarmSlotCreateInheritsItsTemplatePolicy(t *testing.T) {
 	slot := map[string]string{sandboxPoolSlotIDAnnotation: "019f8000-0000-7000-8000-000000000042"}
 	for _, tc := range []struct {
-		name, ref                     string
-		pooled, annotated, inheriting bool
+		name, ref                               string
+		pooled, annotated, templateAnn, inherit bool
+		generation                              string
 	}{
-		{"slot naming its template's policy", templatePolicyRef("3"), true, true, true},
-		{"slot naming its sandbox's policy", sandboxPolicyRef("2"), true, true, false},
-		{"Pod outside a pool", templatePolicyRef("3"), false, true, false},
-		{"slot without policy annotations", "", true, false, false},
+		{"slot with template-policy annotation", templatePolicyRef("3"), true, true, true, true, ""},
+		{"slot with gen-0 policy annotation", templatePolicyRef("3"), true, true, false, true, "0"},
+		{"slot naming its sandbox's policy", sandboxPolicyRef("2"), true, true, false, false, "2"},
+		{"Pod outside a pool", templatePolicyRef("3"), false, true, false, false, "0"},
+		{"slot without policy annotations", "", true, false, false, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &guardedClient{creates: []guardedCall{{accepted: tc.ref}}}
@@ -651,20 +653,25 @@ func TestWarmSlotCreateInheritsItsTemplatePolicy(t *testing.T) {
 				maps.Copy(annotations, slot)
 			}
 			pod := coldPod(annotations)
-			if !tc.annotated {
+			if !tc.annotated || tc.templateAnn {
 				delete(pod, sandboxNetworkPolicyAnnotation)
 				delete(pod, sandboxNetworkPolicyGenerationAnnotation)
 				delete(pod, sandboxNetworkPolicyAuthorityAnnotation)
+			} else if tc.generation != "" {
+				pod[sandboxNetworkPolicyGenerationAnnotation] = tc.generation
+			}
+			if tc.templateAnn {
+				pod[sandboxTemplateNetworkPolicyAnnotation] = guardedPolicy
 			}
 			if _, err := runGuardedPod(t, client, pod); err != nil {
 				t.Fatalf("Create: %v", err)
 			}
 			request := client.createReqs[0]
 			own, inherited := request.GetNetworkPolicy(), request.GetTemplateNetworkPolicy()
-			if (own != nil) != (tc.annotated && !tc.inheriting) || (inherited != nil) != tc.inheriting {
+			if (own != nil) != (tc.annotated && !tc.inherit) || (inherited != nil) != tc.inherit {
 				t.Fatalf("network_policy = %v, template_network_policy = %v", own, inherited)
 			}
-			if !tc.inheriting {
+			if !tc.inherit {
 				if request.GetTemplateNetworkPolicyGeneration() != 0 || request.GetTemplateNetworkPolicyAuthority() != netpb.PolicyAuthority_POLICY_AUTHORITY_UNSPECIFIED {
 					t.Fatalf("a request without a template default names one: %v", request)
 				}
@@ -675,6 +682,100 @@ func TestWarmSlotCreateInheritsItsTemplatePolicy(t *testing.T) {
 			}
 			if request.GetNetworkPolicyGeneration() != 0 || request.GetNetworkPolicyAuthority() != netpb.PolicyAuthority_POLICY_AUTHORITY_UNSPECIFIED {
 				t.Fatalf("a request without a policy of its own names one: %v", request)
+			}
+		})
+	}
+}
+
+// A template-scope reference requires either the pooled template-policy
+// annotation (without sandbox network-policy annotations) or generation 0.
+func TestWarmSlotTemplatePolicyValidation(t *testing.T) {
+	slot := map[string]string{sandboxPoolSlotIDAnnotation: "019f8000-0000-7000-8000-000000000042"}
+	for _, tc := range []struct {
+		name  string
+		build func() map[string]string
+		want  string
+	}{
+		{
+			name: "pooled slot with template ref and nonzero generation",
+			build: func() map[string]string {
+				a := withRef(templatePolicyRef("3"))
+				maps.Copy(a, slot)
+				pod := coldPod(a)
+				pod[sandboxNetworkPolicyGenerationAnnotation] = "2"
+				return pod
+			},
+			want: sandboxNetworkPolicyGenerationAnnotation + " must be 0",
+		},
+		{
+			name: "non-pooled Pod with template ref and nonzero generation",
+			build: func() map[string]string {
+				pod := coldPod(withRef(templatePolicyRef("3")))
+				pod[sandboxNetworkPolicyGenerationAnnotation] = "2"
+				return pod
+			},
+			want: sandboxNetworkPolicyGenerationAnnotation + " must be 0",
+		},
+		{
+			name: "template-policy annotation without pool-slot-id",
+			build: func() map[string]string {
+				pod := coldPod(withRef(templatePolicyRef("3")))
+				delete(pod, sandboxNetworkPolicyAnnotation)
+				delete(pod, sandboxNetworkPolicyGenerationAnnotation)
+				delete(pod, sandboxNetworkPolicyAuthorityAnnotation)
+				pod[sandboxTemplateNetworkPolicyAnnotation] = guardedPolicy
+				return pod
+			},
+			want: sandboxTemplateNetworkPolicyAnnotation + " requires " + sandboxPoolSlotIDAnnotation,
+		},
+		{
+			name: "template-policy annotation combined with network-policy",
+			build: func() map[string]string {
+				a := withRef(templatePolicyRef("3"))
+				maps.Copy(a, slot)
+				pod := coldPod(a)
+				pod[sandboxTemplateNetworkPolicyAnnotation] = guardedPolicy
+				return pod
+			},
+			want: sandboxTemplateNetworkPolicyAnnotation + " cannot be set with " + sandboxNetworkPolicyAnnotation,
+		},
+		{
+			name: "template-policy annotation with sandbox-scope ref",
+			build: func() map[string]string {
+				a := withRef(sandboxPolicyRef("2"))
+				maps.Copy(a, slot)
+				pod := coldPod(a)
+				delete(pod, sandboxNetworkPolicyAnnotation)
+				delete(pod, sandboxNetworkPolicyGenerationAnnotation)
+				delete(pod, sandboxNetworkPolicyAuthorityAnnotation)
+				pod[sandboxTemplateNetworkPolicyAnnotation] = guardedPolicy
+				return pod
+			},
+			want: sandboxTemplateNetworkPolicyAnnotation + " requires a template-scope",
+		},
+		{
+			name: "template-policy annotation without expected ref",
+			build: func() map[string]string {
+				a := withExecution()
+				maps.Copy(a, slot)
+				pod := coldPod(a)
+				delete(pod, sandboxNetworkPolicyAnnotation)
+				delete(pod, sandboxNetworkPolicyGenerationAnnotation)
+				delete(pod, sandboxNetworkPolicyAuthorityAnnotation)
+				pod[sandboxTemplateNetworkPolicyAnnotation] = guardedPolicy
+				return pod
+			},
+			want: sandboxTemplateNetworkPolicyAnnotation + " requires a template-scope",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &guardedClient{creates: []guardedCall{{accepted: templatePolicyRef("3")}}}
+			_, err := runGuardedPod(t, client, tc.build())
+			if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Create: got %v, want InvalidArgument containing %q", err, tc.want)
+			}
+			if client.count("create") != 0 {
+				t.Fatalf("calls = %v, want no create call", client.calls)
 			}
 		})
 	}
@@ -700,7 +801,12 @@ func TestWarmSlotCreateRefusals(t *testing.T) {
 			client := &guardedClient{creates: tc.script}
 			annotations := withRef(templatePolicyRef("3"))
 			annotations[sandboxPoolSlotIDAnnotation] = "019f8000-0000-7000-8000-000000000042"
-			_, err := runGuardedPod(t, client, coldPod(annotations))
+			pod := coldPod(annotations)
+			delete(pod, sandboxNetworkPolicyAnnotation)
+			delete(pod, sandboxNetworkPolicyGenerationAnnotation)
+			delete(pod, sandboxNetworkPolicyAuthorityAnnotation)
+			pod[sandboxTemplateNetworkPolicyAnnotation] = guardedPolicy
+			_, err := runGuardedPod(t, client, pod)
 			if status.Code(err) != tc.want || !tc.wantCreates(client.count("create")) {
 				t.Fatalf("Create: %v after %d creates, want %v", err, client.count("create"), tc.want)
 			}

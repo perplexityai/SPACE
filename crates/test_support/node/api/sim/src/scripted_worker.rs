@@ -255,6 +255,17 @@ impl ScriptedWorker {
             .iter()
             .position(|call| call.method == method)
     }
+
+    /// Arrival indices of every call to `method`, in arrival order.
+    pub fn call_positions(&self, method: &str) -> Vec<usize> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, call)| (call.method == method).then_some(idx))
+            .collect()
+    }
 }
 
 pub async fn start_scripted_worker(

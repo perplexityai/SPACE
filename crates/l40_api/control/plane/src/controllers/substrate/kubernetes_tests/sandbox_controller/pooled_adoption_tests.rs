@@ -76,6 +76,18 @@ enum SetupFailure {
     StatusCode::INTERNAL_SERVER_ERROR,
     false
 )]
+#[case::policy_template_dependency_aborted(
+    SetupFailure::NetworkPolicy(pplx_space_sbx_mgr_client::template_policy_dependency_status(
+        tonic::Status::aborted("template goaway default changed")
+    )),
+    StatusCode::SERVICE_UNAVAILABLE,
+    false
+)]
+#[case::policy_aborted_unmarked(
+    SetupFailure::NetworkPolicy(tonic::Status::aborted("unexpected abort")),
+    StatusCode::INTERNAL_SERVER_ERROR,
+    false
+)]
 // Zero-hint rate limits replay immediately but count against the client's
 // retry limit, so the `Unavailable` that follows them comes back unreplayed
 // well inside the setup budget.

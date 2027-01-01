@@ -332,9 +332,13 @@ async fn the_affinity_shortlist_and_capacity_count_agree_on_one_node_set() {
                 .collect()
         })
         .unwrap_or_default();
-    assert!(
-        names[1..].iter().all(|name| labeled(name)),
-        "the Pod's ORed name terms are the shortlist's labeled nodes: {names:?}"
+    assert_eq!(names.first().map(String::as_str), Some("source-node"));
+    let rendered_names: std::collections::BTreeSet<&str> =
+        names.iter().map(String::as_str).collect();
+    assert_eq!(
+        rendered_names,
+        std::collections::BTreeSet::from(["source-node", "labeled-a", "labeled-b"]),
+        "the Pod's ORed name terms must include source-node and both labeled fallback nodes: {names:?}"
     );
     assert!(!pod_requires_forward_rules(&restore_pod(false)));
 }
@@ -398,9 +402,18 @@ async fn a_cold_create_with_forward_rules_needs_a_labeled_node() -> Result<(), B
         "{refused:?}"
     );
 
-    // With a labeled node the create gets past placement, to the store this
-    // substrate can't reach.
-    let past_placement = substrate_with_node_cache(&[node("labeled", true, 8)], true)
+    // With a labeled node the create gets past placement, to the closed test
+    // pool (so the store fails immediately without attempting network access).
+    let closed_pool =
+        sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@localhost/unused")?;
+    closed_pool.close().await;
+    let mut past_substrate = substrate_with_node_cache(&[node("labeled", true, 8)], true);
+    past_substrate.store = crate::store::K8sStore::new(
+        closed_pool,
+        "space".to_string(),
+        pplx_space_substrate::ActivationClientAttribution::default(),
+    );
+    let past_placement = past_substrate
         .create_execution(request(SandboxId::new()))
         .await
         .err();
@@ -898,15 +911,32 @@ fn assert_refused_redrive(run: RedriveRun, why: &str) -> Result<(), BoxError> {
 
 /// Caches whose synced Node cache holds `nodes`, and a function that replaces
 /// them, as the Node watch does.
-fn changing_node_cache(
+type NodeSetter = Box<dyn Fn(Vec<k8s_openapi::api::core::v1::Node>) + Send + Sync>;
+type PodSetter = Box<dyn Fn(Vec<crate::sandbox_pod_view::SandboxPodView>) + Send + Sync>;
+
+fn changing_node_and_pod_cache(
     nodes: Vec<k8s_openapi::api::core::v1::Node>,
 ) -> (
     Arc<crate::caches::K8sCaches>,
-    impl Fn(Vec<k8s_openapi::api::core::v1::Node>) + Send + Sync + 'static,
+    kube::runtime::reflector::Store<crate::sandbox_pod_view::SandboxPodView>,
+    NodeSetter,
+    PodSetter,
 ) {
     use kube::runtime::{reflector, watcher::Event};
 
-    let (pods, _) = reflector::store();
+    let (node_api_pods, _) = reflector::store::<k8s_openapi::api::core::v1::Pod>();
+    let (sandbox_pods, pod_writer) = reflector::store::<crate::sandbox_pod_view::SandboxPodView>();
+    let pod_writer = Mutex::new(pod_writer);
+    let set_pods = move |pod_list: Vec<crate::sandbox_pod_view::SandboxPodView>| {
+        let mut writer = pod_writer.lock().unwrap();
+        writer.apply_watcher_event(&Event::Init);
+        for pod in pod_list {
+            writer.apply_watcher_event(&Event::InitApply(pod));
+        }
+        writer.apply_watcher_event(&Event::InitDone);
+    };
+    set_pods(Vec::new());
+
     let (store, writer) = reflector::store::<k8s_openapi::api::core::v1::Node>();
     let writer = Mutex::new(writer);
     let set_nodes = move |nodes: Vec<k8s_openapi::api::core::v1::Node>| {
@@ -919,28 +949,45 @@ fn changing_node_cache(
     };
     set_nodes(nodes);
     (
-        Arc::new(crate::caches::K8sCaches::for_test(pods, store, true)),
-        set_nodes,
+        Arc::new(crate::caches::K8sCaches::for_test(
+            node_api_pods,
+            store,
+            true,
+        )),
+        sandbox_pods,
+        Box::new(set_nodes),
+        Box::new(set_pods),
     )
+}
+
+fn changing_node_cache(
+    nodes: Vec<k8s_openapi::api::core::v1::Node>,
+) -> (Arc<crate::caches::K8sCaches>, NodeSetter) {
+    let (caches, _sandbox_pods, set_nodes, _set_pods) = changing_node_and_pod_cache(nodes);
+    (caches, set_nodes)
 }
 
 /// A live Pod named `pod_name`, bound by node name to `source` and reported
 /// unschedulable there.
+fn predecessor_pod_json(pod_name: &str, source: &str) -> serde_json::Value {
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": pod_name, "namespace": "space", "uid": "predecessor-uid", "resourceVersion": "1" },
+        "spec": { "affinity": { "nodeAffinity": { "requiredDuringSchedulingIgnoredDuringExecution": {
+            "nodeSelectorTerms": [{ "matchFields": [{ "key": "metadata.name", "operator": "In", "values": [source] }] }]
+        } } } },
+        "status": {
+            "phase": "Pending",
+            "conditions": [{ "type": "PodScheduled", "status": "False", "reason": "Unschedulable" }]
+        }
+    })
+}
+
 fn predecessor_pod_reply(pod_name: &str, source: &str) -> crate::test_fixtures::KubeReply {
     crate::test_fixtures::KubeReply::Json(
         axum::http::StatusCode::OK,
-        serde_json::json!({
-            "apiVersion": "v1",
-            "kind": "Pod",
-            "metadata": { "name": pod_name, "namespace": "space", "uid": "predecessor-uid", "resourceVersion": "1" },
-            "spec": { "affinity": { "nodeAffinity": { "requiredDuringSchedulingIgnoredDuringExecution": {
-                "nodeSelectorTerms": [{ "matchFields": [{ "key": "metadata.name", "operator": "In", "values": [source] }] }]
-            } } } },
-            "status": {
-                "phase": "Pending",
-                "conditions": [{ "type": "PodScheduled", "status": "False", "reason": "Unschedulable" }]
-            }
-        }),
+        predecessor_pod_json(pod_name, source),
     )
 }
 
@@ -1037,10 +1084,14 @@ async fn a_wake_that_loses_the_last_label_before_its_redrive_can_be_retried_at_o
     .execute(&db.pool)
     .await?;
 
-    let (caches, set_nodes) = changing_node_cache(vec![(*node("source", true, 8)).clone()]);
+    let (caches, pod_store, set_nodes, set_pods) =
+        changing_node_and_pod_cache(vec![(*node("source", true, 8)).clone()]);
     substrate.k8s.caches = caches;
+    substrate.pod_store = pod_store;
     let set_nodes = Arc::new(set_nodes);
     let lose_label = Arc::clone(&set_nodes);
+    let set_pods = Arc::new(set_pods);
+    let publish_pods = Arc::clone(&set_pods);
     let live = Arc::new(Mutex::new(None::<String>));
     let live_pod = Arc::clone(&live);
     let (client, log) = kube_script::scripted_kube_client(move |request| {
@@ -1055,12 +1106,16 @@ async fn a_wake_that_loses_the_last_label_before_its_redrive_can_be_retried_at_o
                     .unwrap_or_default()
                     .to_owned();
                 lose_label(vec![(*node("source", false, 8)).clone()]);
-                let reply = predecessor_pod_reply(&name, "source");
+                let pod_json = predecessor_pod_json(&name, "source");
+                let pod: k8s_openapi::api::core::v1::Pod =
+                    serde_json::from_value(pod_json.clone()).expect("valid pod json");
+                publish_pods(vec![crate::sandbox_pod_view::SandboxPodView::from(pod)]);
                 *live = Some(name);
-                reply
+                kube_script::KubeReply::Json(StatusCode::OK, pod_json)
             }
             Method::DELETE => {
                 *live = None;
+                publish_pods(Vec::new());
                 kube_script::kube_status(StatusCode::OK, "Success")
             }
             _ => match live.as_deref() {
@@ -1309,5 +1364,421 @@ async fn a_redrive_with_the_only_labeled_node_outside_its_group_retires_its_clai
         "no successor was created"
     );
     assert_eq!(creating_executions(&db.pool, sandbox_id).await?, 0);
+    Ok(())
+}
+
+/// When a label-loss redrive carrying a runtime upgrade deletes the
+/// unschedulable predecessor, refuses the successor before POST, and retires
+/// the execution claim, `ensure_pod_exists` clears the upgrade witness to
+/// `UpgradePod::Absent` so the caller settles the restore immediately instead
+/// of leaving it stuck in `restoring`.
+#[tokio::test(flavor = "current_thread")]
+async fn a_label_loss_redrive_with_runtime_upgrade_clears_upgrade_witness() -> Result<(), BoxError>
+{
+    use crate::pod_ops::{PodMaterializationOwnership, UpgradePod};
+    use crate::test_fixtures as kube_script;
+    use axum::http::{Method, StatusCode};
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let (sandbox_id, mut substrate, _) =
+        suspended_forward_rules_sandbox(&db.pool, Vec::new()).await?;
+    let source = pplx_space_accounts::NodeId::new();
+    kube_script::register_test_k8s_node(&db.pool, source, "source", "10.0.0.10", "ready").await?;
+    let token = uuid::Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE sandboxes \
+         SET lifecycle = 'restoring', \
+             active_node_id = $2, \
+             restore_lease_token = $3, \
+             restore_lease_expires_at = NOW() + INTERVAL '5 minutes' \
+         WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(source)
+    .bind(token)
+    .execute(&db.pool)
+    .await?;
+
+    let (caches, pod_store, set_nodes, set_pods) =
+        changing_node_and_pod_cache(vec![(*node("source", true, 8)).clone()]);
+    substrate.k8s.caches = caches;
+    substrate.pod_store = pod_store;
+    let lose_label = Arc::new(set_nodes);
+    let publish_pods = Arc::new(set_pods);
+    let live = Arc::new(Mutex::new(None::<String>));
+    let live_pod = Arc::clone(&live);
+    let (client, log) = kube_script::scripted_kube_client(move |request| {
+        let mut live = live_pod.lock().unwrap();
+        match request.method {
+            Method::POST => {
+                let name = request
+                    .body
+                    .as_ref()
+                    .and_then(|body| body.pointer("/metadata/name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                lose_label(vec![(*node("source", false, 8)).clone()]);
+                let pod_json = predecessor_pod_json(&name, "source");
+                let pod: k8s_openapi::api::core::v1::Pod =
+                    serde_json::from_value(pod_json.clone()).expect("valid pod json");
+                publish_pods(vec![crate::sandbox_pod_view::SandboxPodView::from(pod)]);
+                *live = Some(name);
+                kube_script::KubeReply::Json(StatusCode::OK, pod_json)
+            }
+            Method::DELETE => {
+                *live = None;
+                publish_pods(Vec::new());
+                kube_script::kube_status(StatusCode::OK, "Success")
+            }
+            _ => match live.as_deref() {
+                Some(name) if request.path.ends_with(name) => predecessor_pod_reply(name, "source"),
+                _ => kube_script::kube_status(StatusCode::NOT_FOUND, "NotFound"),
+            },
+        }
+    });
+    substrate.k8s.client = client;
+    substrate
+        .k8s
+        .sandbox_pod_config
+        .restore_source_node_hard_pin = true;
+
+    let sandbox = fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox must be visible")?;
+    let upgrade = crate::pod_runtime_upgrade::PodUpgrade {
+        operation_id: uuid::Uuid::now_v7(),
+        target: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            .parse()?,
+        authorization_id: "test-auth".to_string(),
+        authorization_reason: "test".to_string(),
+        memory_loss: false,
+        target_state: pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState::Started,
+        checkpoint_local_artifact_id: None,
+    };
+    let ownership =
+        PodMaterializationOwnership::new(None, Some(token), None).upgrading_runtime(Some(upgrade));
+
+    let err = substrate
+        .ensure_pod_exists(&sandbox, None, Some("source"), Some(URI), ownership)
+        .await
+        .expect_err("redrive must fail placement after losing the label");
+
+    assert!(is_placement_refusal(&err.error), "{:?}", err.error);
+    assert_eq!(
+        err.upgrade_pod,
+        UpgradePod::Absent,
+        "confirmed pre-POST refusal after predecessor deletion and claim retirement must clear MayRun"
+    );
+    assert_eq!(
+        kube_script::requests_matching(&log, &Method::POST).len(),
+        1,
+        "only the pinned predecessor Pod was posted"
+    );
+    assert!(live.lock().unwrap().is_none(), "predecessor was deleted");
+    assert!(
+        execution_rows(&db.pool, sandbox_id)
+            .await?
+            .iter()
+            .all(|row| !row.active),
+        "execution claim was retired"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum UnprovenAbsenceCase {
+    PredecessorDisappearsOnDelete404,
+    PredecessorDisappearsOnGet404,
+    RetryTakeover,
+}
+
+/// When the predecessor disappears before redrive (`GET 404` or `DELETE 404`)
+/// or on a `Retry` takeover (`!claim.created`), `ensure_pod_exists` must
+/// preserve `UpgradePod::MayRun` instead of clearing it to `UpgradePod::Absent`.
+#[rstest::rstest]
+#[case::delete_404(UnprovenAbsenceCase::PredecessorDisappearsOnDelete404)]
+#[case::get_404(UnprovenAbsenceCase::PredecessorDisappearsOnGet404)]
+#[case::retry_takeover(UnprovenAbsenceCase::RetryTakeover)]
+#[tokio::test(flavor = "current_thread")]
+async fn redrive_with_runtime_upgrade_preserves_may_run_when_absence_is_unproven(
+    #[case] case: UnprovenAbsenceCase,
+) -> Result<(), BoxError> {
+    use crate::pod_ops::{PodMaterializationOwnership, UpgradePod};
+    use crate::test_fixtures as kube_script;
+    use axum::http::{Method, StatusCode};
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let (sandbox_id, mut substrate, _) =
+        suspended_forward_rules_sandbox(&db.pool, Vec::new()).await?;
+    let source = pplx_space_accounts::NodeId::new();
+    kube_script::register_test_k8s_node(&db.pool, source, "source", "10.0.0.10", "ready").await?;
+    let token = uuid::Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE sandboxes \
+         SET lifecycle = 'restoring', \
+             active_node_id = $2, \
+             restore_lease_token = $3, \
+             restore_lease_expires_at = NOW() + INTERVAL '5 minutes' \
+         WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(source)
+    .bind(token)
+    .execute(&db.pool)
+    .await?;
+
+    let initial_nodes = match case {
+        UnprovenAbsenceCase::RetryTakeover => vec![(*node("source", false, 8)).clone()],
+        UnprovenAbsenceCase::PredecessorDisappearsOnDelete404
+        | UnprovenAbsenceCase::PredecessorDisappearsOnGet404 => {
+            vec![(*node("source", true, 8)).clone()]
+        }
+    };
+    let (caches, pod_store, set_nodes, set_pods) = changing_node_and_pod_cache(initial_nodes);
+    substrate.k8s.caches = caches;
+    substrate.pod_store = pod_store;
+
+    let preseeded_pod: Option<(String, serde_json::Value)> = match case {
+        UnprovenAbsenceCase::RetryTakeover => {
+            let claim = substrate
+                .store
+                .ensure_active_execution_claim_for_lifecycle(
+                    sandbox_id,
+                    SandboxLifecycle::Restoring,
+                    Some(token),
+                    Some((
+                        SandboxActivationAttemptId::new(),
+                        SandboxTransitionTargetState::Started,
+                    )),
+                    None,
+                    None,
+                )
+                .await?;
+            let mut pod_json = predecessor_pod_json(&claim.row.pod_name, "source");
+            pod_json["metadata"]["annotations"] = serde_json::json!({
+                pplx_space_sandbox_pod::SANDBOX_ID_ANNOTATION: sandbox_id.to_string(),
+                pplx_space_sandbox_pod::SANDBOX_EXECUTION_GENERATION_ANNOTATION: claim.row.generation.to_string(),
+            });
+            let pod: k8s_openapi::api::core::v1::Pod =
+                serde_json::from_value(pod_json.clone()).expect("valid pod json");
+            set_pods(vec![crate::sandbox_pod_view::SandboxPodView::from(pod)]);
+            Some((claim.row.pod_name, pod_json))
+        }
+        UnprovenAbsenceCase::PredecessorDisappearsOnDelete404
+        | UnprovenAbsenceCase::PredecessorDisappearsOnGet404 => None,
+    };
+
+    let lose_label = Arc::new(set_nodes);
+    let publish_pods = Arc::new(set_pods);
+    let live = Arc::new(Mutex::new(preseeded_pod));
+    let live_pod = Arc::clone(&live);
+    let (client, log) = kube_script::scripted_kube_client(move |request| {
+        let mut live = live_pod.lock().unwrap();
+        match request.method {
+            Method::POST => {
+                let name = request
+                    .body
+                    .as_ref()
+                    .and_then(|body| body.pointer("/metadata/name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                lose_label(vec![(*node("source", false, 8)).clone()]);
+                let pod_json = predecessor_pod_json(&name, "source");
+                let pod: k8s_openapi::api::core::v1::Pod =
+                    serde_json::from_value(pod_json.clone()).expect("valid pod json");
+                publish_pods(vec![crate::sandbox_pod_view::SandboxPodView::from(pod)]);
+                *live = Some((name, pod_json.clone()));
+                kube_script::KubeReply::Json(StatusCode::OK, pod_json)
+            }
+            Method::DELETE => {
+                *live = None;
+                publish_pods(Vec::new());
+                match case {
+                    UnprovenAbsenceCase::PredecessorDisappearsOnDelete404 => {
+                        kube_script::kube_status(StatusCode::NOT_FOUND, "NotFound")
+                    }
+                    UnprovenAbsenceCase::PredecessorDisappearsOnGet404
+                    | UnprovenAbsenceCase::RetryTakeover => {
+                        kube_script::kube_status(StatusCode::OK, "Success")
+                    }
+                }
+            }
+            _ => match case {
+                UnprovenAbsenceCase::PredecessorDisappearsOnGet404 => {
+                    kube_script::kube_status(StatusCode::NOT_FOUND, "NotFound")
+                }
+                UnprovenAbsenceCase::PredecessorDisappearsOnDelete404
+                | UnprovenAbsenceCase::RetryTakeover => match live.as_ref() {
+                    Some((name, pod_json)) if request.path.ends_with(name.as_str()) => {
+                        kube_script::KubeReply::Json(StatusCode::OK, pod_json.clone())
+                    }
+                    _ => kube_script::kube_status(StatusCode::NOT_FOUND, "NotFound"),
+                },
+            },
+        }
+    });
+    substrate.k8s.client = client;
+    substrate
+        .k8s
+        .sandbox_pod_config
+        .restore_source_node_hard_pin = true;
+
+    let sandbox = fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox must be visible")?;
+    let upgrade = crate::pod_runtime_upgrade::PodUpgrade {
+        operation_id: uuid::Uuid::now_v7(),
+        target: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            .parse()?,
+        authorization_id: "test-auth".to_string(),
+        authorization_reason: "test".to_string(),
+        memory_loss: false,
+        target_state: pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState::Started,
+        checkpoint_local_artifact_id: None,
+    };
+    let ownership =
+        PodMaterializationOwnership::new(None, Some(token), None).upgrading_runtime(Some(upgrade));
+
+    let err = substrate
+        .ensure_pod_exists(&sandbox, None, Some("source"), Some(URI), ownership)
+        .await
+        .expect_err("redrive must fail placement without a labeled node");
+
+    assert!(is_placement_refusal(&err.error), "{:?}", err.error);
+    assert_eq!(
+        err.upgrade_pod,
+        UpgradePod::MayRun,
+        "unproven absence or Retry takeover must preserve UpgradePod::MayRun"
+    );
+    let expected_posts = match case {
+        UnprovenAbsenceCase::RetryTakeover => 0,
+        UnprovenAbsenceCase::PredecessorDisappearsOnDelete404
+        | UnprovenAbsenceCase::PredecessorDisappearsOnGet404 => 1,
+    };
+    assert_eq!(
+        kube_script::requests_matching(&log, &Method::POST).len(),
+        expected_posts,
+        "no successor Pod should be posted"
+    );
+    assert!(
+        execution_rows(&db.pool, sandbox_id)
+            .await?
+            .iter()
+            .all(|row| !row.active),
+        "execution claim was retired"
+    );
+    Ok(())
+}
+
+/// On a placement refusal for an existing execution, fallback adoption must
+/// reject a same-name replacement Pod whose UID does not match the execution
+/// row's recorded `pod_uid`.
+#[tokio::test(flavor = "current_thread")]
+async fn fallback_adoption_rejects_same_name_replacement_with_different_uid() -> Result<(), BoxError>
+{
+    use crate::pod_ops::PodMaterializationOwnership;
+    use crate::test_fixtures as kube_script;
+    use axum::http::{Method, StatusCode};
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let (sandbox_id, mut substrate, _) =
+        suspended_forward_rules_sandbox(&db.pool, vec![(*node("unlabeled", false, 8)).clone()])
+            .await?;
+    let token = uuid::Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE sandboxes \
+         SET lifecycle = 'restoring', \
+             restore_lease_token = $2, \
+             restore_lease_expires_at = NOW() + INTERVAL '5 minutes' \
+         WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(token)
+    .execute(&db.pool)
+    .await?;
+
+    let claim = substrate
+        .store
+        .ensure_active_execution_claim_for_lifecycle(
+            sandbox_id,
+            SandboxLifecycle::Restoring,
+            Some(token),
+            Some((
+                SandboxActivationAttemptId::new(),
+                SandboxTransitionTargetState::Started,
+            )),
+            None,
+            None,
+        )
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions \
+         SET state = 'created', pod_uid = 'recorded-uid' \
+         WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(sandbox_id)
+    .bind(claim.row.generation)
+    .execute(&db.pool)
+    .await?;
+
+    let pod_name = claim.row.pod_name.clone();
+    let generation = claim.row.generation.to_string();
+    let sandbox_id_str = sandbox_id.to_string();
+    let (client, log) = kube_script::scripted_kube_client(move |request| {
+        if request.method == Method::GET && request.path.ends_with(&pod_name) {
+            return kube_script::KubeReply::Json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                        "name": pod_name,
+                        "namespace": "space",
+                        "uid": "replacement-uid",
+                        "resourceVersion": "2",
+                        "annotations": {
+                            pplx_space_sandbox_pod::SANDBOX_ID_ANNOTATION: sandbox_id_str,
+                            pplx_space_sandbox_pod::SANDBOX_EXECUTION_GENERATION_ANNOTATION: generation,
+                        }
+                    },
+                    "spec": { "nodeName": "unlabeled" },
+                    "status": { "phase": "Running", "podIP": "10.0.0.99" }
+                }),
+            );
+        }
+        kube_script::kube_status(StatusCode::NOT_FOUND, "NotFound")
+    });
+    substrate.k8s.client = client;
+
+    let sandbox = fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox must be visible")?;
+    let ownership = PodMaterializationOwnership::new(None, Some(token), None);
+
+    let err = substrate
+        .ensure_pod_exists(&sandbox, None, None, Some(URI), ownership)
+        .await
+        .expect_err("same-name replacement with a different UID must not be adopted");
+
+    assert!(is_placement_refusal(&err.error), "{:?}", err.error);
+    assert!(
+        kube_script::requests_matching(&log, &Method::POST).is_empty(),
+        "no new Pod should be posted"
+    );
+    let recorded_uid: Option<String> = sqlx::query_scalar(sql!(
+        "SELECT pod_uid FROM sandbox_k8s_executions \
+         WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(sandbox_id)
+    .bind(claim.row.generation)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        recorded_uid.as_deref(),
+        Some("recorded-uid"),
+        "the recorded pod_uid must remain unchanged"
+    );
     Ok(())
 }
