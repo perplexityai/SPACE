@@ -1688,6 +1688,10 @@ impl SandboxController {
                 policy,
                 ControllerError::bad_request,
             )?;
+            crate::controllers::ensure_two_label_wildcard_domains_allowed(
+                policy,
+                ControllerError::bad_request,
+            )?;
         }
         if let Some(guest_config) = req.guest_config.as_ref() {
             pplx_space_guest_config::admit_guest_config(

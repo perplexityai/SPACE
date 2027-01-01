@@ -6,7 +6,7 @@
 //! [`TlsInterceptionExemptions::from_environment`],
 //! [`TlsInterceptionExemptions::from_config`] and [`compose`] are pure.
 
-use crate::{EgressDestinationV1, NetworkPolicyV1};
+use crate::{EgressDestinationV1, NetworkPolicyV1, two_label_wildcard_exemption};
 
 pub const ENV_VAR: &str = "SPACE_TLS_INTERCEPTION_EXEMPTIONS";
 
@@ -23,7 +23,7 @@ pub enum TlsInterceptionExemptionsConfigError {
     Json(#[source] serde_json::Error),
     #[error("{ENV_VAR} must contain at least one destination; unset it to disable exemptions")]
     Empty,
-    #[error("{ENV_VAR} accepts only domain and wildcard_domain destinations")]
+    #[error("{ENV_VAR} accepts only domain and *.example.com wildcard_domain destinations")]
     UnsupportedDestination,
 }
 
@@ -49,7 +49,8 @@ impl TlsInterceptionExemptions {
                 destination,
                 EgressDestinationV1::Domain(_) | EgressDestinationV1::WildcardDomain(_)
             )
-        }) {
+        }) || two_label_wildcard_exemption(&destinations).is_some()
+        {
             return Err(TlsInterceptionExemptionsConfigError::UnsupportedDestination);
         }
         Ok(Self { destinations })

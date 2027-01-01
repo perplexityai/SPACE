@@ -106,6 +106,10 @@ fn parse_e2b_network_policy(
         .map_err(|error| E2bApiError::bad_request(format!("invalid network.policy: {error}")))?;
         // Refused here, before create or fork resolves the template or its owner.
         crate::controllers::ensure_no_egress_forward_rules(&policy, E2bApiError::bad_request)?;
+        crate::controllers::ensure_two_label_wildcard_domains_allowed(
+            &policy,
+            E2bApiError::bad_request,
+        )?;
         return Ok(Some(policy));
     }
 
@@ -120,6 +124,12 @@ fn parse_e2b_network_policy(
             ));
         }
         None => {}
+    }
+    if let Some(policy) = policy.as_ref() {
+        crate::controllers::ensure_two_label_wildcard_domains_allowed(
+            policy,
+            E2bApiError::bad_request,
+        )?;
     }
     Ok(policy)
 }

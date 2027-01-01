@@ -381,3 +381,18 @@ fn persisted_selection_reads_back_saved_names() {
         "profile names must contain 1 to 255 lowercase letters, digits, or hyphens"
     );
 }
+
+#[test]
+fn detects_two_label_wildcard_domains_in_profiles() {
+    let single_label = EgressProfiles::from_config(
+        r#"{"relay":{"allow":[{"wildcard_domain":"*.example.test","ports":"443"}]}}"#,
+    )
+    .unwrap();
+    assert!(!single_label.has_two_label_wildcard_domains());
+
+    let two_label = EgressProfiles::from_config(
+        r#"{"relay":{"allow":[{"wildcard_domain":"*.*.example.test","ports":"443"}]}}"#,
+    )
+    .unwrap();
+    assert!(two_label.has_two_label_wildcard_domains());
+}

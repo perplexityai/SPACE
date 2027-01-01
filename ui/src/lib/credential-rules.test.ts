@@ -54,6 +54,14 @@ test('wildcards match normalized subdomains but not the apex', () => {
   assert.equal(credentialHostDecision(wildcardPolicy, WILDCARD_APEX).reason, 'default_deny');
 });
 
+test('two-label wildcards need two or more labels below the suffix', () => {
+  const wildcardPolicy = policy({ allow: [{ wildcard_domain: '*.*.svc.example.com' }] });
+
+  assert.equal(credentialHostDecision(wildcardPolicy, 'a.b.svc.example.com').reason, 'explicit_allow');
+  assert.equal(credentialHostDecision(wildcardPolicy, 'b.svc.example.com').reason, 'default_deny');
+  assert.equal(credentialHostDecision(wildcardPolicy, 'svc.example.com').reason, 'default_deny');
+});
+
 test('unmatched hosts follow the configured default action', () => {
   assert.equal(
     credentialHostDecision(policy({ defaultAction: 'allow' }), UNMATCHED_HOST).reason,

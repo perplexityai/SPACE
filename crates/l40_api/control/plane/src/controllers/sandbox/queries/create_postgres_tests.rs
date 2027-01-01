@@ -4673,3 +4673,133 @@ async fn create_rejects_egress_forward_rules_before_persisting() -> TestResult {
     assert_eq!(created, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn create_rejects_direct_and_profile_generated_two_label_wildcard_when_flag_is_off()
+-> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        None,
+    )]) {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let release_id = insert_template_release(&db.pool, "seed", "sha256:two-label-off").await?;
+    insert_template_release_tag(&db.pool, release_id, "seed", "latest").await?;
+
+    // Explicit `*.*.` policy on create.
+    let controller = direct_sandbox_controller(&db.pool);
+    let mut direct_req = pooled_create_request(
+        "two-label-direct-off",
+        Some(crate::test_support::policy_with_two_label_wildcard_domain()),
+    );
+    direct_req.boot_mode = Some("cold".to_string());
+    direct_req.template = Some("seed:latest".parse()?);
+    let error = controller
+        .create(
+            &Db::from(db.pool.clone()),
+            &actor,
+            &direct_req,
+            SandboxApiMetricIdentity::native("create"),
+            FederatedSandboxCreateContext::new(None, None, Tenant::Unset),
+            crate::controllers::substrate::ActivationClient::Native,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.to_string(),
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
+
+    // Profile-generated `*.*.` policy (no explicit `*.*.` on request).
+    let profiles = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{"relay":{"allow":[{"wildcard_domain":"*.*.relay.example.test","ports":"443"}]}}"#,
+    )?;
+    let selection = profiles.select(Some("+relay"), true)?;
+    let profile_controller = direct_sandbox_controller(&db.pool).with_egress_profiles(profiles);
+    let mut profile_req = pooled_create_request(
+        "two-label-profile-off",
+        Some(pplx_space_net_common::NetworkPolicyV1::deny_all()),
+    );
+    profile_req.boot_mode = Some("cold".to_string());
+    profile_req.template = Some("seed:latest".parse()?);
+    let owner = test_federated_owner("8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a11")?;
+    let grant = test_service_grant()?;
+    let error = profile_controller
+        .create(
+            &Db::from(db.pool.clone()),
+            &actor,
+            &profile_req,
+            SandboxApiMetricIdentity::native("create"),
+            FederatedSandboxCreateContext::new(Some(&owner), Some(&grant), Tenant::Unset)
+                .with_egress_profiles(Some(&selection)),
+            crate::controllers::substrate::ActivationClient::Native,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.to_string(),
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    );
+
+    let created = admin_listed(
+        &db.pool,
+        AdminListFilter {
+            user_id: Some(actor.id),
+            ..AdminListFilter::default()
+        },
+    )
+    .await?;
+    assert_eq!(created, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_admits_profile_generated_two_label_wildcard_when_flag_is_on() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[(
+        crate::controllers::TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV,
+        Some(std::ffi::OsStr::new("true")),
+    )]) {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let release_id = insert_template_release(&db.pool, "seed", "sha256:two-label-on").await?;
+    insert_template_release_tag(&db.pool, release_id, "seed", "latest").await?;
+    let profiles = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{"relay":{"allow":[{"wildcard_domain":"*.*.relay.example.test","ports":"443"}]}}"#,
+    )?;
+    let selection = profiles.select(Some("+relay"), true)?;
+    let controller = direct_sandbox_controller(&db.pool).with_egress_profiles(profiles);
+    let mut req = pooled_create_request(
+        "two-label-profile-on",
+        Some(pplx_space_net_common::NetworkPolicyV1::deny_all()),
+    );
+    req.boot_mode = Some("cold".to_string());
+    req.template = Some("seed:latest".parse()?);
+    let owner = test_federated_owner("8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a12")?;
+    let grant = test_service_grant()?;
+    let error = controller
+        .create(
+            &Db::from(db.pool.clone()),
+            &actor,
+            &req,
+            SandboxApiMetricIdentity::native("create"),
+            FederatedSandboxCreateContext::new(Some(&owner), Some(&grant), Tenant::Unset)
+                .with_egress_profiles(Some(&selection)),
+            crate::controllers::substrate::ActivationClient::Native,
+        )
+        .await
+        .unwrap_err();
+    // With no ready node in the test pool, create reaches substrate placement
+    // and fails there (503), proving it passed the two-label wildcard intake check.
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert!(
+        error.to_string().starts_with("no cached-ready worker"),
+        "{error}"
+    );
+    Ok(())
+}

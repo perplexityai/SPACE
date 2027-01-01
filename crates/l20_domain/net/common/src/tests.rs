@@ -1663,6 +1663,23 @@ fn forward_rule_destination_is_not_exempt() {
 
 #[cfg(feature = "serde")]
 #[test]
+fn two_label_wildcards_decode_as_egress_rules_but_not_as_tls_exemptions() {
+    let wildcard = || EgressDestinationV1::WildcardDomain("*.*.svc.example.test".parse().unwrap());
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.egress.allow = vec![wildcard().into()];
+    policy.egress.deny = vec![wildcard()];
+    assert_eq!(decodes(&policy), policy);
+
+    policy.tls_interception = TlsInterception::On;
+    policy.tls_interception_exemptions = vec![wildcard()];
+    assert_rejected(
+        &policy,
+        NetworkPolicyValidationError::TwoLabelWildcardExemption("*.*.svc.example.test".into()),
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
 fn forward_rules_reject_address_exemptions() {
     for exemption in [
         EgressDestinationV1::Ip("198.51.100.7".parse().unwrap()),
@@ -1857,4 +1874,49 @@ fn forward_rule_id_is_visible_ascii_within_the_limit() {
     let mut policy = forward_rule_policy();
     policy.egress.forward_rules[0].rule_id = "a".repeat(MAX_FORWARD_RULE_ID_BYTES);
     decodes(&policy);
+}
+
+#[test]
+fn detects_two_label_wildcard_domains_in_allow_and_deny() {
+    assert!(!NetworkPolicyV1::deny_all().has_two_label_wildcard_domains());
+    let single_label = NetworkPolicyV1 {
+        egress: EgressPolicyV1::new(
+            EgressDefaultAction::Deny,
+            vec![EgressDestinationV1::WildcardDomain(
+                "*.example.com".parse().unwrap(),
+            )],
+            vec![EgressDestinationV1::Domain(
+                "a.example.com".parse().unwrap(),
+            )],
+        )
+        .unwrap(),
+        ..NetworkPolicyV1::deny_all()
+    };
+    assert!(!single_label.has_two_label_wildcard_domains());
+
+    let allow_two_label = NetworkPolicyV1 {
+        egress: EgressPolicyV1::new(
+            EgressDefaultAction::Deny,
+            vec![EgressDestinationV1::WildcardDomain(
+                "*.*.example.com".parse().unwrap(),
+            )],
+            vec![],
+        )
+        .unwrap(),
+        ..NetworkPolicyV1::deny_all()
+    };
+    assert!(allow_two_label.has_two_label_wildcard_domains());
+
+    let deny_two_label = NetworkPolicyV1 {
+        egress: EgressPolicyV1::new(
+            EgressDefaultAction::Allow,
+            vec![],
+            vec![EgressDestinationV1::WildcardDomain(
+                "*.*.example.com".parse().unwrap(),
+            )],
+        )
+        .unwrap(),
+        ..NetworkPolicyV1::allow_all()
+    };
+    assert!(deny_two_label.has_two_label_wildcard_domains());
 }

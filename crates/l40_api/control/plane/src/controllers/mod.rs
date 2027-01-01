@@ -31,6 +31,22 @@ pub(crate) use pplx_space_substrate::pool_store_error;
 /// The forwarding path does not exist yet, so every writer refuses a policy
 /// that names a forward rule. The forward-rule write gate replaces this check.
 pub use pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED;
+/// Two-label wildcard domains (`*.*.example.com`) are gated at policy intake
+/// until every reader has upgraded and `SPACE_TWO_LABEL_WILDCARD_DOMAIN_ENABLED`
+/// is turned on.
+pub use pplx_space_net_common::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED;
+
+/// Process switch gating policy intake of two-label wildcard domains
+/// (`*.*.example.com`). Off by default so mixed-version rollouts do not write
+/// patterns older readers (Sandbox Manager, Template Manager, gateway, API
+/// listings, or queued executors) cannot parse.
+pub const TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV: &str = "SPACE_TWO_LABEL_WILDCARD_DOMAIN_ENABLED";
+
+/// Whether policy intake admits two-label wildcard domains (`*.*.example.com`);
+/// see [`TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV`].
+pub fn two_label_wildcard_domain_enabled() -> bool {
+    pplx_space_env_vars::env_flag_var(TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV, false)
+}
 
 /// Refuses a policy carrying forward rules. Each caller passes the
 /// constructor for its own bad-request error.
@@ -40,6 +56,18 @@ pub fn ensure_no_egress_forward_rules<E>(
 ) -> Result<(), E> {
     if policy.has_egress_forward_rules() {
         return Err(bad_request(EGRESS_FORWARD_RULES_NOT_SUPPORTED));
+    }
+    Ok(())
+}
+
+/// Refuses a policy carrying two-label wildcard domains while
+/// [`TWO_LABEL_WILDCARD_DOMAIN_ENABLED_ENV`] is off.
+pub fn ensure_two_label_wildcard_domains_allowed<E>(
+    policy: &pplx_space_net_common::NetworkPolicyV1,
+    bad_request: impl FnOnce(&'static str) -> E,
+) -> Result<(), E> {
+    if policy.has_two_label_wildcard_domains() && !two_label_wildcard_domain_enabled() {
+        return Err(bad_request(TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED));
     }
     Ok(())
 }

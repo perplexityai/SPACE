@@ -401,6 +401,30 @@ pub(crate) async fn create_native_sandbox_operation(
             return Err(PublicApiError::request_limit(refusal));
         }
     }
+    match check_two_label_wildcard_or_resolve_existing(
+        &store,
+        org_id,
+        &idempotency,
+        request.network_policy.as_ref(),
+    )
+    .await?
+    {
+        TwoLabelWildcardCheckOutcome::Allowed => {}
+        TwoLabelWildcardCheckOutcome::Existing(operation_id) => {
+            if let Some(context) = &federated_create {
+                store
+                    .renew_queued_native_create_grant(org_id, actor_user_id, operation_id, context)
+                    .await?;
+            }
+            return sandbox_operation_response(&store, org_id, operation_id).await;
+        }
+        TwoLabelWildcardCheckOutcome::Conflict => {
+            return Err(PublicApiError::idempotency_conflict(
+                "idempotency key was already used with a different request body",
+            ));
+        }
+        TwoLabelWildcardCheckOutcome::Refused(refusal) => return Err(refusal),
+    }
     let cold_inline = inline;
     let inline = pool_claims
         .as_ref()
@@ -1029,14 +1053,7 @@ pub async fn update_sandbox(
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
     ensure_sandbox_owner(&state.pool, org.id, sandbox_id).await?;
     let fingerprint = update_request_fingerprint(sandbox_id, &request)?;
-    let resources = request.resources.clone();
     let sandbox_id_string = sandbox_id.to_string();
-    let payload_json = UpdateSandboxOperationPayload {
-        sandbox_id,
-        request,
-        legacy_guest_config: None,
-    }
-    .into_json();
 
     let store = PublicOperationStore::new(state.pool.clone());
     let idempotency = CreatePublicOperationIdempotency {
@@ -1050,7 +1067,7 @@ pub async fn update_sandbox(
         org.id,
         ApiProduct::Native,
         &idempotency,
-        resources.as_ref(),
+        request.resources.as_ref(),
         state.sandbox_resource_limits,
     )
     .await?
@@ -1069,6 +1086,33 @@ pub async fn update_sandbox(
             return Err(PublicApiError::request_limit(refusal));
         }
     }
+    let updated_policy = match &request.network_policy {
+        Some(pplx_space_public_api::SandboxNetworkPolicyPatch::Set { policy }) => Some(policy),
+        Some(pplx_space_public_api::SandboxNetworkPolicyPatch::InheritTemplateDefault) | None => {
+            None
+        }
+    };
+    match check_two_label_wildcard_or_resolve_existing(&store, org.id, &idempotency, updated_policy)
+        .await?
+    {
+        TwoLabelWildcardCheckOutcome::Allowed => {}
+        TwoLabelWildcardCheckOutcome::Existing(operation_id) => {
+            let response = sandbox_operation_response(&store, org.id, operation_id).await?;
+            return Ok((StatusCode::ACCEPTED, Json(response)));
+        }
+        TwoLabelWildcardCheckOutcome::Conflict => {
+            return Err(PublicApiError::idempotency_conflict(
+                "idempotency key was already used with a different request",
+            ));
+        }
+        TwoLabelWildcardCheckOutcome::Refused(refusal) => return Err(refusal),
+    }
+    let payload_json = UpdateSandboxOperationPayload {
+        sandbox_id,
+        request,
+        legacy_guest_config: None,
+    }
+    .into_json();
     let result = store
         .create_operation(CreatePublicOperation {
             org_id: org.id,
@@ -1504,6 +1548,50 @@ fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicA
     }
     pplx_space_public_api::limits::validate_update_request(request, ResourceLimits::default())
         .map_err(PublicApiError::request_limit)
+}
+
+enum TwoLabelWildcardCheckOutcome {
+    Allowed,
+    Existing(OperationId),
+    Conflict,
+    Refused(PublicApiError),
+}
+
+/// Checks the deployment-toggled two-label wildcard switch only for new
+/// operations so an exact retry still replays its recorded operation after an
+/// operator turns the switch off.
+async fn check_two_label_wildcard_or_resolve_existing(
+    store: &PublicOperationStore,
+    org_id: OrgId,
+    idempotency: &CreatePublicOperationIdempotency<'_>,
+    policy: Option<&pplx_space_net_common::NetworkPolicyV1>,
+) -> Result<TwoLabelWildcardCheckOutcome, PublicApiError> {
+    let Some(policy) = policy else {
+        return Ok(TwoLabelWildcardCheckOutcome::Allowed);
+    };
+    let Err(refusal) = crate::controllers::ensure_two_label_wildcard_domains_allowed(
+        policy,
+        PublicApiError::bad_request,
+    ) else {
+        return Ok(TwoLabelWildcardCheckOutcome::Allowed);
+    };
+    let admission = store
+        .begin_operation_admission(org_id, ApiProduct::Native, idempotency)
+        .await?;
+    match admission.observation().clone() {
+        ObservePublicOperationIdempotency::Existing(operation_id) => {
+            admission.finish().await?;
+            Ok(TwoLabelWildcardCheckOutcome::Existing(operation_id))
+        }
+        ObservePublicOperationIdempotency::Conflict { .. } => {
+            drop(admission);
+            Ok(TwoLabelWildcardCheckOutcome::Conflict)
+        }
+        ObservePublicOperationIdempotency::Missing => {
+            drop(admission);
+            Ok(TwoLabelWildcardCheckOutcome::Refused(refusal))
+        }
+    }
 }
 
 pub(super) fn request_fingerprint(

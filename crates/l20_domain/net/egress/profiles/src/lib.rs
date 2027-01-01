@@ -135,6 +135,11 @@ pub enum EgressProfilesConfigError {
     Environment(#[source] std::env::VarError),
     #[error("invalid {ENV_VAR}: {0}")]
     Json(#[from] serde_json::Error),
+    #[error(
+        "invalid {ENV_VAR}: {}",
+        pplx_space_net_common::TWO_LABEL_WILDCARD_DOMAIN_NOT_ENABLED
+    )]
+    TwoLabelWildcardNotEnabled,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -182,6 +187,24 @@ impl EgressProfiles {
 
     pub fn from_config(raw: &str) -> Result<Self, EgressProfilesConfigError> {
         Ok(serde_json::from_str(raw)?)
+    }
+
+    /// Whether any configured profile references a two-label wildcard domain (`*.*.suffix`).
+    pub fn has_two_label_wildcard_domains(&self) -> bool {
+        self.0.values().any(|profile| {
+            profile
+                .allow
+                .iter()
+                .map(EgressAllowV1::destination)
+                .chain(profile.tls_interception_exemptions.iter())
+                .any(|destination| {
+                    matches!(
+                        destination,
+                        EgressDestinationV1::WildcardDomain(wildcard)
+                            if wildcard.requires_two_labels()
+                    )
+                })
+        })
     }
 
     pub fn select(

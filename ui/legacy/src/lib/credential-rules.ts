@@ -25,8 +25,12 @@ function destinationMatchesHost(
     return normalizeDomain(destination.domain) === host;
   }
   if ('wildcard_domain' in destination) {
-    const suffix = normalizeDomain(destination.wildcard_domain).replace(/^\*\./, '');
-    return host !== suffix && host.endsWith(`.${suffix}`);
+    // `*.*.suffix` needs two or more labels below the suffix, `*.suffix` one.
+    const pattern = normalizeDomain(destination.wildcard_domain);
+    const twoLabels = pattern.startsWith('*.*.');
+    const suffix = twoLabels ? pattern.slice(4) : pattern.replace(/^\*\./, '');
+    if (host === suffix || !host.endsWith(`.${suffix}`)) return false;
+    return !twoLabels || host.slice(0, -suffix.length - 1).includes('.');
   }
   return false;
 }

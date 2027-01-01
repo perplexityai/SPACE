@@ -107,3 +107,17 @@ fn override_takes_precedence_over_template() {
 fn invalid_config_is_rejected(#[case] raw: &str) {
     TlsInterceptionExemptions::from_environment(Ok(raw.to_owned())).unwrap_err();
 }
+
+#[test]
+fn deployment_config_rejects_two_label_wildcard_as_unsupported_destination() {
+    let error =
+        TlsInterceptionExemptions::from_config(r#"[{"wildcard_domain":"*.*.example.test"}]"#)
+            .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            TlsInterceptionExemptionsConfigError::UnsupportedDestination
+        ),
+        "unexpected error: {error}"
+    );
+}

@@ -19,7 +19,8 @@ Both processes validate this configuration at initialization, including
 cluster-controller standbys before leader election. Unset means disabled;
 empty, malformed, invalid-domain, and non-hostname destinations fail startup.
 There is no built-in destination list. Wildcards match leading-label suffixes,
-not arbitrary patterns, and do not match the suffix's apex domain.
+not arbitrary patterns, and do not match the suffix's apex domain. Only the
+`*.example.com` form is accepted here; `*.*.example.com` fails startup.
 
 For sandbox creation and network-policy updates, configured destinations are
 appended only when the effective policy has `tls_interception: "on"`. Existing
