@@ -3,6 +3,7 @@ use pplx_space_env_vars::{Environment, ProcessEnvironment};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::Display;
 use std::io::{self, Write};
@@ -46,6 +47,50 @@ static POSTGRES_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../../../
 static SHARED_POSTGRES: OnceCell<Mutex<Weak<SharedPostgres>>> = OnceCell::const_new();
 
 pub type TestDbResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+/// Fail when the migration files in `directory` differ from the ones this build
+/// embedded. Cargo rebuilds this library after a migration edit, but builds the
+/// nextest setup binary only when this package is selected, so a stale binary
+/// would migrate the template from old SQL and let tests pass against it.
+pub async fn check_postgres_migrations_current(directory: &Path) -> TestDbResult<()> {
+    check_migrations_current(&POSTGRES_MIGRATOR, directory).await
+}
+
+async fn check_migrations_current(
+    built: &sqlx::migrate::Migrator,
+    directory: &Path,
+) -> TestDbResult<()> {
+    let current = sqlx::migrate::Migrator::new(directory).await?;
+    let (built, current) = (migration_hashes(built), migration_hashes(&current));
+    let changed: BTreeSet<i64> = built
+        .symmetric_difference(&current)
+        .map(|(version, ..)| *version)
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    Err(FixtureError::boxed(format!(
+        "stale nextest setup binary: migration versions {changed:?} in {} differ from the ones \
+         it was built with; run `cargo build -p pplx-space-db-test-fixtures --bin \
+         space-nextest-postgres-setup`, then run the tests again",
+        directory.display()
+    )))
+}
+
+/// Version, direction, description and content checksum of each migration.
+fn migration_hashes(migrator: &sqlx::migrate::Migrator) -> BTreeSet<(i64, bool, String, Vec<u8>)> {
+    migrator
+        .iter()
+        .map(|migration| {
+            (
+                migration.version,
+                migration.migration_type.is_down_migration(),
+                migration.description.to_string(),
+                migration.checksum.to_vec(),
+            )
+        })
+        .collect()
+}
 
 /// Names the [`SchemaVariant`] the migrated template takes on. Unset or empty
 /// leaves the template exactly as the migrations make it.
