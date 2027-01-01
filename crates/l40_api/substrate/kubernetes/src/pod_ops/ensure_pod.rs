@@ -360,6 +360,43 @@ impl KubernetesSubstrate {
         ))
     }
 
+    /// The Pod at `claim`'s name, read from the API, when this materialization
+    /// may reuse it ([`Self::stale_pod_reason_for_execution`]). It writes
+    /// nothing.
+    async fn reusable_execution_pod(
+        &self,
+        sandbox: &Sandbox,
+        claim: &SandboxExecutionClaim,
+        suspend_restore_storage_uri: Option<&str>,
+        (upgrade, upgrade_kept): (Option<&PodUpgrade>, bool),
+    ) -> Result<Option<Arc<SandboxPodView>>, SubstrateError> {
+        let Some(pod) = fetch_sandbox_pod_uncached(&self.k8s, &claim.row.pod_name)
+            .await
+            .map_err(|err| kube_error_for_substrate("failed to read the execution's pod", err))?
+        else {
+            return Ok(None);
+        };
+        if !pod_matches_execution_generation(&pod, sandbox.id, claim.row.generation) {
+            return Ok(None);
+        }
+        if let Some(recorded_uid) = claim.row.pod_uid.as_ref()
+            && pod.uid() != Some(recorded_uid.as_str())
+        {
+            return Ok(None);
+        }
+        let stale = self
+            .stale_pod_reason_for_execution(
+                sandbox,
+                claim,
+                &pod,
+                suspend_restore_storage_uri,
+                upgrade,
+                upgrade_kept,
+            )
+            .await?;
+        Ok(stale.is_none().then_some(pod))
+    }
+
     pub(super) async fn del_revoked_if_match(
         &self,
         (id, r, op): (SandboxId, &SandboxExecutionRow, &'static str),
@@ -665,16 +702,15 @@ impl KubernetesSubstrate {
             state: UpgradePod::MayRun,
             unsent_fresh_pod: None,
         };
-        let materialized = self
-            .materialize_pod(
-                sandbox,
-                restore,
-                suspend_restore_source_node,
-                suspend_restore_storage_uri,
-                ownership,
-                &mut witness,
-            )
-            .await;
+        let materialized = Box::pin(self.materialize_pod(
+            sandbox,
+            restore,
+            suspend_restore_source_node,
+            suspend_restore_storage_uri,
+            ownership,
+            &mut witness,
+        ))
+        .await;
         let Err(error) = materialized else {
             return Ok(());
         };
@@ -717,17 +753,16 @@ impl KubernetesSubstrate {
                 charge.pin_live_pod_may_exist();
             }
         };
-        let result = self
-            .ensure_pod_inner(
-                sandbox,
-                restore,
-                suspend_restore_source_node,
-                suspend_restore_storage_uri,
-                ownership,
-                witness,
-                &mark_pod_materialization,
-            )
-            .await;
+        let result = Box::pin(self.ensure_pod_inner(
+            sandbox,
+            restore,
+            suspend_restore_source_node,
+            suspend_restore_storage_uri,
+            ownership,
+            witness,
+            &mark_pod_materialization,
+        ))
+        .await;
         if matches!(
             result,
             Err(SubstrateError::ActivationInFlight {
@@ -1267,17 +1302,16 @@ impl KubernetesSubstrate {
                         pod_client.as_ref(),
                         runtime_upgrade.as_ref(),
                     );
-                    let redriven = Box::pin(
-                        self.redrive_unschedulable_restore_cross_node_with_predecessor(
+                    let redriven =
+                        Box::pin(self.redrive_unschedulable_restore_cross_node_with_absence(
                             crate::metrics::sandbox::restore::RedrivePath::Retry,
                             &sandbox,
                             &claim,
                             claim_lifecycle,
                             src,
-                            who,
-                        ),
-                    )
-                    .await;
+                            (who, None),
+                        ))
+                        .await;
                     // A failed re-drive may have left its successor pod
                     // behind (an unconfirmed create, or a failed cleanup),
                     // so any re-drive error keeps the count rather than
@@ -2075,6 +2109,7 @@ impl KubernetesSubstrate {
             .pod_network_policy_for_build(sandbox.id, build, &claim, restore_lease_token)
             .await?;
         let expected_network_policy_ref = network_policy.expected_ref(sandbox.id, build)?;
+        let egress_forward_rules = network_policy.policy.has_egress_forward_rules();
         let network_policy_generation = network_policy.generation;
         let network_policy_json = serde_json::to_string(&network_policy.policy).map_err(|err| {
             SubstrateError::Failed {
@@ -2083,6 +2118,91 @@ impl KubernetesSubstrate {
         })?;
         ensure_network_policy_annotation_size(&network_policy_json)?;
         let sandbox_owner = self.store.sandbox_owner_for_user(sandbox.user_id);
+        let pod_inputs = SandboxPodRequestInputs {
+            sandbox_owner: &sandbox_owner,
+            auto_lifecycle_json: &auto_lifecycle_json,
+            network_policy_json: &network_policy_json,
+            network_policy_generation,
+            expected_network_policy_ref,
+            egress_forward_rules,
+            node_group_placement: node_group_placement.placement(),
+            environment,
+            client_id: pod_client.as_ref(),
+        };
+        // An execution this call didn't claim may already have its Pod, which
+        // the Pod cache may not hold yet. With no node for a new Pod, the pass
+        // goes on with that one if it may be reused. An execution left active
+        // with no such Pod has its restore's fence expired, so the next retry
+        // takes it over at once.
+        if egress_forward_rules
+            && let Err(refusal) = self.egress_forward_rules_placement_for_build(
+                &sandbox,
+                &claim.row,
+                pod_inputs.clone(),
+                pod_create_context,
+            )
+        {
+            if !claim.created {
+                if suspend_restore_source_node.is_some() || suspend_restore_storage_uri.is_some() {
+                    Box::pin(
+                        self.sweep_lingering_prior_generation_pods(
+                            sandbox.id,
+                            claim.row.generation,
+                        ),
+                    )
+                    .await?;
+                }
+                if let Some(existing) = Box::pin(self.reusable_execution_pod(
+                    &sandbox,
+                    &claim,
+                    suspend_restore_storage_uri,
+                    (runtime_upgrade.as_ref(), runtime_upgrade_kept),
+                ))
+                .await?
+                {
+                    let mut live = live;
+                    mark_pod_materialization();
+                    mark_pod_may_exist(&mut live);
+                    witness.unsent_fresh_pod = None;
+                    witness.state =
+                        if existing.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) {
+                            UpgradePod::MayRun
+                        } else {
+                            UpgradePod::Absent
+                        };
+                    Box::pin(self.hydrate_execution_pod(
+                        sandbox.id,
+                        &claim,
+                        restore_lease_token,
+                        runtime_upgrade.as_ref(),
+                        &existing,
+                    ))
+                    .await?;
+                    return Ok(());
+                }
+                if let Some(token) = restore_lease_token
+                    && let Err(error) = self
+                        .store
+                        .expire_unsent_user_restore_fence(sandbox_id, token)
+                        .await
+                {
+                    tracing::warn!(
+                        %sandbox_id,
+                        %error,
+                        "could not expire the restore's dispatch fence after a pod placement \
+                         refusal; the fence ends at its own expiry"
+                    );
+                }
+            }
+            return self
+                .retire_unmaterialized_claim_on_error(
+                    &sandbox,
+                    &claim,
+                    Err(refusal),
+                    "the egress-forward-rules node",
+                )
+                .await;
+        }
 
         // Sweep of lingering older-generation pods before a restore create — a
         // create prerequisite, not best-effort. An interrupted re-drive can
@@ -2159,25 +2279,12 @@ impl KubernetesSubstrate {
         witness.unsent_fresh_pod = None;
         let pod_result = create_sandbox_pod(
             &self.k8s,
-            self.sandbox_pod_request(
-                &sandbox,
-                &claim.row,
-                SandboxPodRequestInputs {
-                    sandbox_owner: &sandbox_owner,
-                    auto_lifecycle_json: &auto_lifecycle_json,
-                    network_policy_json: &network_policy_json,
-                    network_policy_generation,
-                    expected_network_policy_ref,
-                    node_group_placement: node_group_placement.placement(),
-                    environment,
-                    client_id: pod_client.as_ref(),
-                },
-                pod_create_context,
-            ),
+            self.sandbox_pod_request(&sandbox, &claim.row, pod_inputs, pod_create_context),
         )
-        .await;
+        .await
+        .map(|pod| (Arc::new(pod), true));
         let (pod, created) = match pod_result {
-            Ok(pod) => (Arc::new(pod), true),
+            Ok(found) => found,
             Err(err) if matches!(&err, kube::Error::Api(resp) if resp.code == 409) => {
                 let execution = &claim.row;
                 let pod_name = execution.pod_name.clone();
@@ -2532,18 +2639,27 @@ impl KubernetesSubstrate {
                         pod_client.as_ref(),
                         runtime_upgrade.as_ref(),
                     );
-                    match Box::pin(
-                        self.redrive_unschedulable_restore_cross_node_with_predecessor(
+                    let mut redrive_upgrade_absent = false;
+                    let redrive_outcome =
+                        Box::pin(self.redrive_unschedulable_restore_cross_node_with_absence(
                             crate::metrics::sandbox::restore::RedrivePath::FreshCreate,
                             &sandbox,
                             &claim,
                             claim_lifecycle,
                             src,
-                            who,
-                        ),
-                    )
-                    .await?
-                    {
+                            (who, Some(&mut redrive_upgrade_absent)),
+                        ))
+                        .await;
+                    let redrive_outcome = match redrive_outcome {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            if redrive_upgrade_absent && claim.created && !runtime_upgrade_kept {
+                                witness.state = UpgradePod::Absent;
+                            }
+                            return Err(error);
+                        }
+                    };
+                    match redrive_outcome {
                         RedriveOutcome::Redriven(cross_node_pod) => {
                             // Preserve `local_snapshot_present` (the source
                             // still held local bytes) so the metric

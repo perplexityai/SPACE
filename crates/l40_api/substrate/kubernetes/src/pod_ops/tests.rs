@@ -2041,6 +2041,127 @@ mod stopped_restore_plan_tests {
         }
         Ok(())
     }
+
+    /// Runs the drain's re-placement of a stopped evacuation whose network
+    /// policy has egress forward rules, into the `blue` rollout cohort, with
+    /// `node` the only cached node, and returns its result and the Pods it
+    /// created. The earlier execution ran on `drained-node`, which the Pod
+    /// excludes by name.
+    async fn forward_rules_re_placement(
+        node: k8s_openapi::api::core::v1::Node,
+    ) -> Result<
+        (Result<(), SubstrateError>, Vec<serde_json::Value>),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
+        let substrate = crate::test_fixtures::substrate_with_store_client_proxy_port_pods_and_nodes(
+            pool.clone(),
+            mock_kubernetes_client(Arc::clone(&captured_pod_creates)),
+            pplx_space_sandbox_pod::DEFAULT_SANDBOX_PROXY_PORT,
+            Vec::new(),
+            vec![node],
+        );
+        let uri = "s3://space-test/re-placed-forward-rules-disk?region=us-east-1";
+        let sandbox_id = stopped_re_placement_backoff_row(&pool, &substrate, uri).await?;
+        sqlx::query(pplx_space_sql_locator::sql!(
+            "UPDATE sandboxes
+                SET network_policy_override_json = $1,
+                    network_policy_generation = 4
+              WHERE id = $2"
+        ))
+        .bind(serde_json::to_value(
+            crate::tests::egress_forward_rules_placement::forward_rules_policy()?,
+        )?)
+        .bind(sandbox_id)
+        .execute(&pool)
+        .await?;
+        let cohort = EvacuationPlacement::from_parts("space.example/cohort", "blue")
+            .expect("a non-empty cohort is a placement");
+        let result = substrate
+            .restore_evacuated_execution(
+                crate::metrics::sandbox::api::SandboxApiMetricIdentity::ecw("evacuation"),
+                sandbox_id,
+                BLOCKING_START,
+                Some(&cohort),
+                SandboxLifecycle::Stopped,
+            )
+            .await;
+        let pods = captured_pod_creates.lock().unwrap().clone();
+        Ok((result, pods))
+    }
+
+    /// A ready sandbox node that publishes the forward-rules label, in
+    /// `cohort` and carrying that cohort's `NoSchedule` taint.
+    fn forward_rules_node(name: &str, cohort: &str) -> k8s_openapi::api::core::v1::Node {
+        let mut labels = pplx_space_sandbox_pod::SandboxPodConfigValues::default()
+            .base_node_selector()
+            .into_labels();
+        labels.insert(
+            pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL.to_string(),
+            pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL_VALUE.to_string(),
+        );
+        labels.insert("space.example/cohort".to_string(), cohort.to_string());
+        let mut node = (*crate::test_fixtures::node_with_network_slots(
+            name,
+            labels,
+            Some(8),
+            None,
+            true,
+            false,
+        ))
+        .clone();
+        if let Some(spec) = node.spec.as_mut() {
+            spec.taints = Some(vec![k8s_openapi::api::core::v1::Taint {
+                key: "space.example/cohort".to_string(),
+                value: Some(cohort.to_string()),
+                effect: "NoSchedule".to_string(),
+                ..Default::default()
+            }]);
+        }
+        node
+    }
+
+    /// The only labeled node is outside the rollout cohort, or is the node
+    /// the earlier execution ran on, which the Pod excludes: either way the
+    /// Pod's required node affinity refuses the re-placement before its Pod is
+    /// created. One labeled node in the cohort gets the Pod. Every node
+    /// carries a cohort taint, which the check doesn't evaluate.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_forward_rules_re_placement_needs_a_labeled_node_its_pod_admits() -> TestResult {
+        for (case, node) in [
+            (
+                "outside the cohort",
+                forward_rules_node("fresh-node", "green"),
+            ),
+            (
+                "excluded by name",
+                forward_rules_node("drained-node", "blue"),
+            ),
+        ] {
+            let (result, pods) = forward_rules_re_placement(node).await?;
+            assert!(
+                matches!(&result, Err(SubstrateError::Unavailable { message })
+                    if message.contains(pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL)),
+                "{case}: {result:?}"
+            );
+            assert!(
+                pods.is_empty(),
+                "{case}: no Pod is created, got {}",
+                pods.len()
+            );
+        }
+
+        let (result, pods) =
+            forward_rules_re_placement(forward_rules_node("fresh-node", "blue")).await?;
+        assert_eq!(
+            pods.len(),
+            1,
+            "the labeled cohort node gets the Pod (result: {result:?})"
+        );
+        Ok(())
+    }
 }
 
 #[tokio::test]

@@ -50,7 +50,7 @@ impl KubernetesSubstrate {
         let gpu_requested = request
             .gpu
             .is_some_and(pplx_space_substrate::GpuExecutionSpec::is_enabled);
-        let result = self.execute_create_execution_inner(request).await;
+        let result = Box::pin(self.execute_create_execution_inner(request)).await;
         if gpu_requested {
             let outcome = match &result {
                 Ok(_) => crate::metrics::gpu::GpuAdmissionOutcome::Admitted,
@@ -62,6 +62,22 @@ impl KubernetesSubstrate {
             crate::metrics::gpu::admission(outcome);
         }
         result
+    }
+
+    /// The environment a cold create's Pod boots: the fork source's disk
+    /// artifact's, or else the requested template build's.
+    async fn cold_pod_environment(
+        &self,
+        request: &CreateExecutionRequest<'_>,
+    ) -> Result<Option<pplx_space_sandbox_pod::PodEnvironment>, SubstrateError> {
+        match (&request.restore_from, request.template_ref.content_hash) {
+            (Some(restore), _) => self.fork_pod_environment(restore.snapshot_id).await,
+            (None, Some(content_hash)) => {
+                self.template_pod_environment(request.template_ref.template.as_str(), content_hash)
+                    .await
+            }
+            (None, None) => Ok(None),
+        }
     }
 
     async fn execute_create_execution_inner<'a>(
@@ -100,10 +116,16 @@ impl KubernetesSubstrate {
             });
         }
 
+        // Resolved before the capacity count, which counts only the nodes the
+        // Pod's policy can run on.
+        let setup = PerSandboxSetup::from_create_request(&request);
+        let egress_forward_rules = setup.egress_forward_rules();
+
         match network_slot_capacity_preflight(
             &self.k8s.caches.nodes.state(),
             &self.pod_network_slots,
             &self.k8s.sandbox_pod_config,
+            egress_forward_rules,
         ) {
             NetworkSlotCapacityPreflight::Available => {}
             NetworkSlotCapacityPreflight::Unknown => {
@@ -161,6 +183,26 @@ impl KubernetesSubstrate {
                 request.template_ref.template.as_str(),
             )
             .await?;
+
+        // A Pod whose policy has egress forward rules needs a node its
+        // affinity admits that publishes the label: in the node group above,
+        // publishing the environment the Pod requires. Its environment is
+        // resolved here for the check, and the Pod uses it.
+        let forward_rules_environment = if egress_forward_rules {
+            let environment = self.cold_pod_environment(&request).await?;
+            if let Err(error) = self.egress_forward_rules_placement(
+                sandbox_id,
+                None,
+                node_group_placement.placement(),
+                environment.as_ref(),
+            ) {
+                record_egress_forward_rules_refusal(sandbox_id, &request, &error);
+                return Err(error);
+            }
+            Some(environment)
+        } else {
+            None
+        };
 
         let requested_attempt_id = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
         let execution = match self
@@ -343,10 +385,11 @@ impl KubernetesSubstrate {
                     },
                 )?
                 .cloned();
-            let mut setup = PerSandboxSetup::from_create_request(&request);
+            let mut setup = setup;
             setup.auto_lifecycle = auto_lifecycle;
             let network_policy_generation = network_policy.generation;
             setup.network_policy.effective_policy = network_policy.into_policy();
+            let pod_egress_forward_rules = setup.egress_forward_rules();
             let cold_metadata = setup
                 .into_cold_pod_metadata(network_policy_generation, expected_network_policy_ref)?;
             let fork_restore = request
@@ -362,23 +405,19 @@ impl KubernetesSubstrate {
                         })
                 })
                 .transpose()?;
-            // The pod boots the fork source's disk artifact, or else the
-            // requested template build.
-            let environment = match (&request.restore_from, request.template_ref.content_hash) {
-                (Some(restore), _) => self.fork_pod_environment(restore.snapshot_id).await?,
-                (None, Some(content_hash)) => {
-                    self.template_pod_environment(
-                        request.template_ref.template.as_str(),
-                        content_hash,
-                    )
-                    .await?
-                }
-                (None, None) => None,
+            let environment = match forward_rules_environment {
+                Some(environment) => environment,
+                None => self.cold_pod_environment(&request).await?,
             };
-            Ok::<_, SubstrateError>((cold_metadata, fork_restore, environment))
+            Ok::<_, SubstrateError>((
+                cold_metadata,
+                fork_restore,
+                environment,
+                pod_egress_forward_rules,
+            ))
         }
         .await;
-        let (cold_metadata, fork_restore, environment) = match prepared {
+        let (cold_metadata, fork_restore, environment, pod_egress_forward_rules) = match prepared {
             Ok(prepared) => prepared,
             Err(err) => {
                 cancel_guard.release_claim().await;
@@ -446,6 +485,18 @@ impl KubernetesSubstrate {
                 node_group_placement: node_group_placement.placement(),
             },
         };
+        // The check above saw the node group and environment for the
+        // request's policy; this one takes the policy the Pod carries, read
+        // after the claim, and sees every node selector and required affinity
+        // term the Pod carries, the node pool included.
+        if pod_egress_forward_rules {
+            let pod = build_sandbox_pod(&sandbox_pod_config(&self.k8s), pod_request.clone());
+            if let Err(error) = self.egress_forward_rules_pod_placement(sandbox_id, &pod) {
+                record_egress_forward_rules_refusal(sandbox_id, &request, &error);
+                cancel_guard.release_claim().await;
+                return Err(error);
+            }
+        }
         // From here until the response, the apiserver may accept a pod this
         // call never learns, so the guard keeps the claim that names it.
         cancel_guard.begin_pod_create();
@@ -1569,6 +1620,29 @@ impl KubernetesSubstrate {
             ),
         })
     }
+}
+
+/// Books a create refused because no node the Pod can run on publishes the
+/// egress forward-rules label.
+fn record_egress_forward_rules_refusal(
+    sandbox_id: SandboxId,
+    request: &CreateExecutionRequest<'_>,
+    error: &SubstrateError,
+) {
+    crate::metrics::sandbox::api::create_step_error(
+        sandbox_id,
+        request.metric_identity,
+        "fc",
+        Some(request.template_ref.template.as_str()),
+        "execution_create",
+        EGRESS_FORWARD_RULES_NODE_UNAVAILABLE_REASON,
+        None,
+    );
+    tracing::warn!(
+        sandbox_id = %sandbox_id,
+        %error,
+        "create_execution rejected: no node publishes the egress-forward-rules label"
+    );
 }
 
 /// `create_execution`'s error when its outer readiness budget expires.

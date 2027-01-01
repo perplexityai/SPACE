@@ -23,6 +23,7 @@ use pplx_space_sandbox_test_fixtures::{
 
 mod activating_client;
 mod capture_order_selectors;
+pub(crate) mod egress_forward_rules_placement;
 pub(super) mod environment_placement;
 mod leftover_upgrade_pod;
 mod native_pod_failover;
@@ -528,7 +529,8 @@ mod kubernetes_tests {
             super::adapter::network_slot_capacity_preflight(
                 &nodes,
                 &network_slots_for(&pods),
-                &config
+                &config,
+                false,
             ),
             super::adapter::NetworkSlotCapacityPreflight::Available
         );
@@ -542,7 +544,8 @@ mod kubernetes_tests {
             super::adapter::network_slot_capacity_preflight(
                 &[],
                 &NodeNetworkSlots::default(),
-                &config
+                &config,
+                false,
             ),
             super::adapter::NetworkSlotCapacityPreflight::Unknown
         );
@@ -565,7 +568,8 @@ mod kubernetes_tests {
             super::adapter::network_slot_capacity_preflight(
                 &nodes,
                 &network_slots_for(&pods),
-                &config
+                &config,
+                false,
             ),
             super::adapter::NetworkSlotCapacityPreflight::Full
         );
@@ -588,7 +592,8 @@ mod kubernetes_tests {
             super::adapter::network_slot_capacity_preflight(
                 &nodes,
                 &network_slots_for(&pods),
-                &config
+                &config,
+                false,
             ),
             super::adapter::NetworkSlotCapacityPreflight::Available
         );
@@ -626,7 +631,8 @@ mod kubernetes_tests {
             super::adapter::network_slot_capacity_preflight(
                 &nodes,
                 &NodeNetworkSlots::default(),
-                &config
+                &config,
+                false,
             ),
             super::adapter::NetworkSlotCapacityPreflight::Unknown
         );
@@ -7266,6 +7272,7 @@ mod kubernetes_tests {
                     network_policy_json: "{}",
                     network_policy_generation: policy.generation,
                     expected_network_policy_ref: None,
+                    egress_forward_rules: false,
                     node_group_placement: None,
                     environment: None,
                     client_id: None,
@@ -7375,6 +7382,7 @@ mod kubernetes_tests {
                     network_policy_json,
                     network_policy_generation: 0,
                     expected_network_policy_ref: None,
+                    egress_forward_rules: false,
                     node_group_placement: Some(&placement),
                     environment: None,
                     client_id: None,
@@ -9723,7 +9731,7 @@ mod kubernetes_tests {
         let substrate = substrate_with_node_cache_and_config(&nodes, true, config);
 
         let shortlist =
-            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, false);
 
         assert_eq!(shortlist[0], "source-node", "the source stays pinned first");
         assert!(
@@ -9748,7 +9756,7 @@ mod kubernetes_tests {
         let substrate = substrate_with_node_cache_and_config(&nodes, true, config);
 
         let shortlist =
-            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, false);
 
         assert!(shortlist.iter().any(|node| node == "fallback-rolling"));
     }
@@ -9891,6 +9899,7 @@ mod kubernetes_tests {
             "source-node",
             Some(&placement),
             None,
+            false,
         );
 
         for name in ["in-set-a", "in-set-b", "in-set-c", "in-set-d"] {
@@ -9946,7 +9955,8 @@ mod kubernetes_tests {
 
         // Ungated, every fallback is a candidate — so the exclusions below are
         // this filter's doing and not some other narrowing in the chain.
-        let ungated = substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
+        let ungated =
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, false);
         for name in [
             "fallback-in-set",
             "fallback-out-of-set",
@@ -9963,6 +9973,7 @@ mod kubernetes_tests {
             "source-node",
             Some(&placement),
             None,
+            false,
         );
 
         assert_eq!(shortlist[0], "source-node", "the source stays pinned first");
@@ -10035,7 +10046,7 @@ mod kubernetes_tests {
         let substrate = substrate_with_node_cache_and_config(&nodes, true, config);
 
         let shortlist =
-            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, false);
 
         assert_eq!(
             shortlist.len(),

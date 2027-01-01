@@ -142,6 +142,23 @@ impl KubernetesSubstrate {
         Ok(resolved)
     }
 
+    /// [`Self::egress_forward_rules_pod_placement`] for the Pod
+    /// [`Self::sandbox_pod_request`] builds from the same arguments, so the
+    /// check reads the constraints the sent Pod carries.
+    pub(super) fn egress_forward_rules_placement_for_build(
+        &self,
+        sandbox: &Sandbox,
+        execution: &SandboxExecutionRow,
+        inputs: SandboxPodRequestInputs<'_>,
+        pod_create_context: PodCreateContext<'_>,
+    ) -> Result<(), SubstrateError> {
+        let pod = build_sandbox_pod(
+            &sandbox_pod_config(&self.k8s),
+            self.sandbox_pod_request(sandbox, execution, inputs, pod_create_context),
+        );
+        self.egress_forward_rules_pod_placement(sandbox.id, &pod)
+    }
+
     /// [`Self::resolve_node_group_placement`] with the claim discipline
     /// `pod_create_context_for_claim` uses: a claim this call is about to
     /// leave unmaterialized is retired before the error propagates, so the
@@ -174,7 +191,7 @@ impl KubernetesSubstrate {
 
     /// Pass `resolved` through, retiring `claim` first when it failed and the
     /// create is still in flight.
-    async fn retire_unmaterialized_claim_on_error<T>(
+    pub(super) async fn retire_unmaterialized_claim_on_error<T>(
         &self,
         sandbox: &Sandbox,
         claim: &SandboxExecutionClaim,
@@ -438,6 +455,7 @@ impl KubernetesSubstrate {
             network_policy_json,
             network_policy_generation,
             expected_network_policy_ref,
+            egress_forward_rules,
             node_group_placement,
             environment,
             client_id,
@@ -468,6 +486,7 @@ impl KubernetesSubstrate {
             network_policy_generation,
             network_policy_authority: PolicyAuthority::Cluster,
             expected_network_policy_ref,
+            egress_forward_rules,
             vcpu: sandbox_vcpu_option(sandbox),
             memory_mib: sandbox_memory_mib_option(sandbox),
             disk_mib: sandbox_disk_mib_option(sandbox),
@@ -531,6 +550,7 @@ impl KubernetesSubstrate {
                             source,
                             node_group_placement,
                             common.environment.as_ref(),
+                            egress_forward_rules,
                         )
                     }
                     _ => Vec::new(),
