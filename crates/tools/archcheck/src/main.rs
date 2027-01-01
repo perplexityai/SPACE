@@ -13,7 +13,7 @@ use std::{
 };
 
 use pplx_space_archcheck::{
-    BASELINE_FILE, Baseline, Context, LoadError, Renames, WriteBaselineError, check,
+    Allowlist, BASELINE_FILE, Baseline, Context, LoadError, Renames, WriteBaselineError, check,
     config::BaseArchitecture,
     context::find_workspace_root,
     report::{Format, UnknownFormatError, render, summary},
@@ -24,7 +24,7 @@ use thiserror::Error;
 const USAGE: &str = "\
 usage: archcheck [--root <path>] [--format human|rdjson]
                  [--base-baseline <path> [--renames <path>]]
-                 [--base-architecture <path>]
+                 [--base-architecture <path>] [--base-must-finish <path>]
        archcheck [--root <path>] --write-baseline[=<table>]
 
   --root <path>       repository root (default: the Cargo workspace containing
@@ -49,6 +49,11 @@ usage: archcheck [--root <path>] [--format human|rdjson]
                       whether pattern_ratchet seeds an instance's table
                       (without it, a base baseline without the table counts
                       as a new instance)
+  --base-must-finish <path>
+                      the base branch's must-finish-allowlist.toml: an entry
+                      it lacks fails must_finish.no_new_entries (skipped
+                      without it), unless the --base-architecture file has no
+                      [rules.must_finish] yet
   --write-baseline[=<table>]
                       update or remove the entries of architecture-baseline.toml
                       to match the current tree, or with =<table>
@@ -101,6 +106,7 @@ struct Options {
     base_baseline: Option<PathBuf>,
     renames: Option<PathBuf>,
     base_architecture: Option<PathBuf>,
+    base_must_finish: Option<PathBuf>,
     write_baseline: Option<WriteBaseline>,
 }
 
@@ -199,6 +205,9 @@ fn run(options: Options) -> Result<ExitCode, RunError> {
     if let Some(path) = &options.base_architecture {
         ctx.base_architecture = BaseArchitecture::load(path)?;
     }
+    if let Some(path) = &options.base_must_finish {
+        ctx.base_allowlist = Some(Allowlist::load(path)?);
+    }
     let findings = check(&ctx);
     let report = render(options.format, &findings, ctx.files.len());
     // A line per skip, or warning about a skip, after the summary line.
@@ -243,6 +252,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Option<Options>, U
         base_baseline: None,
         renames: None,
         base_architecture: None,
+        base_must_finish: None,
         write_baseline: None,
     };
     let mut args = args
@@ -267,6 +277,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Option<Options>, U
             "--base-baseline" => options.base_baseline = Some(PathBuf::from(value()?)),
             "--renames" => options.renames = Some(PathBuf::from(value()?)),
             "--base-architecture" => options.base_architecture = Some(PathBuf::from(value()?)),
+            "--base-must-finish" => options.base_must_finish = Some(PathBuf::from(value()?)),
             // A table is only ever given after `=`, so a following argument
             // is never taken as one; after a bare `--write-baseline`, the
             // error says how to name it.
@@ -292,6 +303,9 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Option<Options>, U
         }
         if options.base_architecture.is_some() {
             return Err(UsageError::BaseWithWriteBaseline("--base-architecture"));
+        }
+        if options.base_must_finish.is_some() {
+            return Err(UsageError::BaseWithWriteBaseline("--base-must-finish"));
         }
     }
     if options.renames.is_some() && options.base_baseline.is_none() {

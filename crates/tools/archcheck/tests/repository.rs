@@ -33,6 +33,29 @@ fn repository_forbids_test_features_on_normal_edges() {
     assert!(config.normal_edges.mode.is_required());
 }
 
+/// `must_finish` checks nothing without its table, so this repository keeps
+/// it, required.
+#[test]
+fn repository_requires_guarded_futures() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let ctx = Context::load(&root).unwrap();
+    let config = ctx
+        .config
+        .rules
+        .must_finish
+        .as_ref()
+        .expect("ARCHITECTURE.toml has no [rules.must_finish] table");
+    for behaviour in [
+        config.guarded_calls,
+        config.caller_drops,
+        config.drop_sweeps,
+        config.stale_entries,
+        config.no_new_entries,
+    ] {
+        assert!(behaviour.mode.is_required());
+    }
+}
+
 #[test]
 fn node_manager_commands_reject_direct_spawns_without_restricting_other_services() {
     use pplx_space_archcheck::context::ProductionFile;
@@ -46,6 +69,7 @@ fn node_manager_commands_reject_direct_spawns_without_restricting_other_services
         .retain(|name, _| name.as_str() == "node_manager_commands");
     assert_eq!(ctx.config.rules.pattern_ratchet.len(), 1);
     ctx.config.rules.layers = None;
+    ctx.config.rules.must_finish = None;
     let cases = [
         (
             "crates/l40_api/node/mgr/server/src/spawn_regression.rs",
@@ -121,6 +145,8 @@ fn sql_wrapped_column_predicate_flags_wrapped_probes_not_projections() {
         .retain(|name, _| name.as_str() == "sql_wrapped_column_predicate");
     assert_eq!(ctx.config.rules.pattern_ratchet.len(), 1);
     ctx.config.rules.layers = None;
+    // It reads the workspace from disk, whatever `ctx.files` holds.
+    ctx.config.rules.must_finish = None;
     // Only the case's own file: the instance's patterns over every production
     // file, once per case, would take seconds. Its baselined files then read
     // as stale, which the check below doesn't look at.

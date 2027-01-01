@@ -19,7 +19,9 @@ globset = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-syn = { workspace = true, features = ["full", "parsing"] }
+# For the line of a call in a finding.
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+syn = { workspace = true, features = ["clone-impls", "full", "parsing"] }
 thiserror = { workspace = true }
 toml = { workspace = true }
 

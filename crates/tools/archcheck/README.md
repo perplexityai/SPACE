@@ -10,6 +10,7 @@ cargo arch                             # human-readable report
 cargo arch --format rdjson             # reviewdog Diagnostic Format, for CI
 cargo arch --base-baseline <path>      # also compare with the base branch's baseline
 cargo arch --base-architecture <path>  # ... and with its ARCHITECTURE.toml
+cargo arch --base-must-finish <path>   # ... and with its must-finish-allowlist.toml
 cargo arch --base-baseline <path> --renames <path>  # ... pairing renamed files with their entries
 cargo arch --write-baseline            # update the baseline's entries; never adds one
 cargo arch --write-baseline=<table>    # update one table's entries, keeping the others
@@ -1138,6 +1139,95 @@ test-only feature when the rule was added, so a finding is fixed, not
 listed. `tests/repository.rs` fails if the table is removed or its mode
 lowered, since without `[rules.test_features]` the rule checks nothing.
 
+## Must finish
+
+A future runs only while it is awaited, so a timeout, a `select!` or an early
+return can stop a call partway. `must_finish` asks for the guard of
+[`pplx-space-must-finish`](../../l10_foundation/must/finish/README.md) in the
+future a call returns. It reads the sources of every workspace member.
+
+It judges each `pub` method of an inherent impl, and each method of a `pub`
+trait, that takes `self` by value. In the directories of `free_calls_in` in
+[`ARCHITECTURE.toml`](../../../ARCHITECTURE.toml) it also judges each such
+method that returns `Self`, and each `pub` free function. `guarded_calls` fails one of these that is an
+`async fn`, or that returns `impl Future`, `dyn Future`,
+`BoxFuture` or a future of the crate with no `MustFinish` field. Return
+`Guarded<_, Policy>`, or such a future with the field, from a plain `fn`: a
+guard in `self` can be let go during the call, and one made inside an `async
+fn` does not exist before the first poll. `drop_sweeps` fails a policy that the
+crate's code names and that no `drop_sweep!` in its `src/` or `tests/` names.
+
+[`must-finish-allowlist.toml`](../../../must-finish-allowlist.toml) lists the
+calls that are not guarded yet, one `[[allow]]` entry each, with the file, the
+function path inside it, the line when listed, the crate, what a drop would
+leave behind, the owning area and a planned fix date. Entries match on file and
+function, not on the line; the date is not enforced.
+
+- `stale_entries` fails an entry whose call is guarded or gone.
+- `no_new_entries` fails an entry that the base branch's list lacks
+  (`--base-must-finish`). A renamed file keeps its entries: change their
+  `file`. While the base `ARCHITECTURE.toml` has no `[rules.must_finish]`, the
+  list is being made and nothing is compared.
+- `policy_changed` fails a tree that removes the table, or a directory of
+  `free_calls_in` that no listed one covers. A crate moved out of them needs
+  its new directory listed.
+
+Outside `free_calls_in` the rule does not judge a free function, or a method
+that does not take `self` by value, even one that returns `Self`. In those
+directories it does not judge a method that neither takes `self` by value nor
+returns `Self`. Anywhere, it does not judge `pub(crate)` calls, calls a macro
+writes, or a future behind a type alias. It
+does not check that a sweep is compiled, or that a call does not let its guard
+go early. `scripts/move_crates.py` does not rewrite the list.
+
+### Callers
+
+A guard in the future does not stop a caller from dropping it. `caller_drops`
+fails a call of a listed or `Guarded` function whose future is given to a
+timeout, polled in a `select!` or `try_join!`, stored in a struct, never
+awaited, or inside an `async` block handed to a function that is not known to
+run it to its end. Awaiting it, spawning it, `block_on` and returning it are
+quiet, and so is a free function that only awaits the block it is given. It
+reads tests too.
+
+`must-finish-allowlist.toml` has two more parts for these. One entry allows
+one call, named by `file`, `function` and `callee`.
+
+- `[[unfinished_caller]]`: the calls from before the rule, with `line`,
+  `owner` and `fix_by`. It only shrinks, as `[[allow]]` does.
+- `[[allow_caller]]`: a drop that a test makes on purpose, with a `reason`.
+  Production code cannot use it. It only shrinks too: the change that brings
+  the rule seeds it.
+
+The rule has no type information, so it misses calls. It counts a method call
+only when a declaration or a return type says what the receiver is: not one from
+a generic function, a tuple, a collection or a closure parameter. It does not
+see a call a macro writes, a future that arrives as a parameter or through a
+field, or what a function other than a free one does with a block it is given.
+It does not follow control flow: a `&mut` future that a `select!` in a loop
+runs to its end is still reported.
+
+Three more limits:
+
+- A future moved into an `async` block or a closure counts as finished where the
+  body awaits it, so a drop of that block or closure is not reported.
+- A file has one map of imported names. A `use` of the file wins over one of a
+  module inside it, so that module's code reads the name as the file's import
+  does; of two sibling modules, the first wins. A name the file does not import
+  but defines still reads as a nested module's import of it.
+- A type is its crate and name, not its module: two types of one name in a crate
+  are one, so a call on either can be reported for the other.
+
+A last part, `[[unseen_call]]`, records production method calls of a listed
+function that the rule cannot resolve: the calls it misses today, by `file`,
+`function` and `callee`, matched on the method name. The growth step
+(`--base-must-finish`) fails an entry the base lacks, and `stale_entries` fails
+one whose call is gone or now resolved. The list was seeded from the
+[`dropped_must_finish`](../../../lints/dropped_must_finish/README.md) lint's
+view of the types on Linux with default features. archcheck cannot detect a
+new miss: it only stops this list from growing. The list leaves out test code,
+path calls such as `Type::method(x)` and calls inside `macro_rules!`.
+
 ## Configuration and modes
 
 Each behaviour has a `mode`: `advisory` findings are reported, `required` ones
@@ -1228,8 +1318,10 @@ On pull requests and in the merge queue, the Rust clippy job in
 [`bazel-rust-static-ci.yml`](../../../.github/workflows/bazel-rust-static-ci.yml)
 runs archcheck (`//bazel:archcheck_runner`) with the arguments
 [`archcheck_base.sh`](../../../bazel/archcheck_base.sh) passes to `cargo
-arch --base-baseline <file> --renames <file> --base-architecture <file>`. The
-files are the baseline and `ARCHITECTURE.toml` of a base commit, or an empty
+arch --base-baseline <file> --renames <file> --base-architecture <file>
+--base-must-finish <file>`. The
+files are the baseline, `ARCHITECTURE.toml` and the must-finish list of a base
+commit, or an empty
 file for one the base lacks, and the renames git detects from that base to
 `HEAD` (`git diff -z --name-status --find-renames -l20000 --diff-filter=R`).
 
@@ -1243,6 +1335,12 @@ file for one the base lacks, and the renames git detects from that base to
   and a required finding fails the job. A merge group whose trees a passing
   pull request run already checked reuses that run (see
   [`merge-queue-ci.yml`](../../../.github/workflows/merge-queue-ci.yml)).
+
+`no_new_entries` of [`must_finish`](#must-finish) runs only in this step, so a
+push to `main` checks no growth; the hermetic `//bazel:repo_structure_test`
+checks everything else. Unlike the other comparisons, it fails the step in CI
+when the base or one of its two files cannot be read; locally it warns and is
+skipped.
 
 To run it locally, commit your changes and run `bash bazel/archcheck_base.sh`
 from the repository root. It compares with `git merge-base HEAD origin/main`

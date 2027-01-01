@@ -2,6 +2,7 @@
 # gazelle:exclude .venv
 # gazelle:exclude fuzz
 # gazelle:exclude infra
+# gazelle:exclude lints
 # gazelle:exclude scripts/generate-env-contract.rs
 # gazelle:exclude target
 # Exclude Vite build output directory (generated assets, no source files).
@@ -107,6 +108,7 @@ exports_files(
         "infra/space/kind/scripts/test-hook-features.sh",
         "infra/space/kind/scripts/up.sh",
         "infra/space/kind/scripts/wait-node-publication.sh",
+        "must-finish-allowlist.toml",
         "package.json",
         "pnpm-lock.yaml",
         "pnpm-workspace.yaml",

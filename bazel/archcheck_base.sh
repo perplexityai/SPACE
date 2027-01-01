@@ -69,6 +69,37 @@ for file in ${missing[@]+"${missing[@]}"}; do
   echo "::warning title=archcheck::Could not read the base ${file}; ${skipped}."
 done
 
+# must_finish's list only shrinks, so in CI a base that cannot be read fails
+# the step. A base without the file has an empty list, and archcheck lets the
+# list be made only while the base ARCHITECTURE.toml lacks the rule.
+must_finish_unreadable() {
+  if [[ -n "${SPACE_ARCHCHECK_EVENT:-}" ]]; then
+    echo "::error title=archcheck::Could not read the base ${1}, so must_finish.no_new_entries cannot run."
+    exit 1
+  fi
+  echo "::warning title=archcheck::Could not read the base ${1}; must_finish.no_new_entries is skipped."
+}
+
+must_finish=must-finish-allowlist.toml
+must_finish_base="${base_dir}/archcheck-base-${must_finish}"
+if [[ -z "${base:-}" ]]; then
+  must_finish_unreadable "commit"
+elif ! listed="$(git ls-tree --name-only "${base}" -- "${must_finish}" ARCHITECTURE.toml)"; then
+  must_finish_unreadable "tree of ${base}"
+elif ! grep -qx ARCHITECTURE.toml <<<"${listed}" ||
+  ! git cat-file -e "${base}:ARCHITECTURE.toml"; then
+  must_finish_unreadable ARCHITECTURE.toml
+elif ! grep -qx "${must_finish}" <<<"${listed}"; then
+  echo "archcheck: ${base} has no ${must_finish}; comparing with an empty one"
+  : >"${must_finish_base}"
+  base_args+=(--base-must-finish "${must_finish_base}")
+elif git show "${base}:${must_finish}" >"${must_finish_base}"; then
+  echo "archcheck: comparing with ${must_finish} from ${base}"
+  base_args+=(--base-must-finish "${must_finish_base}")
+else
+  must_finish_unreadable "${must_finish}"
+fi
+
 bazel_flags=()
 if [[ -n "${SPACE_ARCHCHECK_EVENT:-}" ]]; then
   mkdir -p bazel-profiles

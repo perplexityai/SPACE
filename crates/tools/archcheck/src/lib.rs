@@ -18,6 +18,7 @@ pub use config::{ArchitectureConfig, CONFIG_FILE, Mode};
 pub use context::{Context, Crate, LoadError, ProductionFile};
 pub use finding::{Finding, Location};
 pub use renames::Renames;
+pub use rules::{ALLOWLIST_FILE, Allowlist};
 
 use std::{collections::BTreeMap, path::Path};
 

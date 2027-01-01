@@ -577,6 +577,16 @@ def space_rust_library(name, context_crate_features = None, context_excluded_dep
         test_hooks_kwargs["testonly"] = True
         _space_rust_library(name = "lib_test_hooks", **test_hooks_kwargs)
 
+# A copy of an archcheck binary built with optimizations. `must_finish` parses
+# every Rust file of the workspace, which takes several times as long
+# unoptimized.
+# buildifier: disable=unused-variable
+opt_filegroup, _opt_filegroup_internal = (
+    with_cfg(native.filegroup)
+        .set("compilation_mode", "opt")
+        .build()
+)
+
 # A copy of a service binary built as `--config=kind-test-hooks` builds it.
 # buildifier: disable=unused-variable
 kind_test_hooks_filegroup, _test_hooks_filegroup_internal = (
@@ -976,6 +986,15 @@ def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
     """
     if not _DEV_TEST_RULES_ENABLED:
         return
+    optimized = "_" + name + "_opt_binary"
+    opt_filegroup(
+        name = optimized,
+        testonly = True,
+        srcs = [binary],
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+    binary = ":" + optimized
     _sh_test(
         name = name,
         srcs = ["//bazel:archcheck_test.sh"],
@@ -986,6 +1005,7 @@ def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
             "//:Cargo.toml",
             "//:architecture-baseline.toml",
             "//:db_inputs",
+            "//:must-finish-allowlist.toml",
             "//:workspace_crate_sources",
             binary,
             "@rules_rust//rust/toolchain:current_cargo_files",

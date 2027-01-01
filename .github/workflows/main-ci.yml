@@ -244,6 +244,22 @@ jobs:
       BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
+  # Fills the caches that Pull CI's advisory lint reads: a pull request cannot
+  # read another's. Only looks them up while no pin has changed. Not in
+  # space-ci's `needs`.
+  dropped_must_finish_cache:
+    if: github.repository == 'perplexityai/SPACE' && github.ref == 'refs/heads/main'
+    name: Cache the dropped-must-finish lint tools
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dropped-must-finish-tools
+        with:
+          save: "true"
+
   space-ci:
     if: always() && github.repository == 'perplexityai/SPACE'
     name: space-ci
