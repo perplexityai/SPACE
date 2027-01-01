@@ -31,8 +31,9 @@
 //!   acts.
 //! - `suspended_execution_reaper`: retires active `sandbox_k8s_executions`
 //!   rows on `suspended` sandboxes and unplaces them, clearing
-//!   `active_node_id` and the local-artifact marker, once the pod is
-//!   confirmed gone, first deleting a pod that finished `Succeeded`.
+//!   `active_node_id` while preserving the current recovery pin
+//!   (`current_local_artifact_*`), once the pod is confirmed gone, first
+//!   deleting a pod that finished `Succeeded`.
 //! - `failed_restorable_repair`: moves `failed` Kubernetes sandboxes with a
 //!   restorable suspend snapshot back to `suspended`. Postgres only.
 //! - `lost_started_sandboxes`: fails `started` Kubernetes sandboxes whose
