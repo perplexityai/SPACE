@@ -53,6 +53,11 @@ spec:
             - --listen
             - "0.0.0.0:{{ .Values.service.port }}"
           env:
+            # Guarded cluster policy writes (docs/configuration.md): whether this
+            # process attaches the expected policy reference to the cluster
+            # policies it sends. Off by default.
+            - name: SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES
+              value: {{ .Values.emitGuardedClusterPolicyWrites | quote }}
             - name: SPACE_INGRESS_ACTIVATION_ENDPOINT
               value: {{ .Values.activationEndpoint | quote }}
             # RemoteIngressActivation authenticates as a ClusterApi caller;

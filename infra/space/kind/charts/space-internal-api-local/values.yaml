@@ -203,3 +203,8 @@ apiReleaseName: space
 
 # Lifecycle API owns activation and the Kubernetes caches.
 activationEndpoint: "https://space-api:9801"
+
+# SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES (docs/configuration.md): whether
+# this process attaches the expected policy reference to the cluster policies
+# it sends. Off by default.
+emitGuardedClusterPolicyWrites: false

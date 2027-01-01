@@ -71,6 +71,11 @@ spec:
             - --health-socket={{ include "space-node-service.healthSocket" $ctx }}
           {{- include "space-node-service.restrictedContainer" . | nindent 10 }}
           env:
+            # Guarded cluster policy writes (docs/configuration.md): whether this
+            # Manager refuses a cluster policy write without an expected policy
+            # reference. Off by default.
+            - name: SPACE_REQUIRE_GUARDED_CLUSTER_POLICY_WRITES
+              value: {{ .Values.requireGuardedClusterPolicyWrites | quote }}
             {{- include "space-node-service.env.identity" . | nindent 12 }}
             {{- include "space-node-service.env.clusterApi" . | nindent 12 }}
             # Snapshot reupload (fork and promotion backups) refuses to start

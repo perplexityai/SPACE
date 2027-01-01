@@ -4,61 +4,20 @@
 //! A reference names the policy a sandbox's gateway is expected to install:
 //! its owner, the owner's generation and the policy's digest
 //! ([`EffectiveNetworkPolicyRef`]). node-controller passes it to Sandbox
-//! Manager, which checks the policy against it before the write.
+//! Manager, which checks the policy against it before the write. The setting
+//! and the reference rule come from `pplx-space-policy-authority`, where
+//! they're shared so that every process that sends cluster policies can use
+//! the same setting and rule.
 
 use pplx_space_net_common::proto::NetworkPolicySource;
 use pplx_space_net_common::{
-    EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicyV1, network_policy_hash,
+    EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicyV1,
 };
-use pplx_space_policy_authority::PolicyAuthority;
+pub(crate) use pplx_space_policy_authority::GuardedClusterPolicyWrites;
+use pplx_space_policy_authority::{PolicyAuthority, expected_cluster_policy_ref};
 use tonic::Status;
 
 use crate::metadata::SandboxPolicyRow;
-
-pub(crate) const EMIT_GUARDED_CLUSTER_POLICY_WRITES_ENV: &str =
-    "SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES";
-
-/// Whether sandbox policies go out with the reference they are expected to
-/// install. A policy with forward rules gets one either way.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum GuardedClusterPolicyWrites {
-    Off,
-    Emit,
-}
-
-impl GuardedClusterPolicyWrites {
-    /// Read once at startup; an unrecognized value reads as off, with a
-    /// warning naming it.
-    pub(crate) fn from_env() -> Self {
-        let raw = std::env::var(EMIT_GUARDED_CLUSTER_POLICY_WRITES_ENV).ok();
-        let writes = if pplx_space_env_vars::env_flag(raw.as_deref(), false) {
-            Self::Emit
-        } else {
-            Self::Off
-        };
-        if let Some(raw) = raw
-            .as_deref()
-            .filter(|raw| pplx_space_env_vars::parse_env_flag(raw).is_none())
-        {
-            tracing::warn!(
-                setting = EMIT_GUARDED_CLUSTER_POLICY_WRITES_ENV,
-                raw,
-                "unrecognized value for an on/off setting; reading it as off"
-            );
-        }
-        tracing::info!(
-            setting = EMIT_GUARDED_CLUSTER_POLICY_WRITES_ENV,
-            raw = raw.as_deref().unwrap_or("<unset>"),
-            emits_policy_refs = writes == Self::Emit,
-            "guarded cluster policy writes"
-        );
-        writes
-    }
-
-    fn references(self, policy: &NetworkPolicyV1) -> bool {
-        self == Self::Emit || policy.has_egress_forward_rules()
-    }
-}
 
 /// The reference `row`'s policy is expected to install: an override names
 /// the sandbox at its own generation, and an inheritor its template at the
@@ -79,16 +38,13 @@ pub(crate) fn expected_sandbox_policy_ref(
         ),
         None => (
             EffectiveNetworkPolicyRefScope::Template,
-            row.template_id.clone().filter(|name| !name.is_empty())?,
+            row.template_id.clone()?,
             row.template_network_policy_generation?,
             row.template_network_policy_json.as_ref()?,
         ),
     };
-    let generation = u64::try_from(generation).ok().filter(|&g| g > 0)?;
-    if !writes.references(policy) {
-        return None;
-    }
-    EffectiveNetworkPolicyRef::cluster(scope, owner, generation, network_policy_hash(policy)).ok()
+    let generation = u64::try_from(generation).ok()?;
+    expected_cluster_policy_ref(writes, scope, &owner, generation, policy)
 }
 
 /// Whether a node's report of the policy a sandbox's gateway applied may be

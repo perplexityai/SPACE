@@ -2,7 +2,7 @@ use super::*;
 use pplx_space_net_common::proto::NetworkPolicySource;
 use pplx_space_net_common::{
     CredentialHeaderBindingV1, EffectiveNetworkPolicyRefScope, EgressForwardRuleV1,
-    EgressForwardTargetV1, NetworkCredentialDestinationV1,
+    EgressForwardTargetV1, NetworkCredentialDestinationV1, network_policy_hash,
 };
 use pplx_space_sandbox_model::SandboxId;
 

@@ -315,3 +315,7 @@ resources:
 # BYOK: stamp volume_encryption on creates for byok_enabled orgs (matches
 # the space-api-local chart; the dispatcher executes creates here).
 byokVolumeEncryption: "1"
+
+# SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES (docs/configuration.md): a later
+# change reads it for the sandbox Pods this process builds. Off by default.
+emitGuardedClusterPolicyWrites: false
