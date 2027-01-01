@@ -386,7 +386,9 @@ fn pin(line: &str) -> Option<String> {
     let is_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     let selects = name
         .split('_')
-        .any(|part| PINS.contains(&part.to_ascii_uppercase().as_str()));
+        .any(|part| PINS.contains(&part.to_ascii_uppercase().as_str()))
+        // A dated mirror, such as `DEBIAN_SNAPSHOT`; not `SNAPSHOT_EXISTS_SQL`.
+        || name.to_ascii_uppercase().ends_with("_SNAPSHOT");
     // Of a call, only a quoted default pins anything.
     let literal = if value.contains('(') {
         // A path appended to a base URL known only at run time is a route.
@@ -506,16 +508,32 @@ fn image_arguments(lines: &[(String, usize)]) -> Vec<(String, usize)> {
 fn dockerfile_sources(text: &str) -> Vec<(String, usize)> {
     let lines = logical_lines(text);
     let mut out = image_arguments(&lines);
+    // The stages before this one, which `--from=` may name, and this one.
+    let mut earlier: Vec<String> = Vec::new();
+    let mut stage: Option<String> = None;
     for (line, number) in lines {
         let words: Vec<&str> = line.split_whitespace().collect();
         let instruction = words.first().map(|word| word.to_ascii_uppercase());
+        if instruction.as_deref() == Some("FROM") {
+            earlier.extend(stage.take());
+            if let [.., keyword, name] = words.as_slice()
+                && keyword.eq_ignore_ascii_case("AS")
+            {
+                stage = Some(name.to_ascii_lowercase());
+            }
+        }
         if instruction.as_deref() == Some("FROM") || line.starts_with("# syntax=") {
             out.push((words.join(" "), number));
             continue;
         }
         for word in &words {
             if let Some(image) = word.strip_prefix("--from=")
-                && image.contains(['/', ':'])
+                // An unqualified name that is no stage, such as `alpine`, is
+                // an image or a build context.
+                && (image.contains(['/', ':'])
+                    || !(image.contains('$')
+                        || image.chars().all(|c| c.is_ascii_digit())
+                        || earlier.contains(&image.to_ascii_lowercase())))
             {
                 out.push(((*word).to_owned(), number));
             }
@@ -553,7 +571,21 @@ fn lock_sources(path: &Path, text: &str) -> Result<Vec<(String, usize)>, LoadErr
         .filter_map(|package| {
             let source = package.get("source")?.as_str()?;
             let name = package.get("name")?.as_str()?;
-            (source != CRATES_IO).then(|| (format!("{name} {source}"), 1))
+            let field = |key| {
+                package
+                    .get(key)
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or_default()
+            };
+            // A git source names its commit; a registry's does not name what
+            // was taken from it.
+            let registry = source.starts_with("registry+") || source.starts_with("sparse+");
+            let item = if registry {
+                format!("{name} {} {source} {}", field("version"), field("checksum"))
+            } else {
+                format!("{name} {source}")
+            };
+            (source != CRATES_IO).then(|| (item.trim_end().to_owned(), 1))
         })
         .collect())
 }

@@ -8,8 +8,9 @@
 pub(crate) enum Tree {
     Ident(String, usize),
     Punct(char, usize),
-    /// A string literal's text, without quotes or prefix.
-    Str(String, usize),
+    /// A string literal's text as written, without quotes or prefix, and
+    /// whether it is raw, so that a backslash in it is only a backslash.
+    Str(String, bool, usize),
     /// A number or character literal, or a lifetime.
     Other(usize),
     /// The opening delimiter, the contents and the opening line.
@@ -150,16 +151,16 @@ impl Lexer<'_> {
         match (word.as_str(), self.peek()) {
             ("b" | "c", Some('"')) => {
                 self.bump();
-                Tree::Str(self.quoted('"'), line)
+                Tree::Str(self.quoted('"'), false, line)
             }
             ("b", Some('\'')) => {
                 self.bump();
                 self.quoted('\'');
                 Tree::Other(line)
             }
-            ("r" | "br" | "cr", Some('"')) => Tree::Str(self.raw(), line),
+            ("r" | "br" | "cr", Some('"')) => Tree::Str(self.raw(), true, line),
             ("r" | "br" | "cr", Some('#')) if matches!(self.peek_second(), Some('#' | '"')) => {
-                Tree::Str(self.raw(), line)
+                Tree::Str(self.raw(), true, line)
             }
             ("r", Some('#')) => {
                 self.bump();
@@ -193,7 +194,7 @@ impl Lexer<'_> {
                     self.block_comment();
                     continue;
                 }
-                '"' => Tree::Str(self.quoted('"'), line),
+                '"' => Tree::Str(self.quoted('"'), false, line),
                 // `'a'` and `'\n'` are characters; `'a` is a lifetime.
                 '\'' => {
                     if self.peek() == Some('\\') || self.peek_second() == Some('\'') {
@@ -218,6 +219,55 @@ impl Lexer<'_> {
         }
         trees
     }
+}
+
+/// The value of a literal that is not raw, from its text as written. An escape
+/// Rust would refuse is kept as written.
+pub(crate) fn unescape(text: &str) -> String {
+    let mut value = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            value.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => value.push('\n'),
+            Some('r') => value.push('\r'),
+            Some('t') => value.push('\t'),
+            Some('0') => value.push('\0'),
+            Some(quoted @ ('\\' | '\'' | '"')) => value.push(quoted),
+            // A line continuation drops the newline and the next indent.
+            Some('\n' | '\r') => {
+                while chars
+                    .next_if(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+                    .is_some()
+                {}
+            }
+            Some('x') => {
+                let digits: String = chars.by_ref().take(2).collect();
+                match u8::from_str_radix(&digits, 16) {
+                    Ok(byte) => value.push(char::from(byte)),
+                    Err(_) => value.extend(["\\x", digits.as_str()]),
+                }
+            }
+            Some('u') if chars.next_if_eq(&'{').is_some() => {
+                let digits: String = chars.by_ref().take_while(|&c| c != '}').collect();
+                match u32::from_str_radix(&digits.replace('_', ""), 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    Some(decoded) => value.push(decoded),
+                    None => value.extend(["\\u{", digits.as_str(), "}"]),
+                }
+            }
+            other => {
+                value.push('\\');
+                value.extend(other);
+            }
+        }
+    }
+    value
 }
 
 /// The trees of a source file.

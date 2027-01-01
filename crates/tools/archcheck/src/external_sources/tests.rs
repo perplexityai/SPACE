@@ -326,3 +326,67 @@ fn an_argument_that_names_an_image_is_a_source() {
         assert_eq!(behaviours(root), ["unlisted", "stale_entries"]);
     }
 }
+
+#[test]
+fn a_dated_snapshot_pin_is_a_source() {
+    let found = |line: &str| super::dockerfile_sources(&format!("FROM scratch\n{line}\n"));
+    for name in ["UBUNTU_SNAPSHOT", "DEBIAN_SNAPSHOT"] {
+        assert_ne!(
+            found(&format!("ARG {name}=20260101T000000Z")),
+            found(&format!("ARG {name}=20260202T000000Z")),
+            "{name}"
+        );
+    }
+    // A name that only begins with it, or holds it mid-way, pins nothing.
+    for line in [
+        "ENV SNAPSHOT_EXISTS_SQL=\"SELECT 1\"",
+        "ENV NODE_SNAPSHOT_NAME=[a-z]+",
+    ] {
+        assert_eq!(found(line), found(""), "{line}");
+    }
+}
+
+#[test]
+fn a_from_that_names_no_earlier_stage_is_a_source() {
+    let found = |text: &str| -> Vec<String> {
+        super::dockerfile_sources(text)
+            .into_iter()
+            .map(|(item, _)| item)
+            .filter(|item| item.starts_with("--from="))
+            .collect()
+    };
+    assert_eq!(
+        found("FROM scratch AS Build\nFROM scratch\nCOPY --from=alpine /a /a\n"),
+        ["--from=alpine"]
+    );
+    // A stage named later is an image where it is used.
+    assert_eq!(
+        found("FROM scratch\nCOPY --from=tools /a /a\nFROM scratch AS tools\n"),
+        ["--from=tools"]
+    );
+    assert_eq!(
+        found(
+            "FROM scratch AS Build\nFROM scratch\nCOPY --from=build /a /a\nCOPY --from=0 /b /b\nCOPY --from=$TOOLS /c /c\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_registry_package_is_listed_with_its_version_and_checksum() {
+    let found = |source: &str, version: &str, checksum: &str| {
+        super::lock_sources(
+            std::path::Path::new("Cargo.lock"),
+            &format!("[[package]]\nname = \"x\"\nversion = \"{version}\"\nsource = \"{source}\"\nchecksum = \"{checksum}\"\n"),
+        )
+        .expect("a lock file")
+    };
+    for source in [
+        "registry+https://packages.host.dev/index",
+        "sparse+https://packages.host.dev/index/",
+    ] {
+        let first = found(source, "1.0.0", "aa");
+        assert_ne!(first, found(source, "1.1.0", "aa"), "{source}");
+        assert_ne!(first, found(source, "1.0.0", "bb"), "{source}");
+    }
+}

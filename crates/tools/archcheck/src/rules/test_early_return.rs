@@ -391,12 +391,20 @@ fn reexported(names: &Names, list: &mut Vec<String>) -> bool {
     list.len() != before
 }
 
+/// Whether the value that starts `trees` is `Some(…)` and nothing more, so no
+/// method can turn it into `None`.
+fn is_some_call(trees: &[Tree]) -> bool {
+    matches!(trees, [some, Tree::Group('(', _, _), rest @ ..]
+        if some.ident() == Some("Some")
+            && rest.first().is_none_or(|next| next.is_punct(',') || next.is_punct(';')))
+}
+
 /// Whether the value `body` ends in is one a fixture may give: `Some`, or
 /// what a fixture gate answered.
 fn ends_as_fixture(names: &Names, body: &[Tree], fixtures: &[String]) -> bool {
     let some = |name: &Tree, group: &Tree| match (name.ident(), group.group('(')) {
         (Some("Some"), Some(_)) => true,
-        (Some("Ok"), Some(inner)) => inner.first().and_then(Tree::ident) == Some("Some"),
+        (Some("Ok"), Some(inner)) => is_some_call(inner),
         _ => false,
     };
     if mapped_to_some(body) || matches!(body, [.., name, group] if some(name, group)) {
@@ -508,19 +516,31 @@ fn returns_name_their_value(trees: &[Tree]) -> bool {
                 .unwrap_or_default();
             mapped_to_some(value)
                 || match (trees.get(at + 1), trees.get(at + 2)) {
+                    (Some(Tree::Ident(word, _)), _) if word == "Some" => is_some_call(value),
                     (Some(Tree::Ident(value, _)), _)
-                        if matches!(value.as_str(), "Some" | "None" | "Err") =>
+                        if matches!(value.as_str(), "None" | "Err") =>
                     {
                         true
                     }
                     (Some(ok), Some(Tree::Group('(', inner, _))) if ok.ident() == Some("Ok") => {
-                        matches!(inner.first().and_then(Tree::ident), Some("Some" | "None"))
+                        inner.first().and_then(Tree::ident) == Some("None") || is_some_call(inner)
                     }
                     _ => false,
                 }
         }
         _ => true,
     })
+}
+
+/// Whether the outer type of `returns` is `Option`, however it is pathed.
+fn is_option(returns: &str) -> bool {
+    let path = returns.trim_start_matches("::");
+    ["", "std::option::", "core::option::"]
+        .iter()
+        .any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with("Option"))
+        })
 }
 
 /// Whether `body`, of a function returning an `Option`, returns `None` only
@@ -540,7 +560,7 @@ fn passes_none_on(
         })
     }
     if !returns.contains("Option")
-        || (returns.starts_with("Option") && propagates(body))
+        || (is_option(returns) && propagates(body))
         || !returns_name_their_value(body)
         || !ends_as_fixture(names, body, &[gates.fixtures.as_slice(), sure].concat())
     {
@@ -554,7 +574,7 @@ fn passes_none_on(
         ungated_nones: Some(0),
         // In a function returning a `Result`, only `Ok(None)` and
         // `return None` give the caller a `None`.
-        bare_nones: returns.starts_with("Option"),
+        bare_nones: is_option(returns),
     };
     let place = Place {
         guard: String::new(),
@@ -668,7 +688,7 @@ fn quote(trees: &[Tree]) -> String {
                     text.push_str(name);
                 }
                 Tree::Punct(punct, _) => text.push(*punct),
-                Tree::Str(literal, _) => {
+                Tree::Str(literal, _, _) => {
                     text.push('"');
                     text.push_str(literal);
                     text.push('"');
@@ -799,7 +819,10 @@ impl Walk<'_> {
                 {
                     index = brace(trees, index).map_or(index, |body| body + 1);
                 }
-                Tree::Punct('|', _) if trees.get(index).is_some_and(|t| t.group('{').is_some()) => {
+                Tree::Punct('|', _)
+                    if trees.get(index).is_some_and(|t| t.group('{').is_some())
+                        && closes_closure(trees, index - 1) =>
+                {
                     index += 1;
                 }
                 Tree::Group(delimiter, inner, _) => {
@@ -1112,3 +1135,42 @@ impl Rule for TestEarlyReturn {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether the `|` at `at` ends a closure's parameters. A `|` opens them where
+/// no operand precedes it, and the next one closes them; any other is the
+/// operator. Each `;` starts the pairing again.
+fn closes_closure(trees: &[Tree], at: usize) -> bool {
+    let mut parameters = false;
+    // Where the last `|` that is an operator stands: the `|` after it is the
+    // second half of `||`.
+    let mut operator = None;
+    for (index, tree) in trees.iter().enumerate().take(at + 1) {
+        if tree.is_punct(';') {
+            parameters = false;
+            continue;
+        }
+        if !tree.is_punct('|') {
+            continue;
+        }
+        if parameters {
+            if index == at {
+                return true;
+            }
+            parameters = false;
+            continue;
+        }
+        let previous = index.checked_sub(1);
+        parameters = match previous.and_then(|previous| trees.get(previous)) {
+            None => true,
+            Some(Tree::Ident(word, _)) => {
+                matches!(word.as_str(), "async" | "move" | "return" | "in" | "break")
+            }
+            Some(Tree::Punct(punct, _)) => *punct != '?' && previous != operator,
+            Some(_) => false,
+        };
+        if !parameters {
+            operator = Some(index);
+        }
+    }
+    false
+}

@@ -62,7 +62,7 @@ const MODIFIERS: &[&str] = &["pub", "unsafe", "async", "extern", "crate", "mut",
 fn generated(trees: &[Tree]) -> bool {
     trees.iter().any(|tree| match tree {
         Tree::Ident(name, _) => name == "include_proto",
-        Tree::Str(text, _) => text == "OUT_DIR",
+        Tree::Str(text, _, _) => text == "OUT_DIR",
         Tree::Group(_, inner, _) => generated(inner),
         _ => false,
     })
@@ -204,7 +204,7 @@ fn text(trees: &[Tree]) -> String {
 fn only_in_tests(predicate: &[Tree]) -> bool {
     match predicate {
         [tree] => tree.ident() == Some("test"),
-        [key, equals, Tree::Str(feature, _)] => {
+        [key, equals, Tree::Str(feature, _, _)] => {
             key.ident() == Some("feature") && equals.is_punct('=') && feature.starts_with("test-")
         }
         [combinator, group] => {
@@ -249,10 +249,15 @@ impl Walk {
                 let mut reasoned = false;
                 for part in arguments(parts) {
                     match part {
-                        [key, equals, Tree::Str(reason, _)]
+                        [key, equals, Tree::Str(reason, raw, _)]
                             if key.ident() == Some("reason") && equals.is_punct('=') =>
                         {
-                            reasoned = !reason.trim().is_empty();
+                            let blank = if *raw {
+                                reason.trim().is_empty()
+                            } else {
+                                lex::unescape(reason).trim().is_empty()
+                            };
+                            reasoned = !blank;
                         }
                         _ => lints.push(text(part)),
                     }
@@ -464,6 +469,29 @@ fn finding(
 
 /// Members outside the workspace lint table, and Bazel targets declared with a
 /// rule that does not apply it.
+/// The calls, such as `raw_test(`, that `load` statements of `build` give one
+/// of `rules` under another name.
+fn loaded_as(build: &str, rules: &[&str]) -> Vec<String> {
+    let code: String = build
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or_default())
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    code.match_indices("load(")
+        .filter(|(at, _)| *at == 0 || code.get(..*at).is_some_and(|head| head.ends_with('\n')))
+        .filter_map(|(at, _)| code.get(at..)?.split_once(')'))
+        .flat_map(|(statement, _)| statement.split(','))
+        .filter_map(|argument| {
+            let (alias, name) = argument.split_once('=')?;
+            let name = name.trim().trim_matches(['"', '\'']);
+            rules
+                .iter()
+                .any(|rule| rule.strip_suffix('(') == Some(name))
+                .then(|| format!("{}(", alias.trim()))
+        })
+        .collect()
+}
+
 fn opt_in(ctx: &Context, mode: Mode) -> Vec<Finding> {
     const RAW: &[&str] = &[
         "rust_library(",
@@ -487,8 +515,11 @@ fn opt_in(ctx: &Context, mode: Mode) -> Vec<Finding> {
         }
     }
     for build in &ctx.build_files {
+        let aliases = loaded_as(&build.text, RAW);
         for (index, line) in build.text.lines().enumerate() {
-            if RAW.iter().any(|raw| line.starts_with(raw)) {
+            if RAW.iter().any(|raw| line.starts_with(raw))
+                || aliases.iter().any(|alias| line.starts_with(alias.as_str()))
+            {
                 findings.push(finding(
                     "lints_opt_in",
                     mode,

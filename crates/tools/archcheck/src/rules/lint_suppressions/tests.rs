@@ -332,3 +332,48 @@ fn the_comma_between_generic_arguments_does_not_end_the_test_attribute() {
         assert_eq!(found(&ctx), [], "{text}");
     }
 }
+
+#[test]
+fn a_reason_of_only_escaped_whitespace_is_no_reason() {
+    let findings = |reason: &str| {
+        let text = format!(
+            "#[cfg(test)]\nmod t {{\n    #[allow(dead_code, reason = {reason})]\n    fn f() {{}}\n}}\n"
+        );
+        found(&context("", &[("a/src/lib.rs", &text)])).len()
+    };
+    for blank in [
+        r#""\n\t\r""#,
+        r#""\x20\x09""#,
+        r#""\u{20}\u{2_003}""#,
+        "\" \\\n      \"",
+    ] {
+        assert_eq!(findings(blank), 1, "{blank}");
+    }
+    // An escaped backslash, and anything in a raw string, is text.
+    for reason in [r#""\\n""#, r##"r"\n""##, r###"r#"\x20"#"###, r#""\u{41}""#] {
+        assert_eq!(findings(reason), 0, "{reason}");
+    }
+}
+
+#[test]
+fn a_raw_rule_loaded_under_another_name_is_still_a_raw_target() {
+    let targets = |text: &str| {
+        let mut ctx = context("", &[]);
+        ctx.build_files = vec![source("b/BUILD.bazel", text)];
+        found(&ctx).len()
+    };
+    assert_eq!(
+        targets("load(\"@rules_rs//rs:rust_test.bzl\", raw_test = \"rust_test\")\nraw_test(\n)\n"),
+        1
+    );
+    assert_eq!(
+        targets(
+            "load(\n    \"@r//:defs.bzl\",\n    # the (plain) one\n    lib = \"rust_library\",\n)\nlib(\n)\n"
+        ),
+        1
+    );
+    assert_eq!(
+        targets("load(\"//bazel:rust.bzl\", lib = \"space_rust_library\")\nlib(\n)\n"),
+        0
+    );
+}

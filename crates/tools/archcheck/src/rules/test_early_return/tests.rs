@@ -420,3 +420,119 @@ fn a_return_in_a_closure_with_a_return_type_stays_in_the_closure() {
     "#;
     assert_eq!(found(&[("m", source)]).len(), 1);
 }
+
+/// The findings of a test that returns when `fixture`, made of `returns` and
+/// `body`, gives nothing: none where `fixture` passes for a gated fixture.
+fn behind(returns: &str, body: &str) -> usize {
+    // A `Result` is unwrapped before the `let … else`.
+    let call = if returns.starts_with("Result") {
+        "fixture().unwrap()"
+    } else {
+        "fixture()"
+    };
+    let source = format!(
+        "fn fixture() -> {returns} {{\n    {body}\n}}\n#[test]\nfn wrapped() {{\n    let Some(x) = {call} else {{ return; }};\n    assert!(works(x));\n}}\n"
+    );
+    found(&[("m", &source)]).len()
+}
+
+#[test]
+fn a_filtered_some_is_not_a_fixture_answer() {
+    let option = "let Some(db) = db::try_db() else { return None; };\n    ";
+    let result = "let Some(db) = db::try_db() else { return Ok(None); };\n    ";
+    let either = "Result<Option<Db>, Error>";
+    for tail in [
+        "Some(db).filter(|_| false)",
+        "if flag() { return Some(db).filter(|_| false); }\n    Some(db)",
+    ] {
+        assert_eq!(
+            behind("Option<Db>", &format!("{option}{tail}")),
+            1,
+            "{tail}"
+        );
+    }
+    for tail in [
+        "Ok(Some(db).filter(|_| false))",
+        "if flag() { return Ok(Some(db).filter(|_| false)); }\n    Ok(Some(db))",
+    ] {
+        assert_eq!(behind(either, &format!("{result}{tail}")), 1, "{tail}");
+    }
+    // Filtered out, this one returns an error, never `Ok(None)`.
+    let tail = "if flag() { return Some(db).filter(|_| false).ok_or(error()).map(Some); }\n    Ok(Some(db))";
+    assert_eq!(behind(either, &format!("{result}{tail}")), 0, "{tail}");
+    // A `Some` that ends its statement, its arm or its block stays one.
+    for tail in [
+        "if flag() { return Some(db); }\n    Some(db)",
+        "match kind() {\n        Kind::A => return Some(db),\n        Kind::B => {}\n    }\n    Some(db)",
+    ] {
+        assert_eq!(
+            behind("Option<Db>", &format!("{option}{tail}")),
+            0,
+            "{tail}"
+        );
+    }
+}
+
+#[test]
+fn a_pathed_option_return_type_passes_no_none_on_through_a_question_mark() {
+    let body = "let Some(db) = db::try_db() else { return None; };\n    probe()?;\n    Some(db)";
+    for returns in [
+        "Option<Db>",
+        "std::option::Option<Db>",
+        "core::option::Option<Db>",
+        "::std::option::Option<Db>",
+    ] {
+        assert_eq!(behind(returns, body), 1, "{returns}");
+    }
+}
+
+#[test]
+fn a_block_after_a_binary_or_is_walked() {
+    let findings = |before: &str| {
+        let source = format!(
+            "#[test]\nfn t() {{\n    let ready = {before} {{\n        if unavailable() {{\n            return;\n        }}\n        false\n    }};\n    assert!(ready);\n}}\n"
+        );
+        found(&[("m", &source)]).len()
+    };
+    for operand in ["probe()", "ready", "probe()?", "name == \"a\"", "(a | b)"] {
+        for operator in ["||", "|"] {
+            assert_eq!(
+                findings(&format!("{operand} {operator}")),
+                1,
+                "{operand} {operator}"
+            );
+        }
+    }
+    // A closure's body returns from the closure.
+    for opening in [
+        "run(||",
+        "run(move ||",
+        "run(async ||",
+        "run(async move ||",
+        "run(name, |a, b|",
+    ] {
+        let source = format!(
+            "#[test]\nfn t() {{\n    {opening} {{\n        if unavailable() {{\n            return;\n        }}\n    }});\n    assert!(works());\n}}\n"
+        );
+        assert_eq!(found(&[("m", &source)]).len(), 0, "{opening}");
+    }
+}
+
+#[test]
+fn an_earlier_closure_does_not_hide_a_block_after_a_binary_or() {
+    let findings = |before: &str, after: &str| {
+        let source = format!(
+            "#[test]\nfn t() {{\n    {before} {{\n        if unavailable() {{\n            return;\n        }}\n        false\n    }}{after};\n    assert!(ready);\n}}\n"
+        );
+        found(&[("m", &source)]).len()
+    };
+    for (before, after) in [
+        ("let one = || 1;\n    let ready = probe() |", ""),
+        ("let ready = pair(|| 1, probe() |", ")"),
+        ("let ready = ready || probe() |", ""),
+    ] {
+        assert_eq!(findings(before, after), 1, "{before}");
+    }
+    // A closure that returns a closure is still one.
+    assert_eq!(findings("let ready = run(|| |x|", ")"), 0);
+}

@@ -112,6 +112,7 @@ ci/Dockerfile.ci: CARGO_DENY_X86_64_SHA256=9f12ed4c49936e09b48bf862b595cde2fe64f
 ci/Dockerfile.ci: CARGO_NEXTEST_VERSION=0.9.133
 ci/Dockerfile.ci: CARGO_NEXTEST_X86_64_SHA256=a9f992321e8759818400d93abb9477b4b11422d18d216e8d208505bd73454103
 ci/Dockerfile.ci: CARGO_VET_VERSION=0.10.2
+ci/Dockerfile.ci: DEBIAN_SNAPSHOT=20260803T000000Z
 ci/Dockerfile.ci: DOCKER_BUILDX_VERSION=v0.30.1
 ci/Dockerfile.ci: DOCKER_BUILDX_X86_64_SHA256=c37114fcd034025ec68e224657c8a5a850df472ded3ddcbca75ad3a7ebb9710d
 ci/Dockerfile.ci: FROM docker.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
@@ -227,6 +228,7 @@ docker/Dockerfile.openshell-driver: FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
 docker/Dockerfile.openshell-driver: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
 docker/Dockerfile.openshell-driver: FROM runtime-deps
 docker/Dockerfile.openshell-driver: SPACE_RUST_BUILD_IMAGE=space-rust-build-openshell-driver:local
+docker/Dockerfile.rust-artifacts-host: --from=artifacts
 docker/Dockerfile.rust-artifacts-host: FROM ${SPACE_GRPC_HEALTH_PROBE_IMAGE} AS grpc-health-probe
 docker/Dockerfile.rust-artifacts-host: FROM scratch AS build-artifacts-kind-host
 docker/Dockerfile.rust-artifacts-host: SPACE_GRPC_HEALTH_PROBE_IMAGE=space-grpc-health-probe:local
@@ -269,6 +271,7 @@ docker/Dockerfile.rust-build-kind: FROM cook AS build
 docker/Dockerfile.rust-build-kind: FROM scratch AS build-artifacts-kind
 docker/Dockerfile.rust-build-kind: SPACE_GRPC_HEALTH_PROBE_IMAGE=space-grpc-health-probe:local
 docker/Dockerfile.rust-build-kind: SPACE_RUST_CHEF_IMAGE=space-rust-chef-base:local
+docker/Dockerfile.seed-publish: --from=seed
 docker/Dockerfile.seed-publish: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS grpcurl-downloader
 docker/Dockerfile.seed-publish: FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
 docker/Dockerfile.seed-publish: FROM runtime-deps
@@ -391,6 +394,7 @@ templates/firecracker/kernel/Dockerfile: FROM base AS toolchain
 templates/firecracker/kernel/Dockerfile: FROM scratch AS export
 templates/firecracker/kernel/Dockerfile: FROM toolchain AS build
 templates/firecracker/kernel/Dockerfile: FROM ubuntu:24.04@sha256:a2d43bffc46670d7108bb3c0468c67c5557c4c92e83e1e34cbff1322ad1b94dc AS base
+templates/firecracker/kernel/Dockerfile: UBUNTU_SNAPSHOT=20261020T200000Z
 templates/firecracker/kernel/Dockerfile: checksum 796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe
 templates/firecracker/kernel/Dockerfile: https://curl.se/ca/cacert-2026-10-20.pem
 templates/firecracker/kernel/Dockerfile: https://github.com/amazonlinux/linux.git
