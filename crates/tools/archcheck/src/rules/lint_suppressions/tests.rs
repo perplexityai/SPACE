@@ -306,3 +306,29 @@ fn a_test_attribute_ends_at_the_comma_after_what_it_marks() {
         assert_eq!(behaviours, ["no_crossing"], "{text}");
     }
 }
+
+#[test]
+fn a_less_than_or_a_shift_does_not_carry_the_test_attribute_past_its_comma() {
+    for text in [
+        "fn f(x: u8) -> bool {\n    match x {\n        #[cfg(test)]\n        0 => x < 1,\n        #[allow(clippy::no_effect, reason = \"r\")]\n        _ => false,\n    }\n}\n",
+        "fn f(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        0 => 1 << x,\n        #[allow(clippy::identity_op, reason = \"r\")]\n        _ => x + 0,\n    }\n}\n",
+        "fn f(x: u8) -> bool {\n    match x {\n        #[cfg(test)]\n        0 => x <= 1,\n        #[allow(clippy::no_effect, reason = \"r\")]\n        1 => x > 0,\n        _ => false,\n    }\n}\n",
+        "fn f(x: u8) -> bool {\n    match x {\n        #[cfg(test)]\n        0 => x < 1,\n        n if n > 3 => {\n            #[allow(clippy::no_effect, reason = \"r\")]\n            let y = n == 4;\n            y\n        }\n        _ => false,\n    }\n}\n",
+        "fn f(x: u8, y: u8) -> S {\n    S {\n        #[cfg(test)]\n        a: x < y,\n        #[allow(clippy::identity_op, reason = \"r\")]\n        b: y + 0,\n    }\n}\n",
+    ] {
+        let ctx = context("", &[("a/src/lib.rs", text)]);
+        let behaviours: Vec<_> = found(&ctx).into_iter().map(|found| found.0).collect();
+        assert_eq!(behaviours, ["no_crossing"], "{text}");
+    }
+}
+
+#[test]
+fn the_comma_between_generic_arguments_does_not_end_the_test_attribute() {
+    for text in [
+        "fn f(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        0 => g::<u8, Vec<u8>>({\n            #[allow(dead_code, reason = \"r\")]\n            let y = 1;\n            y\n        }),\n        _ => x,\n    }\n}\n",
+        "struct S {\n    #[cfg(test)]\n    a: Map<u8, Box<dyn Fn() -> u8>, [u8; {\n        #[allow(dead_code, reason = \"r\")]\n        const N: usize = 1;\n        N\n    }]>,\n}\n",
+    ] {
+        let ctx = context("", &[("a/src/lib.rs", text)]);
+        assert_eq!(found(&ctx), [], "{text}");
+    }
+}

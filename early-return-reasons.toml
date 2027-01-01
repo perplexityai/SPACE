@@ -268,7 +268,7 @@
 'restored_nocow_file_remains_reflink_compatible: return in the else of `let Some(root)=std::env::var_os("SPACE_NOCOW_TEST_BTRFS_DIR")`' = 'static: run unskipped by //bazel:privileged_btrfs_rust_tests (GitHub bazel-host-tests-ci.yml, path-filtered on pull requests), which exports SPACE_NOCOW_TEST_BTRFS_DIR'
 
 ['crates/l40_api/node/runtime/core/src/volume_slot/tests/volumes.rs']
-'a_fresh_cleanup_of_a_predecessor_leaves_a_successor_under_the_same_attach_id: return under `if let Err(error)=&a2`' = 'gap: skips when this host probe fails; no lane requires it to succeed; close before 2027-01-22, owner SPACE maintainers'
+'a_fresh_cleanup_of_a_predecessor_leaves_a_successor_under_the_same_attach_id: return under `if let Err(error)=&a2`' = 'gap: the attach that reuses the operation ID is refused by design, so the assertions after it do not run; close before 2027-01-22, owner SPACE maintainers'
 
 ['crates/l40_api/node/runtime/supervisor/src/contained_launcher/linux/tests.rs']
 'runner_drops_privileges_without_procfs: return under `if let Some(root)=std::env::var_os(CHILD_ROOT)`' = 'child: returns on one side of a re-run of this test binary; the other side of the same test (parent or helper process) carries the assertions'

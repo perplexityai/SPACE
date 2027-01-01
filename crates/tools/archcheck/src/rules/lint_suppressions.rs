@@ -341,7 +341,9 @@ impl Walk {
                     test_item = false;
                     angles = 0;
                 }
-                Tree::Punct('<', _) => angles += 1,
+                Tree::Punct('<', _) if closes(trees.get(index..).unwrap_or_default()) => {
+                    angles += 1;
+                }
                 Tree::Punct('>', _) => {
                     match index.checked_sub(2).and_then(|at| trees.get(at)) {
                         // `a < b =>` opened nothing.
@@ -356,6 +358,42 @@ impl Walk {
             }
         }
     }
+}
+
+/// Whether the `<` before `rest` has its `>`, and so opens generic arguments.
+/// A less-than or a shift has none before the next match arm, guard,
+/// attribute or statement.
+fn closes(rest: &[Tree]) -> bool {
+    // `a <= b`.
+    if rest.first().is_some_and(|tree| tree.is_punct('=')) {
+        return false;
+    }
+    let mut depth = 1_usize;
+    let mut before = '<';
+    for tree in rest {
+        // A match guard: `a < b, c if c > d =>`.
+        if tree.ident() == Some("if") {
+            return false;
+        }
+        let punct = match tree {
+            Tree::Punct(punct, _) => *punct,
+            _ => ' ',
+        };
+        match punct {
+            '<' => depth += 1,
+            '>' if before == '=' => return false,
+            '>' if before != '-' => {
+                depth -= 1;
+                if depth == 0 {
+                    return true;
+                }
+            }
+            '#' | ';' => return false,
+            _ => {}
+        }
+        before = punct;
+    }
+    false
 }
 
 fn suppressions(source: &str) -> Vec<Suppression> {
