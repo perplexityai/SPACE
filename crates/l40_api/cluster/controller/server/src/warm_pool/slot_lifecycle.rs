@@ -11,7 +11,7 @@ use futures_util::{
     FutureExt,
     stream::{self, StreamExt},
 };
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{NodeSelectorRequirement, NodeSelectorTerm, Pod};
 use kube::{
     Api, Error as KubeError,
     api::{DeleteParams, PostParams, Preconditions},
@@ -27,7 +27,9 @@ use pplx_space_sandbox_pod::{
 };
 use uuid::Uuid;
 
-use super::node_health::{NodeEvictionScope, NodeHealthSnapshot, UnboundWarmingSlot};
+use super::node_health::{
+    MoveBudgetGrant, NodeEvictionScope, NodeHealthSnapshot, UnboundWarmingSlot,
+};
 use super::probe::{
     ClaimableSlotMetadata, claimable_slot_metadata, emit_promote_attempt, pod_ip_for_log,
     ready_slot_matches_pod,
@@ -899,12 +901,13 @@ impl Reconciler {
                 env,
                 egress_forward_rules,
                 granted,
+                MoveBudgetGrant::default(),
             ));
         }
-        for (_, _, d, env, egress_forward_rules, granted) in &mut admitted {
+        for (_, _, d, env, egress_forward_rules, _, move_grant) in &mut admitted {
             if *egress_forward_rules && d.move_creates > 0 {
                 let req = env.filter(|e| e.required).map(|e| e.reference);
-                *granted += nh.reserve_move_budget(
+                *move_grant = nh.reserve_move_budget(
                     d.move_creates,
                     &self.pod_config,
                     d.placement.as_ref(),
@@ -912,24 +915,27 @@ impl Reconciler {
                 );
             }
         }
-        admitted.retain(|(.., granted)| *granted > 0);
+        admitted.retain(|(.., granted, move_grant)| *granted + move_grant.granted > 0);
         let outcomes = stream::iter(admitted)
-            .map(|(idx, cfg, def, env, egress_forward_rules, granted)| {
-                let pods = &pods;
-                async move {
-                    let res = catch_config_future(self.execute_admitted_refill(
-                        &cfg,
-                        &def,
-                        env,
-                        egress_forward_rules,
-                        granted,
-                        nh,
-                        pods,
-                    ))
-                    .await;
-                    (idx, res)
-                }
-            })
+            .map(
+                |(idx, cfg, def, env, egress_forward_rules, granted, move_grant)| {
+                    let pods = &pods;
+                    async move {
+                        let res = catch_config_future(self.execute_admitted_refill(
+                            &cfg,
+                            &def,
+                            env,
+                            egress_forward_rules,
+                            granted,
+                            &move_grant,
+                            nh,
+                            pods,
+                        ))
+                        .await;
+                        (idx, res)
+                    }
+                },
+            )
             .buffer_unordered(conc)
             .collect::<Vec<_>>()
             .await;
@@ -1074,7 +1080,7 @@ impl Reconciler {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "the admitted refill's config, environment, forward-rules flag and budget"
+        reason = "the admitted refill's config, environment, forward-rules flag and budgets"
     )]
     pub(super) async fn execute_admitted_refill(
         &self,
@@ -1083,6 +1089,7 @@ impl Reconciler {
         env: Option<PodEnvironment>,
         egress_forward_rules: bool,
         granted: usize,
+        move_grant: &MoveBudgetGrant,
         nh: &NodeHealthSnapshot,
         pods: &Api<Pod>,
     ) -> Result<ReconcileSummary, WarmPoolError> {
@@ -1095,18 +1102,25 @@ impl Reconciler {
             nh.effective_pool_pod_config(&self.pod_config, pl, req.as_ref(), egress_forward_rules);
         let conc = warm_slot_create_concurrency(config);
         let retained_warming_slot = AtomicBool::new(false);
-        let results = create_warming_slots(granted, conc, || {
-            self.create_warming_slot_with_retention(
-                config,
-                pods,
-                &eff,
-                pl,
-                env,
-                egress_forward_rules,
-                Some(&retained_warming_slot),
-            )
-        })
-        .await;
+        let total = granted + move_grant.granted;
+        let results: Vec<_> = stream::iter(0..total)
+            .map(|index| {
+                let settled_workers = (index >= granted && !move_grant.settled_workers.is_empty())
+                    .then_some(move_grant.settled_workers.as_slice());
+                self.create_warming_slot_with_retention(
+                    config,
+                    pods,
+                    &eff,
+                    pl,
+                    env,
+                    egress_forward_rules,
+                    settled_workers,
+                    Some(&retained_warming_slot),
+                )
+            })
+            .buffer_unordered(conc.max(1))
+            .collect()
+            .await;
         if results
             .iter()
             .any(|r| r.as_ref().is_err_and(WarmPoolError::is_shutdown))
@@ -1137,6 +1151,7 @@ impl Reconciler {
             environment,
             false,
             None,
+            None,
         )
         .await
     }
@@ -1144,10 +1159,13 @@ impl Reconciler {
     /// Inserts a warming slot and creates its Pod. `egress_forward_rules` is
     /// the forward-rules flag the refill was admitted with, which set the slot
     /// budget and `pod_config`; the slot is skipped when the template's policy
-    /// read with the slot row disagrees with it.
+    /// read with the slot row disagrees with it. When `settled_workers` is set
+    /// (for move creates), the Pod's required node affinity restricts
+    /// scheduling to those settled worker `metadata.name` values via
+    /// `matchFields`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the slot's config, Pod inputs, admitted forward-rules flag and retention flag"
+        reason = "the slot's config, Pod inputs, admitted forward-rules flag, settled workers and retention flag"
     )]
     async fn create_warming_slot_with_retention(
         &self,
@@ -1157,6 +1175,7 @@ impl Reconciler {
         node_group_placement: Option<&NodeGroupPlacement>,
         environment: Option<PodEnvironment>,
         egress_forward_rules: bool,
+        settled_workers: Option<&[String]>,
         retained_warming_slot: Option<&AtomicBool>,
     ) -> Result<Option<PoolSlot>, WarmPoolError> {
         with_create_permit_cancellable(&self.create_permits, &self.shutdown_token, async {
@@ -1276,13 +1295,16 @@ impl Reconciler {
                 }
             }
 
-            let pod = build_pool_pod(
+            let mut pod = build_pool_pod(
                 pod_config,
                 &slot,
                 node_group_placement,
                 environment,
                 network_policy.as_ref(),
             );
+            if let Some(workers) = settled_workers {
+                require_settled_workers(&mut pod, workers);
+            }
             let post_params = PostParams::default();
             let create_fut = timed_io_uncancelled(
                 "create-warming-slot-pod",
@@ -1419,6 +1441,7 @@ fn synthetic_unbound_warming_slots(config_id: Uuid, warming_count: i64) -> Vec<U
             requires_node_services_ready: false,
             unscoped: true,
             requires_egress_forward_rules: false,
+            required_node_names: None,
         })
         .collect()
 }
@@ -1451,6 +1474,9 @@ fn collect_unbound_warming_slots(
                     requires_node_services_ready: p.requires_node_services_ready(),
                     unscoped,
                     requires_egress_forward_rules: p.requires_egress_forward_rules_label(),
+                    required_node_names: p
+                        .required_node_names()
+                        .map(|names| names.iter().map(|name| name.to_string()).collect()),
                 })
             }
             // Before the pod reflector observes the pod, its creation-time environment and
@@ -1462,6 +1488,7 @@ fn collect_unbound_warming_slots(
                 requires_node_services_ready: false,
                 unscoped: true,
                 requires_egress_forward_rules: false,
+                required_node_names: None,
             }),
         })
         .collect()
@@ -1571,10 +1598,53 @@ fn create_warming_slot_result<T>(
     summary
 }
 
+/// Restricts a move-created Pod's required node affinity to the settled
+/// forward-rules worker `metadata.name` values that funded its move budget, so
+/// the scheduler cannot place it on a newly-labeled unsettled worker.
+///
+/// Kubernetes `matchFields` for `metadata.name` allows only one value per
+/// requirement, so each existing `NodeSelectorTerm` is expanded into one ORed
+/// term per settled worker while preserving all existing `match_expressions`
+/// and `match_fields`.
+fn require_settled_workers(pod: &mut Pod, workers: &[String]) {
+    if workers.is_empty() {
+        return;
+    }
+    let required = pod
+        .spec
+        .get_or_insert_default()
+        .affinity
+        .get_or_insert_default()
+        .node_affinity
+        .get_or_insert_default()
+        .required_during_scheduling_ignored_during_execution
+        .get_or_insert_default();
+    let existing = std::mem::take(&mut required.node_selector_terms);
+    let base_terms = if existing.is_empty() {
+        vec![NodeSelectorTerm::default()]
+    } else {
+        existing
+    };
+    for base in &base_terms {
+        for worker in workers {
+            let mut term = base.clone();
+            term.match_fields
+                .get_or_insert_default()
+                .push(NodeSelectorRequirement {
+                    key: "metadata.name".to_string(),
+                    operator: "In".to_string(),
+                    values: Some(vec![worker.clone()]),
+                });
+            required.node_selector_terms.push(term);
+        }
+    }
+}
+
 /// Run up to `create_count` warm-slot creations produced by `make`, keeping
 /// at most `concurrency` in flight at a time, and return every result in
 /// completion order. Errors are returned rather than short-circuited so the
 /// caller can count successes and log failures without aborting the tick.
+#[cfg(test)]
 pub(super) async fn create_warming_slots<F, Fut, T>(
     create_count: usize,
     concurrency: usize,

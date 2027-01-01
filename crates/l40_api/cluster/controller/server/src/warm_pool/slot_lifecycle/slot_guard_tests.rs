@@ -245,6 +245,7 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
         requires_node_services_ready: view.requires_node_services_ready(),
         unscoped: false,
         requires_egress_forward_rules: false,
+        required_node_names: None,
     }];
     nh.charge_unbound_warming_pods(&unbound, None);
 
@@ -267,6 +268,7 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
                 requires_node_services_ready: true,
                 unscoped: false,
                 requires_egress_forward_rules: false,
+                required_node_names: None,
             },
             UnboundWarmingSlot {
                 pod_name: "pre-fail-open-2".into(),
@@ -275,6 +277,7 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
                 requires_node_services_ready: true,
                 unscoped: false,
                 requires_egress_forward_rules: false,
+                required_node_names: None,
             },
         ],
         None,

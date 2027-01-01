@@ -53,27 +53,65 @@ impl std::fmt::Display for TeardownSuspendFailure {
 db_private_outside_tests! {
     /// A recovered resident may start a fresh attempt; retained artifacts and
     /// in-flight cleanup cannot supply that authority, even for the same generation.
+    /// A generation whose latest job ended because another pod held the
+    /// sandbox (see [`teardown_suspend_job_ended_for_other_pod`]) may start a
+    /// fresh attempt in any state while no cleanup owns the row.
     fn teardown_suspend_retry_admissible(
         conn: &Connection,
         id: &str,
         generation: ExecutionGeneration,
     ) -> Result<bool> {
+        let ended_for_other_pod = teardown_suspend_ended_for_other_pod(conn, id, generation)?;
         conn.query_row(
             sql!(
                 "SELECT EXISTS (
                  SELECT 1 FROM sandboxes s
-                  WHERE s.id = ?1 AND s.state IN ('started', 'paused')
-                    AND s.space_api_route_execution_generation = ?2
+                  WHERE s.id = ?1
+                    AND (?3 OR (s.state IN ('started', 'paused')
+                        AND s.space_api_route_execution_generation = ?2))
+                    AND s.cleanup_state IS NULL
                     AND s.cleanup_completion IS NULL AND s.cleanup_keep_filesystem IS NULL
                     AND NOT EXISTS (
                         SELECT 1 FROM sandbox_cleanup_episodes e WHERE e.sandbox_id = s.id
                     )
              )"
             ),
-            params![id, generation.get()],
+            params![id, generation.get(), ended_for_other_pod],
             |row| row.get(0),
         )
     }
+}
+
+/// Whether the sandbox's latest teardown job is for `generation` and was
+/// ended with [`TeardownSuspendFailure::OtherPod`] (see
+/// [`teardown_suspend_job_ended_for_other_pod`]).
+fn teardown_suspend_ended_for_other_pod(
+    conn: &Connection,
+    id: &str,
+    generation: ExecutionGeneration,
+) -> Result<bool> {
+    let Some(latest) = super::teardown_suspend::latest_teardown_suspend_operation(conn, id)? else {
+        return Ok(false);
+    };
+    if latest.execution_generation != generation {
+        return Ok(false);
+    }
+    teardown_suspend_job_ended_for_other_pod(conn, &latest.job_id)
+}
+
+/// Whether the teardown job `job_id` failed with
+/// [`TeardownSuspendFailure::OtherPod`]. Such a job ended because the route
+/// named another pod, not because its generation's teardown failed.
+pub fn teardown_suspend_job_ended_for_other_pod(conn: &Connection, job_id: &JobId) -> Result<bool> {
+    conn.query_row(
+        sql!(
+            "SELECT EXISTS (
+             SELECT 1 FROM jobs WHERE job_id = ?1 AND status = 'failed' AND error = ?2
+         )"
+        ),
+        params![job_id, TeardownSuspendFailure::OtherPod.as_str()],
+        |row| row.get(0),
+    )
 }
 
 pub fn fail_teardown_suspend_operation(

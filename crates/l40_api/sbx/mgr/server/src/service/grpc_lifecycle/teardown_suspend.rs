@@ -281,9 +281,17 @@ pub(super) fn teardown_suspend_other_pod_status(answer: crate::db::OtherPodAnswe
             Status::unavailable("an activation or cleanup for another pod is in flight")
         }
         crate::db::OtherPodAnswer::Superseded => {
-            Status::aborted("another pod holds the sandbox at this execution generation")
+            Status::aborted(crate::db::TeardownSuspendFailure::OtherPod.as_str())
         }
     }
+}
+
+/// Whether `error` is [`teardown_suspend_other_pod_status`]'s
+/// [`crate::db::OtherPodAnswer::Superseded`] status. The refusal that returns
+/// it has already ended the generation's job.
+fn is_teardown_suspend_other_pod_superseded(error: &Status) -> bool {
+    error.code() == tonic::Code::Aborted
+        && error.message() == crate::db::TeardownSuspendFailure::OtherPod.as_str()
 }
 
 fn teardown_suspend_pod_result(
@@ -626,6 +634,43 @@ impl SandboxManagerService {
                 state.unowned(),
                 Some(SandboxState::Started | SandboxState::Paused)
             );
+        // A request that names its pod joins this generation's active job as
+        // that pod before its driver is admitted, so the driver compares the
+        // route with the pod that last joined. An observing request doesn't
+        // join, and doesn't admit the driver of a job that records no pod.
+        if resume_persisted
+            && !begin_new
+            && let Some(pod_uid) = pod_uid
+        {
+            if action == TeardownSuspendAction::BeginOrJoin {
+                match crate::db::join_teardown_suspend_operation_for_pod(
+                    &*self.db_conn()?,
+                    &sandbox_id_string,
+                    execution_generation,
+                    pod_uid,
+                ) {
+                    Ok(_) => {}
+                    Err(crate::db::TeardownSuspendClaimError::OtherPod(answer)) => {
+                        return Ok(other_pod_teardown_suspend_response(
+                            answer,
+                            metric_started_at,
+                        ));
+                    }
+                    Err(error) => return Err(Status::internal(format!("db error: {error}"))),
+                }
+            } else if status
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.pod_uid.is_none())
+            {
+                return Ok(teardown_suspend_prepare_response(
+                    TeardownSuspendOutcome::Pending,
+                    Some("this generation's teardown job records no pod".to_string()),
+                    crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+                    metric_started_at,
+                ));
+            }
+        }
         if begin_new || resume_persisted {
             self.spawn_teardown_suspend_driver(sandbox_id, execution_generation, event_trigger);
             return Ok(teardown_suspend_prepare_response(
@@ -695,12 +740,19 @@ impl SandboxManagerService {
                 return Ok(TerminalTeardownSuspend::Deleted);
             }
             None if exact.is_some() => Some(crate::db::TeardownSuspendFailure::Missing),
+            // A job ended because another pod held the sandbox isn't a
+            // failure of this generation's teardown.
             _ if exact.is_some_and(|operation| {
                 operation.status == crate::db::TeardownSuspendOperationStatus::Failed
-            }) && !crate::db::read::sandbox_view(&db, sandbox_id)
-                .teardown()
-                .retry_admissible(generation)
-                .map_err(|error| Status::internal(format!("db error: {error}")))? =>
+            }) && !exact
+                .map_or(Ok(false), |operation| {
+                    crate::db::teardown_suspend_job_ended_for_other_pod(&db, &operation.job_id)
+                })
+                .map_err(|error| Status::internal(format!("db error: {error}")))?
+                && !crate::db::read::sandbox_view(&db, sandbox_id)
+                    .teardown()
+                    .retry_admissible(generation)
+                    .map_err(|error| Status::internal(format!("db error: {error}")))? =>
             {
                 Some(crate::db::TeardownSuspendFailure::Failed)
             }
@@ -991,6 +1043,11 @@ impl SandboxManagerService {
         let Err(error) = &result else {
             return result;
         };
+        // The refusal ended this drive's job. A later job for the generation
+        // belongs to another request, so it isn't paced or failed here.
+        if is_teardown_suspend_other_pod_superseded(error) {
+            return result;
+        }
         let verdict = self
             .teardown_drive_refusal_verdict(execution_generation, error)
             .await;

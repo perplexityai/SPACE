@@ -734,28 +734,15 @@ impl KubernetesSubstrate {
                         .network_policy_override
                         .unwrap_or(request.template_network_policy)
                         .has_egress_forward_rules();
-                    match self.slot_forward_rules_node(egress_forward_rules, pod.as_deref()) {
-                        SlotForwardRulesNode::Admits => {}
-                        SlotForwardRulesNode::Unlabeled => {
-                            tracing::info!(
-                                claim_id = %claim.claim_id,
-                                sandbox_id = %claim.sandbox_id,
-                                pod_name = %claim.pod_name,
-                                "the admitted warm-pool pod's node doesn't publish the \
-                                 egress-forward-rules label; not adopting it"
-                            );
-                            return self.invalidate_admitted_pool_slot(&claim).await;
-                        }
-                        SlotForwardRulesNode::Unknown => {
-                            tracing::info!(
-                                claim_id = %claim.claim_id,
-                                sandbox_id = %claim.sandbox_id,
-                                pod_name = %claim.pod_name,
-                                "the admitted warm-pool pod's node isn't in the Node cache; \
-                                 keeping claim for retry"
-                            );
-                            return Ok(AdmittedPoolClaimLookup::Transient);
-                        }
+                    if let Some(early) = self
+                        .check_admitted_forward_rules_node(
+                            egress_forward_rules,
+                            &claim,
+                            pod.as_deref(),
+                        )
+                        .await?
+                    {
+                        return Ok(early);
                     }
                     match self
                         .admitted_pool_pod_placement_admits(request, pod.as_deref())
@@ -769,7 +756,27 @@ impl KubernetesSubstrate {
                             .pooled_pod_environment(request.template, &claim, pod.as_deref())
                             .await
                         {
-                            Ok(environment) => environment == PooledPodEnvironment::Admitted,
+                            Ok(environment) => {
+                                if environment == PooledPodEnvironment::Admitted {
+                                    // The node's label is read again here, after
+                                    // the placement and environment awaits, so a
+                                    // label withdrawn during those awaits does not
+                                    // return `Adoptable`.
+                                    if let Some(early) = self
+                                        .check_admitted_forward_rules_node(
+                                            egress_forward_rules,
+                                            &claim,
+                                            pod.as_deref(),
+                                        )
+                                        .await?
+                                    {
+                                        return Ok(early);
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                             Err(
                                 error @ (SubstrateError::Unavailable { .. }
                                 | SubstrateError::Timeout { .. }
@@ -849,6 +856,37 @@ impl KubernetesSubstrate {
         );
         pool::invalidate_claimed_pool_slot(self.store.pool(), claim).await?;
         Ok(AdmittedPoolClaimLookup::ReleasePending)
+    }
+
+    async fn check_admitted_forward_rules_node(
+        &self,
+        egress_forward_rules: bool,
+        claim: &PooledExecutionClaim,
+        pod: Option<&SandboxPodView>,
+    ) -> Result<Option<AdmittedPoolClaimLookup>, ControllerError> {
+        match self.slot_forward_rules_node(egress_forward_rules, pod) {
+            SlotForwardRulesNode::Admits => Ok(None),
+            SlotForwardRulesNode::Unlabeled => {
+                tracing::info!(
+                    claim_id = %claim.claim_id,
+                    sandbox_id = %claim.sandbox_id,
+                    pod_name = %claim.pod_name,
+                    "the admitted warm-pool pod's node doesn't publish the \
+                     egress-forward-rules label; not adopting it"
+                );
+                self.invalidate_admitted_pool_slot(claim).await.map(Some)
+            }
+            SlotForwardRulesNode::Unknown => {
+                tracing::info!(
+                    claim_id = %claim.claim_id,
+                    sandbox_id = %claim.sandbox_id,
+                    pod_name = %claim.pod_name,
+                    "the admitted warm-pool pod's node isn't in the Node cache; \
+                     keeping claim for retry"
+                );
+                Ok(Some(AdmittedPoolClaimLookup::Transient))
+            }
+        }
     }
 
     /// Whether a claimed slot's `pod` runs on a node a policy with egress
