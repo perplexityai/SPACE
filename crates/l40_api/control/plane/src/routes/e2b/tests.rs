@@ -3039,6 +3039,16 @@ fn create_translation_maps_network_policy_permutations() {
                     "{} allow",
                     case.name
                 );
+                for allow in &policy.egress.allow {
+                    let resolver = ["8.8.8.8/32", "1.1.1.1/32"]
+                        .contains(&allow.destination().to_string().as_str());
+                    assert_eq!(
+                        allow.port_list(),
+                        if resolver { "53" } else { "" },
+                        "{} allow ports",
+                        case.name
+                    );
+                }
                 assert_eq!(
                     destination_set(&policy.egress.deny),
                     string_set(expected.deny),

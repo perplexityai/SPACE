@@ -53,7 +53,8 @@ fn composition_adds_the_ecw_resolvers_and_keeps_error_responses() {
     let resolved = configured.resolve(&selection).unwrap();
     let allow = |policy: &NetworkPolicyV1| serde_json::to_value(&policy.egress.allow).unwrap();
     let with_resolvers = serde_json::json!([
-        {"domain":"sensor.example.test"}, {"cidr":"8.8.8.8/32"}, {"cidr":"1.1.1.1/32"}
+        {"domain":"sensor.example.test"},
+        {"cidr":"8.8.8.8/32", "ports":"53"}, {"cidr":"1.1.1.1/32", "ports":"53"}
     ]);
 
     // A deny-by-default base gets the ECW resolvers, whichever policy is the base.
@@ -69,11 +70,18 @@ fn composition_adds_the_ecw_resolvers_and_keeps_error_responses() {
             .unwrap()
             .unwrap();
         assert_eq!(allow(&composed), with_resolvers);
-        assert!(["8.8.8.8", "1.1.1.1"].iter().all(|resolver| {
-            composed
-                .egress_decision_for_ip(resolver.parse().unwrap())
-                .is_allowed()
-        }));
+        for resolver in ["8.8.8.8", "1.1.1.1"] {
+            for (port, allowed) in [(53, true), (443, false), (853, false)] {
+                let socket = std::net::SocketAddr::new(resolver.parse().unwrap(), port);
+                assert_eq!(
+                    composed
+                        .egress_decision_for_socket(socket, false)
+                        .is_allowed(),
+                    allowed,
+                    "{socket}"
+                );
+            }
+        }
     }
     let composed = compose_override(&resolved, None, Some(&NetworkPolicyV1::allow_all()))
         .unwrap()
@@ -182,7 +190,8 @@ fn composition_with_the_ecw_resolvers_is_idempotent(#[case] exemptions_enabled: 
     assert_eq!(
         serde_json::to_value(&composed.egress.allow).unwrap(),
         serde_json::json!([
-            {"cidr":"8.8.8.0/24"}, {"domain":"sensor.example.test"}, {"cidr":"1.1.1.1/32"}
+            {"cidr":"8.8.8.0/24"}, {"domain":"sensor.example.test"},
+            {"cidr":"1.1.1.1/32", "ports":"53"}
         ])
     );
     assert_eq!(recompose(&disabled, &composed), composed);

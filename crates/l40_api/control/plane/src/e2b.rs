@@ -16,7 +16,7 @@ use axum::{
     response::IntoResponse,
 };
 use pplx_space_ecw_credential::{EcwCredentialKeyring, EcwCredentialKind};
-use pplx_space_net_common::{EgressAllowV1, EgressDestinationV1, IpCidr};
+use pplx_space_net_common::{EgressAllowV1, EgressDestinationV1, IpCidr, PortRange};
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::{EcwCredentialEpoch, SandboxId};
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,8 @@ pub(crate) use pplx_space_sandbox_lifecycle::timeout_policy::{
 pub(crate) const ECW_RESPONSE_DEFAULT_ENVD_VERSION: &str = "0.5.7";
 const ECW_STATIC_RESOLVER_ALLOW_IPS: &[&str] = &["8.8.8.8", "1.1.1.1"];
 
-/// Adds each resolver, all ports, unless an allow already admits it on port 53.
+/// Adds each resolver on port 53 unless an allow already admits it there. The
+/// policy must deny by default, as port scopes require.
 pub(crate) fn with_ecw_dns_resolver_allows(
     allow_destinations: Vec<EgressAllowV1>,
 ) -> Vec<EgressAllowV1> {
@@ -53,7 +54,9 @@ pub(crate) fn with_ecw_dns_resolver_allows(
             let cidr = format!("{raw_ip}/32")
                 .parse::<IpCidr>()
                 .expect("static ECW resolver CIDR must be valid");
-            EgressDestinationV1::Cidr(cidr).into()
+            let dns = PortRange::new(53, 53).expect("static DNS port must be valid");
+            EgressAllowV1::with_ports(EgressDestinationV1::Cidr(cidr), vec![dns])
+                .expect("one port is a valid port list")
         })
         .collect::<Vec<_>>();
 

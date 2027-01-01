@@ -40,7 +40,7 @@ A non-federated create ignores the header and applies no profiles, including
 defaults, while recording an invalid-request admission.
 
 Composition adds allows and exemptions without duplicates. Default-deny policies
-also receive the ECW DNS resolver allowances. Explicit tenant denies and platform
+also allow the ECW DNS resolvers on port 53. Explicit tenant denies and platform
 denies still win; TLS exemptions do not themselves allow traffic.
 
 The sandbox stores the selected names in `egress_profiles`, a PostgreSQL

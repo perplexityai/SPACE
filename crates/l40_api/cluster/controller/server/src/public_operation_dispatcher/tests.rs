@@ -1054,7 +1054,8 @@ async fn native_executor_persists_operator_policy_on_update_and_template_reset()
                     if !reset {
                         allows.extend(
                             serde_json::json!([
-                                {"cidr": "8.8.8.8/32"}, {"cidr": "1.1.1.1/32"}
+                                {"cidr": "8.8.8.8/32", "ports": "53"},
+                                {"cidr": "1.1.1.1/32", "ports": "53"}
                             ])
                             .as_array()
                             .unwrap()
