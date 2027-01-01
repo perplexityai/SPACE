@@ -486,3 +486,130 @@ async fn cluster_takes_share_a_bounded_pool_and_skip_busy_connections() -> TestR
     bucket.clear(&key).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_takes_reuse_warm_connection_without_storming_stalled_shard() -> TestResult {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    // 3 Redis shards: Shard A (slots 0..=5460, healthy, 1ms EVALSHA),
+    // Shard B (slots 5461..=10922, healthy), Shard C (slots 10923..=16383, blips >50ms).
+    let shard_a = TcpListener::bind("127.0.0.1:0").await?;
+    let shard_b = TcpListener::bind("127.0.0.1:0").await?;
+    let shard_c = TcpListener::bind("127.0.0.1:0").await?;
+    let seed = shard_a.local_addr()?;
+    let slots = format!(
+        "*3\r\n\
+         *3\r\n:0\r\n:5460\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n\
+         *3\r\n:5461\r\n:10922\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n\
+         *3\r\n:10923\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n",
+        seed.port(),
+        shard_b.local_addr()?.port(),
+        shard_c.local_addr()?.port(),
+    );
+
+    let shard_c_slow = Arc::new(AtomicBool::new(false));
+    let accepts_a = Arc::new(AtomicUsize::new(0));
+    let accepts_b = Arc::new(AtomicUsize::new(0));
+    let accepts_c = Arc::new(AtomicUsize::new(0));
+
+    for (listener, is_a, is_c, accepts) in [
+        (shard_a, true, false, Arc::clone(&accepts_a)),
+        (shard_b, false, false, Arc::clone(&accepts_b)),
+        (shard_c, false, true, Arc::clone(&accepts_c)),
+    ] {
+        let slots = slots.clone();
+        let shard_c_slow = Arc::clone(&shard_c_slow);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::Relaxed);
+                let slots = slots.clone();
+                let shard_c_slow = Arc::clone(&shard_c_slow);
+                tokio::spawn(async move {
+                    let mut decoder = Default::default();
+                    while let Ok(value) =
+                        redis::parse_redis_value_async(&mut decoder, &mut socket).await
+                    {
+                        if is_c && shard_c_slow.load(Ordering::Acquire) {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        let args: Vec<String> =
+                            redis::from_redis_value(value).expect("Redis command");
+                        let cmd = args.first().map(String::as_str).unwrap_or_default();
+                        if is_a && cmd == "EVALSHA" {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        let reply = match cmd {
+                            "CLIENT" | "READONLY" => "+OK\r\n".to_owned(),
+                            "PING" => {
+                                format!("+{}\r\n", args.get(1).map_or("PONG", String::as_str))
+                            }
+                            "CLUSTER" => slots.clone(),
+                            "EVALSHA" if is_a => "*2\r\n:0\r\n$1\r\n0\r\n".to_owned(),
+                            _ => panic!("unexpected command: {args:?}"),
+                        };
+                        if socket.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let bucket =
+        RedisTokenBucket::from_cluster_url(&format!("redis://{seed}"))?.with_timeout(SHORT_TIMEOUT);
+    let key = "test:{bar}"; // CRC16("bar") = 5061 -> Shard A (0..=5460)
+
+    // Warm 1 reusable connection across all 3 shards while Shard C is healthy.
+    assert!(matches!(
+        bucket.consume(key, 1.0, 1.0, 1.0).await?,
+        ConsumeOutcome::RateLimited { .. }
+    ));
+
+    // Shard C slows past SHORT_TIMEOUT (50ms); reset per-shard accept counters.
+    shard_c_slow.store(true, Ordering::Release);
+    accepts_a.store(0, Ordering::Relaxed);
+    accepts_b.store(0, Ordering::Relaxed);
+    accepts_c.store(0, Ordering::Relaxed);
+
+    // Run two back-to-back waves of 10 concurrent takes to healthy Shard A while
+    // the single background growth dial is still blocked on slow Shard C.
+    for wave in 1..=2 {
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..10 {
+            let bucket = bucket.clone();
+            set.spawn(async move { bucket.consume(key, 1.0, 1.0, 1.0).await });
+        }
+        let mut completed = 0usize;
+        let mut timed_out = 0usize;
+        while let Some(res) = set.join_next().await {
+            match res? {
+                Ok(ConsumeOutcome::RateLimited { .. } | ConsumeOutcome::Admitted { .. }) => {
+                    completed += 1;
+                }
+                Err(BucketError::Timeout(_)) => timed_out += 1,
+                Err(other) => panic!("wave {wave}: unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!(
+            completed, 10,
+            "wave {wave}: all 10 requests should reuse the warm connection within 50ms"
+        );
+        assert_eq!(
+            timed_out, 0,
+            "wave {wave}: no request to healthy Shard A should time out and fail open"
+        );
+    }
+
+    let new_a = accepts_a.load(Ordering::Relaxed);
+    let new_b = accepts_b.load(Ordering::Relaxed);
+    let new_c = accepts_c.load(Ordering::Relaxed);
+    assert!(
+        new_a <= 1 && new_b <= 1 && new_c <= 1,
+        "at most 1 bounded single-flight growth dial may hit each shard across both waves, \
+         saw shard_a={new_a}, shard_b={new_b}, shard_c={new_c}"
+    );
+    Ok(())
+}
