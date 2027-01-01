@@ -3057,8 +3057,22 @@
       "label": "@crates//:wasm-bindgen-shared-0.2.128"
     },
     {
+      "name": "wasmtime",
+      "label": "@crates//:wasmtime-52.0.1",
+      "aliases": [
+        "@crates//:wasmtime"
+      ]
+    },
+    {
       "name": "wasmtimer",
       "label": "@crates//:wasmtimer-0.4.3"
+    },
+    {
+      "name": "wat",
+      "label": "@crates//:wat-1.264.0",
+      "aliases": [
+        "@crates//:wat"
+      ]
     },
     {
       "name": "web_sys",

@@ -1,0 +1,80 @@
+# Embedded SPACE SDK
+
+Run a Wasm component inside a trusted Rust application. This prototype does
+not start a daemon or contact a SPACE cluster. A sandbox has private guest
+state but shares the application's process and failure domain. Use a separate
+process or VM when the workload requires crash or process-wide OOM isolation.
+
+## Run a session
+
+The application chooses a trusted component and a fixed endpoint. A sandbox
+starts with no access unless the host supplies a grant. This example assumes
+a Tokio runtime with timers and I/O enabled.
+
+```rust
+use pplx_space_sdk::{Policy, Space, Template};
+
+let space = Space::embedded().build()?;
+let prepared = space.prepare(Template::wasm("worker.wasm")).await?;
+let grant = Policy::allow_get("https://example.org/status")?;
+let sandbox = space.create(&prepared).policy(grant).await?;
+let result = sandbox.invoke(b"status").await;
+sandbox.delete().await;
+let response = result?;
+```
+
+For a runnable echo component, run `cargo test -p pplx-space-sdk --doc`.
+The [test component](src/tests.rs) also exercises the optional host import:
+
+```wit
+package example:worker;
+
+world worker {
+    import get: func() -> result<list<u8>, u16>;
+    export invoke: func(input: list<u8>) -> list<u8>;
+}
+```
+
+No other imports are linked. The host makes a GET to the configured HTTPS
+URL and returns the body on success. Errors carry a status code: 403 for a
+missing grant, 413 for an oversized body, 502 for transport failure, or the
+upstream non-success status. The guest cannot set a destination, headers or
+credentials. The host must vet the URL and its DNS environment. Do not take
+an endpoint directly from an untrusted request. Proxies, redirects, retries
+and connection reuse are disabled.
+
+## Lifetime and enforcement
+
+Prepare once and share the artifact within one client. Preparation hashes
+the bytes, so changing the content at a path changes the cache key. The
+client caches eight compiled components by default. Caller-held artifacts
+and live stores can outlive eviction. Compilation runs on blocking workers
+with two admission slots; use trusted, bounded artifacts (up to 32 MiB).
+Guest execution budgets do not cover compilation or total process RSS.
+
+The registry owns up to 64 live sandboxes by default. `space.get(id)` and
+`space.list()` only inspect that registry. Dropping a handle does not end a
+session. Call `delete().await` to stop it and invalidate other handles. No
+state survives process exit. A trap, execution timeout, oversized guest
+result or cancellation after entry retires the instance. Do not blindly
+retry an invocation that may have performed an external operation.
+
+Each instance runs one call and admits one waiter. Excess work returns
+`Busy`. Defaults are one 64 MiB linear memory, 10 million fuel units and a
+five-second deadline per initialization or call, excluding queue time.
+Invocation input, output and each response body are limited to 1 MiB. The
+output check happens after lifting from guest memory. Use `Limits` to tune
+memory, fuel and deadline at creation.
+
+The creation grant is the ceiling. To revoke, await
+`sandbox.update_policy(Policy::default())`. Only the original endpoint can
+be granted again. The returned revision is installed, not merely accepted.
+Each GET checks the current revision, including calls from a queued
+invocation. A pending send holds a read lease through response headers,
+bounded by a two-second HTTP timeout. A body already in flight may finish
+after revocation. Tracing records sandbox ID, revision, operation, decision
+and reason without the URL or payload.
+
+Run `cargo test --locked -p pplx-space-sdk` for the lifecycle, resource and
+policy tests. The revocation test uses a loopback TLS server with an
+ephemeral certificate and counts requests at the receiving end.
