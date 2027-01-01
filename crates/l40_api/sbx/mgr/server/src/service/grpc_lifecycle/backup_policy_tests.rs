@@ -3611,3 +3611,91 @@ async fn an_inheritor_keeps_its_override_until_the_expected_default_is_served() 
         drain_service_tasks(&service).await;
     }
 }
+
+/// One warm slot's row through its adoption, as the control plane and then
+/// node-controller update it, with a gateway answering. The slot inherits at
+/// generation 0. An adoption the gateway doesn't install fails, and sent
+/// again is confirmed with its reference. The owner's next override is
+/// installed, and the adoption sent once more leaves it in place and reports
+/// it.
+#[rstest::rstest]
+#[case::with_its_own_policy(Some(Egress::Deny))]
+#[case::inheriting(None)]
+#[tokio::test]
+async fn a_warm_slot_adoption_is_confirmed_by_its_gateway_on_one_row(
+    #[case] adopted: Option<Egress>,
+) {
+    use crate::service::test_gateway::TestGateway;
+    use policy_proto::NetworkPolicyApplyDecision::{Apply, Skip};
+    use pplx_space_net_common::EffectiveNetworkPolicyRefScope::{Sandbox, Template};
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Started);
+    crate::db::update_netgtw_pid(&conn, &id, 10_042, 4_242).unwrap();
+    let mut service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            template_resolver: template_manager_serving(Egress::Allow, 5),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    service.requires_guarded_cluster_policy_writes = true;
+    let gateway = TestGateway::serve(&id);
+    let stored = || {
+        let row = service.lookup_sandbox(&id).unwrap();
+        (row.network_policy_override, row.network_policy_generation)
+    };
+    let confirmed = |request: tonic::Request<crate::proto::SetNetworkPolicyRequest>| async {
+        service
+            .set_network_policy(request)
+            .await
+            .unwrap()
+            .into_inner()
+    };
+    let adoption_ref = match adopted {
+        Some(egress) => cluster_reference(Sandbox, &id, 1, egress),
+        None => cluster_reference(Template, "seed", 5, Egress::Allow),
+    };
+    let adoption = || {
+        let mut request = match adopted {
+            Some(_) => set_policy_request(&id, adopted, false, 1, cluster),
+            None => inherit_expecting(&id, Egress::Allow, 5),
+        };
+        request.get_mut().policy_generation = 1;
+        request.get_mut().sync_to_gateway = true;
+        guarded(request, &adoption_ref)
+    };
+    assert_eq!(stored(), (None, 0));
+
+    gateway.set_installs(false);
+    let failed = service.set_network_policy(adoption()).await.unwrap_err();
+    assert_eq!(failed.code(), tonic::Code::Unavailable, "{failed}");
+    assert_eq!(stored(), (adopted.map(stored_policy), 1));
+    assert_eq!(gateway.installed(), Vec::<String>::new());
+
+    gateway.set_installs(true);
+    let retried = confirmed(adoption()).await;
+    assert_eq!(retried.inherited, adopted.is_none());
+    assert_eq!(retried.applied_policy_ref, adoption_ref.to_string());
+    assert_eq!(stored(), (adopted.map(stored_policy), 1));
+
+    let owner_ref = cluster_reference(Sandbox, &id, 2, Egress::Ruled);
+    let mut owner = set_policy_request(&id, Some(Egress::Ruled), false, 2, cluster);
+    owner.get_mut().sync_to_gateway = true;
+    let updated = confirmed(guarded(owner, &owner_ref)).await;
+    assert_eq!(updated.apply_decision, Apply as i32);
+    assert_eq!(updated.applied_policy_ref, owner_ref.to_string());
+
+    let replayed = confirmed(adoption()).await;
+    assert_eq!(replayed.apply_decision, Skip as i32);
+    assert_eq!(replayed.effective_generation, 2);
+    assert_eq!(replayed.effective_policy, Some(wire_policy(Egress::Ruled)));
+    assert_eq!(replayed.applied_policy_ref, owner_ref.to_string());
+    assert_eq!(stored(), (Some(stored_policy(Egress::Ruled)), 2));
+    assert_eq!(
+        gateway.installed(),
+        [&adoption_ref, &owner_ref, &owner_ref].map(ToString::to_string)
+    );
+    drain_service_tasks(&service).await;
+}

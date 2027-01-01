@@ -1486,6 +1486,10 @@ impl SandboxManagerService {
     }
 
     pub(super) fn sandbox_has_live_net_gateway(sandbox: &crate::db::SandboxRow) -> bool {
+        #[cfg(test)]
+        if sandbox.netgtw_pid.is_some() && super::test_gateway::socket(&sandbox.id).is_some() {
+            return true;
+        }
         sandbox.netgtw_pid.is_some() && sidecar_alive(&sandbox.id, NET_GATEWAY_SIDECAR_PID_NAME)
     }
 

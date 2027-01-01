@@ -776,7 +776,12 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		emitShimStepError("create", "parse_network_policy", "parse_network_policy", err)
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
 	}
-	if err := checkColdCreatePolicyRef(expectedRef, sandboxNetworkPolicy); err != nil {
+	sandboxTemplateNetworkPolicy, err := spec.sandboxTemplateNetworkPolicy()
+	if err != nil {
+		emitShimStepError("create", "parse_network_policy", "parse_network_policy", err)
+		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox template network policy: %v", err)
+	}
+	if err := checkColdCreatePolicyRef(spec, expectedRef, sandboxNetworkPolicy, sandboxTemplateNetworkPolicy); err != nil {
 		emitShimStepError("create", "unsupported_network_policy", "unsupported_network_policy", err)
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
 	}
@@ -802,6 +807,9 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		VolumeEncryption:            volumeEncryption,
 		DiskIoMaxOperationsPerSec:   sandboxDiskIOMaxOperationsPerSec,
 		DiskIoMaxBandwidthMibPerSec: sandboxDiskIOMaxBandwidthMiBPerSec,
+	}
+	if spec.inheritsTemplatePolicy(expectedRef, sandboxNetworkPolicy, sandboxTemplateNetworkPolicy) {
+		inheritTemplatePolicy(createReq, *expectedRef, sandboxTemplateNetworkPolicy)
 	}
 	if requestedSandboxID != nil {
 		createReq.SandboxId = ptr(requestedSandboxID.String())

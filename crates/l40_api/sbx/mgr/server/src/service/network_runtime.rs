@@ -245,6 +245,19 @@ pub(super) struct ConvergedRefresh {
     pub digest: DigestCheck,
 }
 
+async fn connect_net_gateway(
+    sandbox_id: &str,
+) -> Result<
+    pplx_space_net_gateway_client::NetGatewayControlGrpcClient,
+    pplx_space_net_gateway_client::ConnectError,
+> {
+    #[cfg(test)]
+    if let Some(socket) = super::test_gateway::socket(sandbox_id) {
+        return pplx_space_net_gateway_client::connect_path(&socket).await;
+    }
+    pplx_space_net_gateway_client::connect(sandbox_id).await
+}
+
 /// Wait at most 60s for Ready and the requested policy ref, including connection,
 /// RPCs and backoff. A shorter caller deadline still wins. Channels are reused
 /// between polls; the gateway owns all configured readiness dependencies.
@@ -264,7 +277,7 @@ pub(super) async fn refresh_network_policy(
             let client = &client;
             async move {
                 client
-                    .get_or_connect(|| pplx_space_net_gateway_client::connect(sandbox_id))
+                    .get_or_connect(|| connect_net_gateway(sandbox_id))
                     .await
                     .map_err(NetworkPolicyRefreshAttemptError::Connect)?
                     .refresh_network_policy(request)

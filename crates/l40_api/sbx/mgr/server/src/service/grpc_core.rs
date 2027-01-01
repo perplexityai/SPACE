@@ -1786,3 +1786,5 @@ mod guarded_methods_tests;
 mod tests;
 #[cfg(test)]
 mod unpersisted_cleanup_tests;
+#[cfg(test)]
+mod warm_slot_create_tests;

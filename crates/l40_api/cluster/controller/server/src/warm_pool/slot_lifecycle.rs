@@ -44,7 +44,7 @@ use super::{
 };
 use crate::env_config::EnvConfig;
 use crate::metrics::warm_pool::PromoteOutcome;
-use crate::pod::{build_pool_pod, pool_pod_name};
+use crate::pod::{build_pool_pod, pool_pod_name, slot_network_policy};
 
 const MIN_UNSCHEDULED_WARMING_SLOT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const UNSCHEDULED_WARMING_TIMEOUT_ENV: &str =
@@ -978,6 +978,41 @@ impl Reconciler {
                 }
                 Err(err) => return Err(err.into()),
             };
+            // The template's policy, read with the slot row so the Pod is
+            // built with the policy and generation the slot was inserted at.
+            let template_policy = self
+                .timed_postgres(
+                    "warming-slot-template-network-policy",
+                    pplx_space_template_store::templates::present_network_policy(
+                        &mut tx,
+                        config.template_name.as_str(),
+                    ),
+                )
+                .await?;
+            let network_policy = match slot_network_policy(
+                self.guarded_cluster_policy_writes,
+                reserved_sandbox_id,
+                config.template_name.as_str(),
+                template_policy.as_ref().map(|present| {
+                    (
+                        &present.network_policy_json,
+                        u64::try_from(present.network_policy_generation).unwrap_or(0),
+                    )
+                }),
+            ) {
+                Ok(network_policy) => network_policy,
+                Err(missing) => {
+                    // Dropping the transaction rolls the slot row back.
+                    tracing::info!(
+                        config_id = %config.id,
+                        template_release_id = %config.template_release_id,
+                        template = %config.template_name,
+                        reason = %missing,
+                        "warm pool: skipping warming slot creation because its Pod can't carry the template's network policy"
+                    );
+                    return Ok(None);
+                }
+            };
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
             }
@@ -1001,7 +1036,13 @@ impl Reconciler {
                 }
             }
 
-            let pod = build_pool_pod(pod_config, &slot, node_group_placement, environment);
+            let pod = build_pool_pod(
+                pod_config,
+                &slot,
+                node_group_placement,
+                environment,
+                network_policy.as_ref(),
+            );
             let post_params = PostParams::default();
             let create_fut = timed_io_uncancelled(
                 "create-warming-slot-pod",

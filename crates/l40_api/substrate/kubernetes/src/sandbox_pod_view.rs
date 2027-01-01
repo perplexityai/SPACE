@@ -31,7 +31,9 @@ use pplx_space_sandbox_pod::{
     NODE_NAME_MATCH_FIELD, NODE_SERVICES_NOT_READY_VALUE, NODE_SERVICES_READY_LABEL,
     NVIDIA_GPU_RESOURCE, SANDBOX_CHECKPOINT_ANNOTATION, SANDBOX_CLIENT_ID_LABEL,
     SANDBOX_ENVIRONMENT_ANNOTATION, SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION,
-    SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_ID_ANNOTATION, SANDBOX_MANAGED_BY_LABEL,
+    SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
+    SANDBOX_ID_ANNOTATION, SANDBOX_MANAGED_BY_LABEL, SANDBOX_NETWORK_POLICY_ANNOTATION,
+    SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION, SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
     SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_POOL_CONFIG_ID_KEY, SANDBOX_POOL_ROLE_KEY,
     SANDBOX_POOL_SLOT_ID_KEY, SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_ID_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_REASON_ANNOTATION,
@@ -41,7 +43,8 @@ use pplx_space_sandbox_pod::{
     SANDBOX_RUNTIME_UPGRADE_TARGET_ENVIRONMENT_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_TARGET_STATE_ANNOTATION,
     SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION, SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION,
-    SANDBOX_TEARDOWN_PROTOCOL_ANNOTATION, SANDBOX_TRACEPARENT_ANNOTATION, is_environment_label_key,
+    SANDBOX_TEARDOWN_PROTOCOL_ANNOTATION, SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION,
+    SANDBOX_TRACEPARENT_ANNOTATION, is_environment_label_key,
 };
 
 /// Declares [`SandboxPodKey`] from one list, so a variant can't exist without
@@ -179,6 +182,7 @@ pub struct SandboxPodView {
     resource_version: Option<Box<str>>,
     creation_timestamp: Option<jiff::Timestamp>,
     deleting: bool,
+    has_network_policy_annotations: bool,
     annotations: RetainedKeys,
     labels: RetainedKeys,
     node_name: Option<Box<str>>,
@@ -245,6 +249,10 @@ impl SandboxPodView {
 
     pub fn has_annotation(&self, key: SandboxPodKey) -> bool {
         self.annotation(key).is_some()
+    }
+
+    pub fn has_network_policy_annotations(&self) -> bool {
+        self.has_network_policy_annotations
     }
 
     pub fn label(&self, key: SandboxPodKey) -> Option<&str> {
@@ -551,6 +559,13 @@ impl From<Pod> for SandboxPodView {
                 .unwrap_or_default()
                 .iter()
                 .any(container_requests_gpu);
+        let has_network_policy_annotations = metadata.annotations.as_ref().is_some_and(|map| {
+            map.contains_key(SANDBOX_NETWORK_POLICY_ANNOTATION)
+                || map.contains_key(SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION)
+                || map.contains_key(SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION)
+                || map.contains_key(SANDBOX_TEMPLATE_NETWORK_POLICY_ANNOTATION)
+                || map.contains_key(SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION)
+        });
         Self {
             name: metadata.name.unwrap_or_default().into(),
             namespace: metadata.namespace.map(Into::into),
@@ -558,6 +573,7 @@ impl From<Pod> for SandboxPodView {
             resource_version: metadata.resource_version.map(Into::into),
             creation_timestamp: metadata.creation_timestamp.map(|time| time.0),
             deleting: metadata.deletion_timestamp.is_some(),
+            has_network_policy_annotations,
             annotations: retain_keys(metadata.annotations),
             labels: retain_keys(metadata.labels),
             node_name: spec.node_name.map(Into::into),

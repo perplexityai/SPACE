@@ -139,9 +139,24 @@ func (s *ociSpec) expectedNetworkPolicyRef(sandboxID, template string) (*policyR
 // checkColdCreatePolicyRef checks a cold create's reference against the
 // policy it sends. Forward rules travel only with a reference, so
 // sandbox-manager holds traffic until the gateway enforces them. A reference
-// needs the policy body it names, and a sandbox-scope one names the body's own
-// generation.
-func checkColdCreatePolicyRef(ref *policyRef, policy sandboxNetworkPolicyConfig) error {
+// needs the policy body it names, a sandbox-scope one names the body's own
+// generation, and a template-scope one uses either the dedicated pooled
+// template-policy annotation or generation 0.
+func checkColdCreatePolicyRef(spec *ociSpec, ref *policyRef, policy sandboxNetworkPolicyConfig, templatePolicy *netpb.NetworkPolicyV1) error {
+	if templatePolicy != nil {
+		if spec.Annotations[sandboxPoolSlotIDAnnotation] == "" {
+			return fmt.Errorf("%s requires %s", sandboxTemplateNetworkPolicyAnnotation, sandboxPoolSlotIDAnnotation)
+		}
+		if policy.Policy != nil ||
+			strings.TrimSpace(spec.Annotations[sandboxNetworkPolicyGenerationAnnotation]) != "" ||
+			strings.TrimSpace(spec.Annotations[sandboxNetworkPolicyAuthorityAnnotation]) != "" {
+			return fmt.Errorf("%s cannot be set with %s", sandboxTemplateNetworkPolicyAnnotation, sandboxNetworkPolicyAnnotation)
+		}
+		if ref == nil || ref.scope != "template" {
+			return fmt.Errorf("%s requires a template-scope %s", sandboxTemplateNetworkPolicyAnnotation, sandboxExpectedNetworkPolicyRefAnnotation)
+		}
+		return nil
+	}
 	if ref == nil {
 		if len(policy.Policy.GetEgressForwardRules()) > 0 {
 			return fmt.Errorf("egress.forward_rules require %s", sandboxExpectedNetworkPolicyRefAnnotation)
@@ -154,7 +169,55 @@ func checkColdCreatePolicyRef(ref *policyRef, policy sandboxNetworkPolicyConfig)
 	if ref.scope == "sandbox" && ref.generation != policy.Generation {
 		return fmt.Errorf("%s names generation %d, not the policy's generation %d", sandboxExpectedNetworkPolicyRefAnnotation, ref.generation, policy.Generation)
 	}
+	if ref.scope == "template" && policy.Generation != 0 {
+		return fmt.Errorf("%s names a template policy, so %s must be 0, not %d", sandboxExpectedNetworkPolicyRefAnnotation, sandboxNetworkPolicyGenerationAnnotation, policy.Generation)
+	}
 	return nil
+}
+
+// The warm-pool slot a pooled Pod was built for. The Pod renderer's constant
+// for it is SANDBOX_POOL_SLOT_ID_KEY in crates/l40_api/sandbox/pod/src/lib.rs.
+const sandboxPoolSlotIDAnnotation = "space.pplx.net/pool-slot-id"
+
+// The template default network policy JSON carried by a warm-pool slot Pod.
+// Keeping it distinct from sandboxNetworkPolicyAnnotation ensures shims that
+// predate pooled template inheritance reject the Pod before calling Create.
+const sandboxTemplateNetworkPolicyAnnotation = "space.pplx.net/template-network-policy"
+
+func (s *ociSpec) sandboxTemplateNetworkPolicy() (*netpb.NetworkPolicyV1, error) {
+	raw, ok := s.Annotations[sandboxTemplateNetworkPolicyAnnotation]
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	return parseNetworkPolicyJSON(raw)
+}
+
+// inheritsTemplatePolicy reports whether the Pod's Create sends its annotated
+// policy as the template default its sandbox inherits: a warm-pool slot whose
+// reference names its template's policy, carrying either the dedicated
+// template-policy annotation or a generation-0 policy annotation.
+func (s *ociSpec) inheritsTemplatePolicy(ref *policyRef, policy sandboxNetworkPolicyConfig, templatePolicy *netpb.NetworkPolicyV1) bool {
+	if s.Annotations[sandboxPoolSlotIDAnnotation] == "" || ref == nil || ref.scope != "template" {
+		return false
+	}
+	return templatePolicy != nil || (policy.Policy != nil && policy.Generation == 0)
+}
+
+// inheritTemplatePolicy moves request's policy to the template default ref
+// names, at ref's generation, so the sandbox it creates has no policy of its
+// own and follows its template's.
+func inheritTemplatePolicy(request *pb.CreateRequest, ref policyRef, templatePolicy *netpb.NetworkPolicyV1) {
+	if templatePolicy != nil {
+		request.TemplateNetworkPolicy = templatePolicy
+		request.TemplateNetworkPolicyAuthority = netpb.PolicyAuthority_POLICY_AUTHORITY_CLUSTER
+	} else {
+		request.TemplateNetworkPolicy = request.NetworkPolicy
+		request.TemplateNetworkPolicyAuthority = request.NetworkPolicyAuthority
+	}
+	request.TemplateNetworkPolicyGeneration = ref.generation
+	request.NetworkPolicy = nil
+	request.NetworkPolicyGeneration = 0
+	request.NetworkPolicyAuthority = netpb.PolicyAuthority_POLICY_AUTHORITY_UNSPECIFIED
 }
 
 // acceptedPolicyMatches reports whether sandbox-manager's answer accepted
