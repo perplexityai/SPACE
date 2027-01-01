@@ -27,7 +27,7 @@ mod config;
 
 /// The limit of every route a limits document doesn't list, when it has no
 /// `default`.
-pub const DEFAULT_RPS: f64 = 1000.0;
+pub const DEFAULT_RPS: f64 = 500.0;
 
 /// The smallest limit: a bucket's key lives about 1/rps seconds, so the
 /// floor keeps it sane.
@@ -137,7 +137,7 @@ impl RequestRateLimits {
     /// Parse a limits document: a JSON object from route key to that
     /// route's limit, plus an optional `default`, every limit a number of at
     /// least [`MIN_RPS`], such as
-    /// `{"default": 1000, "POST /v1/sandboxes": 200}`. A blank document is
+    /// `{"default": 500, "POST /v1/sandboxes": 200}`. A blank document is
     /// the default limits; one over [`MAX_DOCUMENT_BYTES`] is an error.
     ///
     /// Every reader and writer of the document goes through this, so a

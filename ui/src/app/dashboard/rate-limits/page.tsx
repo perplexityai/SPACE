@@ -177,7 +177,7 @@ export default function RateLimitsPage() {
   const problem = repairing ? repairError(replacement) : null;
   const changed = new Set(changes);
   const valid = repairing ? !problem && dirty : Array.from(draft.values()).every(validRate);
-  const fallback = String(stored?.default_rps ?? 1000);
+  const fallback = String(stored?.default_rps ?? '');
   const defaultRate = draft.get('default') ?? fallback;
   const search = query.trim().toLowerCase();
   const allRoutes = Array.from(new Set([...saved.keys(), ...(catalog ?? []), ...draft.keys()]))
