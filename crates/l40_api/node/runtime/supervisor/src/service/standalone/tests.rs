@@ -24,6 +24,22 @@ fn standalone_configuration_refuses_unconfined_locators() {
         valid.runtime_binary = format!("/synthetic/releases/{directory}/bin/cloud-hypervisor");
         let config = standalone_config_for_environment(&valid, sandbox, environment).unwrap();
         assert_eq!(config.root.join("console.log"), config.output);
+        let mut piped = valid.clone();
+        for (name, accepted) in [("console.fifo", true), ("fc-log.fifo", false)] {
+            piped.console_path =
+                format!("/synthetic/jails/cloud-hypervisor/{sandbox}/root/pipes/{name}");
+            let config = standalone_config_for_environment(&piped, sandbox, environment);
+            assert_eq!(
+                config
+                    .map(|config| config.output)
+                    .map_err(|error| error.code()),
+                if accepted {
+                    Ok(Path::new(&piped.console_path).to_owned())
+                } else {
+                    Err(tonic::Code::InvalidArgument)
+                }
+            );
+        }
         assert_eq!(config.executable, Path::new(&valid.runtime_binary));
 
         enum Field {

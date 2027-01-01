@@ -73,6 +73,62 @@ fn registration_uses_the_sidecar_directory_contract() {
 }
 
 #[test]
+fn output_pipe_requires_its_mount_and_never_blocks() {
+    use std::io::Read as _;
+    use std::os::unix::fs::FileTypeExt as _;
+    assert_eq!(Uid::effective(), Uid::from_raw(0), "requires root fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let pipes = scratch
+        .path()
+        .join(pplx_space_host_layout::paths::CLOUD_HYPERVISOR_PIPE_DIR);
+    std::fs::create_dir(&pipes).unwrap();
+    let root = File::open(scratch.path()).unwrap();
+    let name = std::ffi::OsStr::new("console.fifo");
+    // A plain directory, as the sandbox could leave, is not the mount.
+    assert!(matches!(
+        open_runtime_pipe(&root, name),
+        Err(Error::Invalid(_))
+    ));
+    nix::mount::mount(
+        Some("tmpfs"),
+        &pipes,
+        Some("tmpfs"),
+        nix::mount::MsFlags::empty(),
+        Some("mode=0750,uid=10001,gid=10001"),
+    )
+    .unwrap();
+    // A name the sandbox planted first is refused, never reused.
+    nix::unistd::mkfifo(&pipes.join(name), Mode::from_bits_truncate(0o600)).unwrap();
+    open_runtime_pipe(&root, name).unwrap_err();
+    std::fs::remove_file(pipes.join(name)).unwrap();
+    let mut output = open_runtime_pipe(&root, name).unwrap();
+    let metadata = std::fs::symlink_metadata(pipes.join(name)).unwrap();
+    assert!(metadata.file_type().is_fifo());
+    let reader = pplx_space_host_layout::identities::groups::SPACE_SBXMGR.gid;
+    assert_eq!((metadata.uid(), metadata.gid()), (0, reader));
+    assert_eq!(metadata.mode() & 0o777, 0o640);
+    let mut drained = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(pipes.join(name))
+        .unwrap();
+    // Without a reader draining it, a full pipe refuses writes immediately.
+    let full = (0..4096)
+        .map(|_| output.write(&[b'.'; 1024]))
+        .find_map(Result::err)
+        .unwrap();
+    assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+    // Draining the pipe frees capacity. Drain it all: a buffer frees only once
+    // empty, and a page may be larger than 4 KiB.
+    let drain = drained.read_to_end(&mut Vec::new()).unwrap_err();
+    assert_eq!(drain.kind(), std::io::ErrorKind::WouldBlock);
+    output.write_all(b"after drain").unwrap();
+    drop((output, drained, root));
+    // Lazily: a child another test forks holds these descriptors until it execs.
+    nix::mount::umount2(&pipes, nix::mount::MntFlags::MNT_DETACH).unwrap();
+}
+
+#[test]
 fn output_never_writes_a_preexisting_or_replaced_inode() {
     assert_eq!(Uid::effective(), Uid::from_raw(0), "requires root fixture");
     let scratch = tempfile::tempdir().unwrap();

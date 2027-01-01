@@ -743,7 +743,7 @@ Firecracker and the guest's spaced write nowhere a collector reads, so
 sandbox-manager reads what they produce on its node and re-emits it.
 
 Firecracker writes a metrics flush every 60 seconds to a FIFO node-manager
-creates in its jail. Firecracker opens it non-blocking, so a flush the reader
+creates in its jail (see [VMM output pipes](#vmm-output-pipes)). Firecracker opens it non-blocking, so a flush the reader
 has not drained is dropped and counted rather than stalling the VMM. These
 node-wide metrics carry no sandbox id:
 
@@ -777,6 +777,46 @@ evidence still includes the tail of Firecracker's log, WARN lines included.
 The ERROR Firecracker logs when `GET /balloon` finds no balloon device is
 expected, because node-manager reads the balloon before every snapshot pause,
 so it is logged at DEBUG and not counted.
+
+### VMM output pipes
+
+A VMM thread that writes its log to the jail filesystem waits whenever that
+filesystem does, which can stall the VM. Node-manager therefore mounts a
+private tmpfs in each new jail and puts VMM output there as FIFOs: a managed
+Firecracker launch gets its log and metrics FIFOs in `state/`, and a standalone
+Cloud Hypervisor launch, whose `state/` holds snapshots, gets one FIFO in
+`pipes/` for the launcher's output (its log and, with `Tty` guest console logs,
+guest serial output). If node-manager cannot mount the directory or create
+Firecracker's FIFOs, the launch falls back to `fc.log` or `console.log` in the
+jail. Once `pipes/` is mounted, the Cloud Hypervisor launcher creates its FIFO
+itself and fails the launch if it cannot.
+Sandbox-manager reads the FIFOs, reattaching at startup, and keeps up to
+64 KiB of each VM's output in memory for the watchdog's failure-time evidence.
+It never re-logs Cloud Hypervisor output line by line, since the guest can
+write it; watchdog evidence carries its tail only as `guest_console_tail`. A
+full pipe drops new output, uncounted for Cloud Hypervisor. Output written before
+sandbox-manager attaches or while it restarts waits in the pipe, up to its
+capacity, for the next attach; a restart loses only the in-memory tail. A FIFO
+it cannot open registers nothing, and the next attach of the same VMM process
+retries.
+Runtime-supervisor holds a read end of Firecracker's log FIFO until the launch
+settles, so a launch that fails before Firecracker is ready still reports the
+log's tail.
+
+Mixed versions:
+
+- With an older sandbox-manager, new launches' Firecracker logs and metrics
+  are not read until it upgrades.
+- An older runtime-supervisor refuses an output path under `pipes/`, so
+  Cloud Hypervisor launches fail. Activate the matching runtime-supervisor
+  before node-manager, or set `SPACE_NODEMGR_ACTIVATE_RUNTIME_SUPERVISOR_ON_START`
+  so node-manager activates it before serving.
+- Older node-manager cleanup already detaches `state/`, so rolling
+  node-manager back removes Firecracker jails normally. It does not detach
+  `pipes/`: a Cloud Hypervisor jail launched by this release fails removal
+  with `EBUSY` until node-manager rolls forward or `<jail>/root/pipes` is
+  lazily unmounted. Drain a node's Cloud Hypervisor sandboxes before rolling
+  its node-manager back.
 
 spaced records its own WARN and ERROR callsites (level, target, source file and
 line, and a count), never message text or field values, which can carry a

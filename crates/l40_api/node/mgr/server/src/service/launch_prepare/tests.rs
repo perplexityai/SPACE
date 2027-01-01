@@ -9,6 +9,65 @@ use super::{
 };
 use crate::disk_admission::DiskAllocationOperation;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn vmm_outputs_use_a_private_tmpfs() {
+    use pplx_space_host_layout::identities::groups::SPACE_SBXMGR;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    if !pplx_space_test_env::root_or_skip("mount the test jail's pipe directory") {
+        return;
+    }
+    let owned = |path: &std::path::Path, mode| {
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        assert_eq!((metadata.uid(), metadata.gid()), (10001, SPACE_SBXMGR.gid));
+        assert_eq!(metadata.mode() & 0o777, mode, "{}", path.display());
+        metadata
+    };
+    let jail = tempfile::tempdir().unwrap();
+    assert_eq!(
+        super::firecracker_outputs("test", jail.path(), 10001),
+        ("/state/fc-log.fifo".into(), "/state/fc-metrics.fifo".into())
+    );
+    // Every released cleanup detaches this name, so a rolled-back node-manager
+    // still removes the jail.
+    assert!(super::super::cleanup_helpers::JAIL_BIND_NAMES.contains(&super::FIRECRACKER_PIPE_DIR));
+    let pipes = jail.path().join(super::FIRECRACKER_PIPE_DIR);
+    let directory = std::fs::File::open(&pipes).unwrap();
+    assert_eq!(
+        nix::sys::statfs::fstatfs(&directory)
+            .unwrap()
+            .filesystem_type(),
+        nix::sys::statfs::TMPFS_MAGIC
+    );
+    owned(&pipes, 0o750);
+    for name in [super::FIRECRACKER_LOG_FIFO, super::FIRECRACKER_METRICS_FIFO] {
+        assert!(owned(&pipes.join(name), 0o640).file_type().is_fifo());
+        // A repeated name is refused without replacing the existing pipe.
+        super::create_firecracker_fifo(&directory, name, 10002).unwrap_err();
+        owned(&pipes.join(name), 0o640);
+    }
+    drop(directory);
+    // A relaunch never stacks a second mount; it detaches the leftover and
+    // falls back to the jail filesystem.
+    assert_eq!(
+        super::firecracker_outputs("test", jail.path(), 10001),
+        ("/fc.log".into(), "/fc-metrics.fifo".into())
+    );
+    owned(&jail.path().join(super::FIRECRACKER_METRICS_FIFO), 0o640);
+    // Nor leaves a mountpoint sandbox-manager cannot search.
+    assert!(!pipes.exists());
+
+    // Cloud Hypervisor's launcher creates its own output in the same kind of
+    // mount, under a name its snapshots do not use.
+    let jail = tempfile::tempdir().unwrap();
+    let pipes = jail.path().join(super::CLOUD_HYPERVISOR_PIPE_DIR);
+    let output = || super::cloud_hypervisor_output("test", jail.path(), 10001);
+    assert_eq!(output(), pipes.join(super::CLOUD_HYPERVISOR_OUTPUT_FIFO));
+    owned(&pipes, 0o750);
+    assert_eq!(output(), jail.path().join("console.log"));
+    assert!(!pipes.exists());
+}
+
 #[test]
 fn oversized_rootfs_resize_is_rejected_before_touching_disk() {
     let directory = tempfile::tempdir().unwrap();

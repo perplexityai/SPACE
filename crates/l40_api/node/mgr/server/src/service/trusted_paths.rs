@@ -276,6 +276,57 @@ pub(super) fn bind_pinned_files(source: &File, target: &File) -> Result<(), Stat
     )
 }
 
+/// Mount an inode-limited tmpfs at `name` in the pinned jail, readable by
+/// `gid`. FIFOs need no data pages.
+#[cfg(target_os = "linux")]
+pub(super) fn mount_pipe_directory(
+    jail: &File,
+    name: &std::ffi::OsStr,
+    uid: u32,
+    gid: u32,
+) -> Result<File, Status> {
+    use nix::mount::MsFlags;
+    use nix::sys::statfs::{TMPFS_MAGIC, fstatfs};
+    let mountpoint = open_bind_directory(jail, name)?;
+    let before = mountpoint.metadata().map_err(path_error)?;
+    // Cleanup detaches one mount per name, so never stack a second one.
+    if before.dev() != jail.metadata().map_err(path_error)?.dev() {
+        return Err(Status::failed_precondition(
+            "pipe directory is already mounted",
+        ));
+    }
+    nix::mount::mount(
+        Some("tmpfs"),
+        PathBuf::from(format!("/proc/self/fd/{}", mountpoint.as_raw_fd())).as_path(),
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+        Some(format!("size=4k,nr_inodes=8,mode=0750,uid={uid},gid={gid}").as_str()),
+    )
+    .map_err(path_error)?;
+    let mounted = File::from(openat(jail, name, DIRECTORY, Mode::empty()).map_err(path_error)?);
+    let after = mounted.metadata().map_err(path_error)?;
+    if fstatfs(&mounted).map_err(path_error)?.filesystem_type() != TMPFS_MAGIC
+        || before.dev() == after.dev()
+    {
+        return Err(Status::failed_precondition(
+            "pipe directory mount changed during preparation",
+        ));
+    }
+    Ok(mounted)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn mount_pipe_directory(
+    _jail: &File,
+    _name: &std::ffi::OsStr,
+    _uid: u32,
+    _gid: u32,
+) -> Result<File, Status> {
+    Err(Status::failed_precondition(
+        "pipe directories require Linux",
+    ))
+}
+
 /// Retain a dedicated shared mount in the host. The contained VMM receives a
 /// slave copy, so later encrypted-volume binds propagate inward without giving
 /// the VMM any mount authority or propagating its mounts back to the host.

@@ -46,7 +46,8 @@ impl MetricsReader {
     /// without one, or a sandbox whose jail is gone, leaves it closed.
     pub(super) fn reopen_if_closed(&mut self) {
         if self.receiver.is_none() {
-            self.receiver = pipe::OpenOptions::new().open_receiver(&self.path).ok();
+            self.receiver = super::firecracker_log::open_pipe(&self.path)
+                .and_then(|file| pipe::Receiver::from_file(file).ok());
         }
     }
 

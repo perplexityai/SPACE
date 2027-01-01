@@ -476,6 +476,51 @@ fn firecracker_chroot_log_path_resolves_inside_jail_root() {
     );
 }
 
+/// Firecracker can exit before it is ready and before sandbox-manager
+/// attaches; its log FIFO must still yield the lines that explain why.
+#[test]
+fn launch_log_keeps_a_fifo_readable_after_firecracker_exits() {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fc-log.fifo");
+    nix::unistd::mkfifo(
+        &fifo,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    let log = super::LaunchLog::open(fifo.clone()).unwrap();
+    assert_eq!(log.tail(super::FIRECRACKER_DIAG_TAIL_BYTES), None);
+    // Firecracker opens both ends, writes its error and exits.
+    let mut firecracker = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let old = "A".repeat(super::FIRECRACKER_DIAG_TAIL_BYTES);
+    write!(firecracker, "{old}\nERROR: kvm init failed\n").unwrap();
+    drop(firecracker);
+    let tail = log.tail(super::FIRECRACKER_DIAG_TAIL_BYTES).unwrap();
+    assert!(tail.ends_with("ERROR: kvm init failed"));
+    assert!(tail.len() < super::FIRECRACKER_DIAG_TAIL_BYTES);
+    // A symlinked directory leads to another jail's log, never read.
+    let other = dir.path().join("other");
+    std::os::unix::fs::symlink(dir.path(), &other).unwrap();
+    std::fs::write(dir.path().join("fc.log"), "ERROR: other jail\n").unwrap();
+    for name in ["fc-log.fifo", "fc.log"] {
+        assert!(super::LaunchLog::open(other.join(name)).is_none());
+    }
+    // A regular file is still read by path at failure time.
+    let file = dir.path().join("fc.log");
+    let log = super::LaunchLog::open(file.clone()).unwrap();
+    std::fs::write(&file, "ERROR: late\n").unwrap();
+    assert_eq!(
+        log.tail(super::FIRECRACKER_DIAG_TAIL_BYTES).as_deref(),
+        Some("ERROR: late")
+    );
+}
+
 #[test]
 fn read_bounded_file_tail_handles_missing_small_and_large_files() {
     let dir = tempfile::tempdir().unwrap();

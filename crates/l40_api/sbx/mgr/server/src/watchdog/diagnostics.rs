@@ -22,7 +22,9 @@
 //!   stalled while idle, and the first of its reads that failed;
 //! - when the composed status became `Degraded`, at most once per
 //!   [`CONSOLE_TAIL_MIN_INTERVAL`] per sandbox, bounded tails of the
-//!   Firecracker log and of the guest console file, when one exists.
+//!   Firecracker log and of the guest console, when one exists. Cloud
+//!   Hypervisor's output pipe carries guest serial output, so its tail is
+//!   the guest console's.
 //!
 //! A transition that takes guest health to `Degraded` opens an unresponsive
 //! episode and emits a `guest_unresponsive` sandbox event; the next probe
@@ -38,6 +40,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::metrics::sandbox::worker::{SandboxHealthEvidenceOutcome, SandboxRawVsockCheckOutcome};
+use crate::vm_diagnostics::PipeTail;
 use pplx_space_cgroup_v2::io::io_stat_total;
 use pplx_space_cgroup_v2::pressure::psi_average;
 use pplx_space_events::{
@@ -649,12 +652,14 @@ impl EvidenceLimits {
 #[derive(Clone)]
 pub(super) struct HostReads {
     slots: Arc<Semaphore>,
+    outputs: std::sync::Weak<crate::vm_diagnostics::VmOutputReaders>,
 }
 
 impl HostReads {
     pub(super) fn new(slots: usize) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(slots)),
+            outputs: std::sync::Weak::new(),
         }
     }
 
@@ -989,12 +994,34 @@ impl TransitionEvidence {
         if request.console_tails == ConsoleTails::Included {
             self.stage = EvidenceStage::ConsoleTails;
             let tails = self.console_tails.insert(ConsoleTailText::default());
-            tails.firecracker_log = reads
-                .tail(paths.firecracker_log.clone(), FIRECRACKER_LOG_TAIL)
-                .await;
-            tails.guest_console = reads
-                .tail(paths.guest_console.clone(), GUEST_CONSOLE_TAIL)
-                .await;
+            let pipe = target.and_then(|target| {
+                let pid = u32::try_from(target.expected_peer?.pid).ok()?;
+                reads.outputs.upgrade()?.pipe_tail(&request.sandbox_id, pid)
+            });
+            // Each tail is stored as soon as it is read, so one that completes
+            // survives a deadline reached during the next.
+            let guest_pipe = match pipe {
+                Some(PipeTail::Firecracker(bytes)) => {
+                    tails.firecracker_log = pipe_lines(&bytes, FIRECRACKER_LOG_TAIL);
+                    None
+                }
+                // Guest serial output shares it, so it never poses as the VMM's log.
+                Some(PipeTail::GuestWritable(bytes)) => Some(bytes),
+                None => {
+                    tails.firecracker_log = reads
+                        .tail(paths.firecracker_log.clone(), FIRECRACKER_LOG_TAIL)
+                        .await;
+                    None
+                }
+            };
+            tails.guest_console = match guest_pipe {
+                Some(bytes) => pipe_lines(&bytes, GUEST_CONSOLE_TAIL),
+                None => {
+                    reads
+                        .tail(paths.guest_console.clone(), GUEST_CONSOLE_TAIL)
+                        .await
+                }
+            };
         }
         self.stage = EvidenceStage::Done;
     }
@@ -1092,8 +1119,11 @@ pub(super) async fn run_evidence_collector(
     }
 }
 
-pub(super) fn host_reads() -> HostReads {
-    HostReads::new(HOST_READS_IN_FLIGHT)
+pub(super) fn host_reads(outputs: &Arc<crate::vm_diagnostics::VmOutputReaders>) -> HostReads {
+    HostReads {
+        outputs: Arc::downgrade(outputs),
+        ..HostReads::new(HOST_READS_IN_FLIGHT)
+    }
 }
 
 /// Where the collectors find the VMs' jailer cgroups, chosen once when they
@@ -1121,6 +1151,21 @@ const FIRECRACKER_LOG_TAIL: TailWindow = TailWindow {
     keep_bytes: CONSOLE_TAIL_MAX_BYTES,
     noise: tail::firecracker_state_poll,
 };
+
+/// The newest `window` of a log pipe's retained bytes. A full buffer has
+/// dropped older bytes, so it, like a window cut from it, starts mid-line.
+fn pipe_lines(bytes: &[u8], window: TailWindow) -> Option<String> {
+    let start = bytes.len().saturating_sub(window.scan_bytes as usize);
+    let starts_mid_line = start > 0 || bytes.len() as u64 == FIRECRACKER_LOG_TAIL.scan_bytes;
+    let newest = bytes.get(start..).unwrap_or_default();
+    tail::tail_lines(
+        newest,
+        starts_mid_line,
+        window,
+        &mut TailBuffers::new(window),
+    )
+    .ok()
+}
 
 const GUEST_CONSOLE_TAIL: TailWindow = TailWindow {
     scan_bytes: CONSOLE_TAIL_MAX_BYTES as u64,

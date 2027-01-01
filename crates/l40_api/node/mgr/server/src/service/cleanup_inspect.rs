@@ -895,10 +895,12 @@ impl NodeManagerService {
             run_dir_exists: std::path::Path::new(&run_dir).exists(),
             isolation_root_exists: jail_roots.iter().any(|root| root.exists()),
             vm_config_exists: std::path::Path::new(&format!("{run_dir}/vm-config.json")).exists(),
-            runtime_log_exists: jail_roots
-                .iter()
-                .any(|root| root.join("console.log").exists() || root.join("fc.log").exists())
-                || std::path::Path::new(&format!("{run_dir}/fc.log")).exists(),
+            runtime_log_exists: jail_roots.iter().any(|root| {
+                root.join("console.log").exists()
+                    || root.join("fc.log").exists()
+                    || root.join("state/fc-log.fifo").exists()
+                    || root.join("pipes/console.fifo").exists()
+            }) || std::path::Path::new(&format!("{run_dir}/fc.log")).exists(),
             vsock_sock_exists: jail_roots.iter().any(|root| root.join("v.sock").exists()),
             spaced_sock_exists: std::path::Path::new(&format!("{run_dir}/spaced-host.sock"))
                 .exists(),

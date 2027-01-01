@@ -3,7 +3,10 @@ use super::validation::*;
 use super::*;
 use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_host_layout::paths;
-use pplx_space_host_layout::paths::{FIRECRACKER_LOG_FILE, FIRECRACKER_METRICS_FIFO};
+use pplx_space_host_layout::paths::{
+    CLOUD_HYPERVISOR_OUTPUT_FIFO, CLOUD_HYPERVISOR_PIPE_DIR, FIRECRACKER_LOG_FIFO,
+    FIRECRACKER_LOG_FILE, FIRECRACKER_METRICS_FIFO, FIRECRACKER_PIPE_DIR,
+};
 use pplx_space_node_runtime_core::proto::{ArtifactIntegrityRequirement, VerifiedRuntimeLaunch};
 use pplx_space_node_runtime_core::runtime_inventory::{
     ExecutionSelectionMode, ExecutionSourceIntegrity, RuntimeFileRole, boot_component_role,
@@ -677,35 +680,34 @@ impl NodeManagerService {
         } else {
             "/vm-config.json"
         };
-        let fc_log = format!("/{FIRECRACKER_LOG_FILE}");
-        // Firecracker writes its metrics flushes to a FIFO that sandbox-manager
-        // reads. Created after the chown above, which would hand its group to
-        // the sandbox. Best effort: a launch without one has no Firecracker
-        // metrics, and Firecracker is told about it only once it exists.
-        let metrics_fifo = format!("{jail_root}/{FIRECRACKER_METRICS_FIFO}");
-        let fc_metrics = if standalone {
-            String::new()
+        // Create the outputs after the recursive chown so sandbox-manager
+        // retains group read access. Cloud Hypervisor has no Firecracker pipes.
+        let (fc_log, fc_metrics) = if standalone {
+            (format!("/{FIRECRACKER_LOG_FILE}"), String::new())
         } else {
-            match spawn_lifecycle_blocking(&_lifecycle_permit, move || {
-                create_firecracker_metrics_fifo(Path::new(&metrics_fifo), sandbox_uid)
+            let root = PathBuf::from(&jail_root);
+            let id = sandbox_id.to_string();
+            spawn_lifecycle_blocking(&_lifecycle_permit, move || {
+                firecracker_outputs(&id, &root, sandbox_uid)
             })
             .await
-            {
-                Ok(Ok(())) => format!("/{FIRECRACKER_METRICS_FIFO}"),
-                Ok(Err(error)) => {
-                    tracing::warn!(sandbox_id, %error, "launching without Firecracker metrics");
-                    String::new()
-                }
-                Err(error) => {
-                    tracing::warn!(sandbox_id, %error, "launching without Firecracker metrics");
-                    String::new()
-                }
-            }
+            .unwrap_or_else(|error| {
+                tracing::warn!(sandbox_id, %error, "launching without Firecracker pipes");
+                (format!("/{FIRECRACKER_LOG_FILE}"), String::new())
+            })
         };
         let fc_console = if standalone {
-            // The contained launcher creates and pins a fresh log inode before
-            // entering the jail; node-manager supplies only its derived locator.
-            format!("{jail_root}/console.log")
+            // The contained launcher creates and pins a fresh output inode
+            // before entering the jail; node-manager supplies only its locator.
+            let root = PathBuf::from(&jail_root);
+            let id = sandbox_id.to_string();
+            spawn_lifecycle_blocking(&_lifecycle_permit, move || {
+                cloud_hypervisor_output(&id, &root, sandbox_uid)
+            })
+            .await
+            .unwrap_or_else(|_| PathBuf::from(&jail_root).join("console.log"))
+            .to_string_lossy()
+            .into_owned()
         } else if self.guest_console_logs {
             format!("{RUN_DIR}/{sandbox_id}/guest-console.log")
         } else {
@@ -1378,21 +1380,136 @@ fn warn_legacy_execution(sandbox_id: &str) {
 #[cfg(test)]
 mod tests;
 
-/// Create the metrics FIFO owned by the sandbox's Firecracker user, which
-/// opens it read-write and non-blocking so a full pipe drops a flush rather
-/// than stalling the VMM, and readable by sandbox-manager's group.
-fn create_firecracker_metrics_fifo(path: &Path, sandbox_uid: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let sbxmgr_gid = pplx_space_host_layout::identities::groups::SPACE_SBXMGR.gid;
-    nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits_truncate(0o600))?;
-    let configured = std::os::unix::fs::lchown(path, Some(sandbox_uid), Some(sbxmgr_gid))
-        .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)));
-    if let Err(error) = configured {
-        // Firecracker must not start with a FIFO it cannot open.
-        if let Err(remove_error) = std::fs::remove_file(path) {
-            tracing::warn!(path = %path.display(), error = %remove_error, "cannot remove unusable metrics FIFO");
+/// Firecracker's jail-relative log and metrics paths; an empty metrics path
+/// disables metrics. Firecracker opens both ends of a FIFO with O_NONBLOCK,
+/// so a full pipe drops output. Both outputs are FIFOs on a per-jail tmpfs,
+/// keeping jail filesystem latency off the API and VMM threads. Any failure
+/// there falls back to the jail filesystem.
+fn firecracker_outputs(sandbox_id: &str, root: &Path, sandbox_uid: u32) -> (String, String) {
+    let log_file = format!("/{FIRECRACKER_LOG_FILE}");
+    let jail = match super::trusted_paths::open_directory(root) {
+        Ok(jail) => jail,
+        Err(error) => {
+            tracing::warn!(sandbox_id, %error, "launching without Firecracker pipes");
+            return (log_file, String::new());
         }
-        return Err(error);
+    };
+    let piped = pipe_directory(
+        sandbox_id,
+        root,
+        &jail,
+        FIRECRACKER_PIPE_DIR,
+        sandbox_uid,
+        |pipes| {
+            create_firecracker_fifo(pipes, FIRECRACKER_METRICS_FIFO, sandbox_uid)?;
+            create_firecracker_fifo(pipes, FIRECRACKER_LOG_FIFO, sandbox_uid)
+        },
+    );
+    if piped {
+        return (
+            format!("/{FIRECRACKER_PIPE_DIR}/{FIRECRACKER_LOG_FIFO}"),
+            format!("/{FIRECRACKER_PIPE_DIR}/{FIRECRACKER_METRICS_FIFO}"),
+        );
     }
-    Ok(())
+    match create_firecracker_fifo(&jail, FIRECRACKER_METRICS_FIFO, sandbox_uid) {
+        Ok(()) => (log_file, format!("/{FIRECRACKER_METRICS_FIFO}")),
+        Err(error) => {
+            tracing::warn!(sandbox_id, %error, "launching without Firecracker metrics");
+            (log_file, String::new())
+        }
+    }
+}
+
+/// Cloud Hypervisor's jail output path. With the pipe directory mounted, the
+/// contained launcher creates its FIFO there; otherwise it publishes a fresh
+/// `console.log`.
+fn cloud_hypervisor_output(sandbox_id: &str, root: &Path, sandbox_uid: u32) -> PathBuf {
+    let piped = super::trusted_paths::open_directory(root)
+        .map_err(|error| tracing::warn!(sandbox_id, %error, "launching without VMM pipes"))
+        .is_ok_and(|jail| {
+            pipe_directory(
+                sandbox_id,
+                root,
+                &jail,
+                CLOUD_HYPERVISOR_PIPE_DIR,
+                sandbox_uid,
+                |_| Ok(()),
+            )
+        });
+    if piped {
+        root.join(CLOUD_HYPERVISOR_PIPE_DIR)
+            .join(CLOUD_HYPERVISOR_OUTPUT_FIFO)
+    } else {
+        root.join("console.log")
+    }
+}
+
+/// Mount the jail's pipe directory and fill it with `create`. Any failure
+/// detaches the mount: readers prefer the directory, so it is never partial.
+fn pipe_directory(
+    sandbox_id: &str,
+    root: &Path,
+    jail: &std::fs::File,
+    name: &str,
+    sandbox_uid: u32,
+    create: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> bool {
+    let gid = pplx_space_host_layout::identities::groups::SPACE_SBXMGR.gid;
+    let created = super::trusted_paths::mount_pipe_directory(jail, name.as_ref(), sandbox_uid, gid)
+        .map_err(std::io::Error::other)
+        .and_then(|pipes| create(&pipes));
+    let Err(error) = created else {
+        return true;
+    };
+    if let Err(detach) = super::cleanup_helpers::unmount_if_present(root.join(name)) {
+        tracing::warn!(sandbox_id, error = %detach, "pipe directory remains until jail cleanup");
+    }
+    // The mountpoint is root-only, so sandbox-manager could not tell it from a
+    // pipe directory it cannot read; without it, the launch reads as a fallback.
+    let _ = nix::unistd::unlinkat(jail, name, nix::unistd::UnlinkatFlags::RemoveDir);
+    tracing::warn!(sandbox_id, %error, "keeping VMM outputs on the jail filesystem");
+    false
+}
+
+/// Create `name` in the pinned `dir`, owned by the sandbox and readable by
+/// sandbox-manager. A FIFO this call cannot finish is removed.
+#[cfg(target_os = "linux")]
+fn create_firecracker_fifo(
+    dir: &std::fs::File,
+    name: &str,
+    sandbox_uid: u32,
+) -> std::io::Result<()> {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat};
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+    nix::unistd::mkfifoat(dir, name, Mode::S_IRUSR | Mode::S_IWUSR)?;
+    let assign = || -> std::io::Result<()> {
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let pipe = std::fs::File::from(openat(dir, name, flags, Mode::empty())?);
+        let metadata = pipe.metadata()?;
+        if !metadata.file_type().is_fifo()
+            || metadata.nlink() != 1
+            || metadata.uid() != Uid::effective().as_raw()
+        {
+            return Err(std::io::Error::other("invalid Firecracker output pipe"));
+        }
+        let gid = pplx_space_host_layout::identities::groups::SPACE_SBXMGR.gid;
+        fchown(
+            &pipe,
+            Some(Uid::from_raw(sandbox_uid)),
+            Some(Gid::from_raw(gid)),
+        )?;
+        pipe.set_permissions(std::fs::Permissions::from_mode(0o640))
+    };
+    assign().inspect_err(|_| {
+        let _ = unlinkat(dir, name, UnlinkatFlags::NoRemoveDir);
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_firecracker_fifo(_dir: &std::fs::File, _name: &str, _uid: u32) -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "Firecracker output pipes require Linux",
+    ))
 }

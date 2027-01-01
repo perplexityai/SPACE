@@ -146,7 +146,7 @@ test-group = "state-render"
 # skip when not root, and fail when CI sets SPACE_CI_REQUIRE_TEST_PRIVILEGE.
 #
 # Root to mount: the node-mgr disk slot test that cleans up a jail while a
-# view of it is held.
+# view of it is held, and the launch test of Firecracker's pipe directory.
 #
 # Root only for an incidental step, until the test loses it: the net-gateway
 # exemption test's relay sets SO_MARK (CAP_NET_RAW).
@@ -177,6 +177,7 @@ or (package(pplx-space-node-mgr) and test(=clone_tree::tests::private_clone_bloc
 or (package(pplx-space-node-mgr) and test(=loop_devices::tests::ensure_capacity_creates_attachable_devices_past_max_loop))
 or (package(pplx-space-node-mgr) and test(=service::gateway_isolation::tests::isolated_gateway_cannot_access_vm_resources))
 or (package(pplx-space-node-mgr) and test(=service::launch_prepare::tests::retained_instance_repair_grants_traversal_without_write_and_preserves_files))
+or (package(pplx-space-node-mgr) and test(=service::launch_prepare::tests::vmm_outputs_use_a_private_tmpfs))
 or (package(pplx-space-node-mgr) and test(=service::encrypted_volumes::tests::ciphertext_publication_is_readable_without_exposing_private_backings))
 or (package(pplx-space-node-mgr) and test(=service::permission_tree::tests::owned_walk_prunes_snapshots_and_never_mutates_link_targets))
 or (package(pplx-space-node-mgr) and test(=device_backing::tests::pinned_devices_survive_replacement_and_encrypted_reopen))

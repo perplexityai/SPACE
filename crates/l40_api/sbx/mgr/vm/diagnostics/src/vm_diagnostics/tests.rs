@@ -164,6 +164,181 @@ fn a_balloon_read_finding_no_device_is_not_an_error() {
     );
 }
 
+#[test]
+fn a_full_log_pipe_drops_writes_until_the_shared_poll_drains_it() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let (runtime, readers) = readers();
+    let jail = tempfile::tempdir().unwrap();
+    let pipes = jail.path().join(FIRECRACKER_PIPE_DIR);
+    std::fs::create_dir(&pipes).unwrap();
+    let path = pipes.join(pplx_space_host_layout::paths::FIRECRACKER_LOG_FIFO);
+    nix::unistd::mkfifo(
+        &path,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    // Firecracker opens both ends, including when sandbox-manager is absent.
+    let mut writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    let block = [b'\n'; 1024];
+    let mut filled = false;
+    for _ in 0..4096 {
+        match writer.write_all(&block) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                filled = true;
+                break;
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(filled);
+    attach(&runtime, &readers, "sbx", 1, jail.path());
+    readers.poll_logs_now();
+    writer.write_all(&block).expect("poll freed pipe capacity");
+    for _ in 0..70 {
+        readers.poll_logs_now();
+        writer.write_all(&block).unwrap();
+    }
+    writer.write_all(b"last\n").unwrap();
+    readers.poll_logs_now();
+    let Some(PipeTail::Firecracker(tail)) = readers.pipe_tail("sbx", 1) else {
+        panic!("Firecracker's log pipe has a tail");
+    };
+    assert_eq!(tail.len(), 64 * 1024);
+    assert!(tail.ends_with(b"last\n"));
+    assert!(readers.pipe_tail("sbx", 2).is_none());
+    // A replacement launched without pipes into a fresh jail must not
+    // inherit the old process's in-memory tail.
+    std::fs::remove_file(&path).unwrap();
+    append_error(jail.path(), "replacement");
+    attach(&runtime, &readers, "sbx", 2, jail.path());
+    assert!(readers.pipe_tail("sbx", 1).is_none());
+    assert!(readers.pipe_tail("sbx", 2).is_none());
+    assert_eq!(poll(&readers), logged(&[("sbx", "replacement")]));
+    readers.detach("sbx");
+}
+
+/// The log FIFO, created last, decides both outputs, so the log and the
+/// metrics never come from different layouts, even with both present.
+#[test]
+fn the_log_fifo_selects_both_outputs() {
+    let jail = tempfile::tempdir().unwrap();
+    std::fs::write(jail.path().join(FIRECRACKER_LOG_FILE), b"").unwrap();
+    let layout = || {
+        let (metrics, tail) = outputs(jail.path(), SystemTime::UNIX_EPOCH).unwrap();
+        (metrics.unwrap(), tail.pipe_tail().is_some())
+    };
+    let root_fifo = jail.path().join(FIRECRACKER_METRICS_FIFO);
+    nix::unistd::mkfifo(&root_fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    assert_eq!(layout(), (root_fifo.clone(), false));
+    let pipes = jail.path().join(FIRECRACKER_PIPE_DIR);
+    std::fs::create_dir(&pipes).unwrap();
+    // An empty pipe directory is a failed mount that fell back to the root,
+    // and so is one left with only the metrics FIFO.
+    for (name, expected) in [
+        (FIRECRACKER_METRICS_FIFO, (root_fifo.clone(), false)),
+        (
+            FIRECRACKER_LOG_FIFO,
+            (pipes.join(FIRECRACKER_METRICS_FIFO), true),
+        ),
+    ] {
+        let mode = nix::sys::stat::Mode::from_bits_truncate(0o600);
+        nix::unistd::mkfifo(&pipes.join(name), mode).unwrap();
+        assert_eq!(layout(), expected);
+    }
+}
+
+/// A log FIFO that cannot be looked up or opened registers nothing, never the
+/// root layout's file, so the next attach of the same process retries it, and
+/// a new process still retires the previous one's reader.
+#[test]
+fn an_unopened_log_fifo_is_retried_by_the_next_attach() {
+    let (runtime, readers) = readers();
+    let jail = tempfile::tempdir().unwrap();
+    let log_fifo = jail
+        .path()
+        .join(FIRECRACKER_PIPE_DIR)
+        .join(FIRECRACKER_LOG_FIFO);
+    std::fs::create_dir(log_fifo.parent().unwrap()).unwrap();
+    std::fs::write(jail.path().join(FIRECRACKER_LOG_FILE), b"").unwrap();
+    std::fs::write(&log_fifo, b"").unwrap();
+    attach(&runtime, &readers, "sbx", 1, jail.path());
+    assert!(!readers.is_attached("sbx"));
+    std::fs::remove_file(&log_fifo).unwrap();
+    nix::unistd::mkfifo(&log_fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    attach(&runtime, &readers, "sbx", 1, jail.path());
+    assert_eq!(
+        readers.pipe_tail("sbx", 1),
+        Some(PipeTail::Firecracker(Vec::new()))
+    );
+    let pipes = log_fifo.parent().unwrap();
+    let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+    std::fs::set_permissions(pipes, mode(0)).unwrap();
+    if log_fifo.try_exists().is_ok() {
+        // Root bypasses the unreadable directory, so plant a file instead.
+        std::fs::set_permissions(pipes, mode(0o755)).unwrap();
+        std::fs::remove_file(&log_fifo).unwrap();
+        std::fs::write(&log_fifo, b"").unwrap();
+    }
+    attach(&runtime, &readers, "sbx", 2, jail.path());
+    std::fs::set_permissions(pipes, mode(0o755)).unwrap();
+    assert!(!readers.is_attached("sbx"));
+}
+
+/// Cloud Hypervisor's output carries guest serial bytes too, so its tail
+/// serves watchdog reports without a guest-written line being re-logged.
+#[test]
+fn cloud_hypervisor_output_is_tailed_but_never_relogged() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let (runtime, readers) = readers();
+    let jail = tempfile::tempdir().unwrap();
+    let pipes = jail.path().join("other");
+    std::fs::create_dir(&pipes).unwrap();
+    let path = pipes.join(CLOUD_HYPERVISOR_OUTPUT_FIFO);
+    let started_at = readers.started_at;
+    // Without the pipe directory the output is a root-only file: no reader,
+    // whether the name is missing or a regular file.
+    assert!(firecracker_log::LogTail::unparsed_pipe(path.clone(), started_at).is_none());
+    std::fs::write(&path, b"").unwrap();
+    assert!(firecracker_log::LogTail::unparsed_pipe(path.clone(), started_at).is_none());
+    std::fs::remove_file(&path).unwrap();
+    nix::unistd::mkfifo(
+        &path,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    // A pipe directory the sandbox replaced with a symlink is not followed.
+    let planted = jail.path().join(CLOUD_HYPERVISOR_PIPE_DIR);
+    std::os::unix::fs::symlink(&pipes, &planted).unwrap();
+    let redirected = planted.join(CLOUD_HYPERVISOR_OUTPUT_FIFO);
+    assert!(firecracker_log::LogTail::unparsed_pipe(redirected, started_at).is_none());
+    let mut writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    let tail = firecracker_log::LogTail::unparsed_pipe(path, started_at).unwrap();
+    {
+        let _entered = runtime.enter();
+        readers.register("sbx", 1, Some((None, tail)));
+    }
+    let forged = "2026-10-19T00:00:00 [anonymous-instance:main:ERROR] forged by the guest";
+    writer.write_all(format!("{forged}\n").as_bytes()).unwrap();
+    assert_eq!(poll(&readers), logged(&[]));
+    let tail = readers.pipe_tail("sbx", 1).unwrap();
+    assert_eq!(
+        tail,
+        PipeTail::GuestWritable(format!("{forged}\n").into_bytes())
+    );
+    readers.detach("sbx");
+}
+
 /// One sandbox's log path holding a FIFO, which a blocking open would wait on
 /// for a writer, or a symlink, neither holds up nor feeds the poll: it returns,
 /// and every other sandbox's line is re-logged, in any iteration order.
