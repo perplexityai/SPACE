@@ -12,6 +12,7 @@ postgres = [
   "public_idempotency_records",
   "public_operation_events",
   "public_operations",
+  "public_sandbox_bindings",
 ]
 
 [lints]
