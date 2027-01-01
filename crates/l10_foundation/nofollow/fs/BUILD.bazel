@@ -23,7 +23,7 @@ space_rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/reflink:lib",
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:nix-0.31.3",
         "@crates//:thiserror-2.0.20",
         "@crates//:tracing-0.1.44",
@@ -60,7 +60,7 @@ space_rust_test(
     deps = [
         "//crates/l10_foundation/reflink:lib",
         "//crates/test_support/test/env:lib",
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:nix-0.31.3",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",

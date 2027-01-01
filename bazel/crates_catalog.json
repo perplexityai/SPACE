@@ -411,7 +411,7 @@
     },
     {
       "name": "bumpalo",
-      "label": "@crates//:bumpalo-3.20.3"
+      "label": "@crates//:bumpalo-3.20.4"
     },
     {
       "name": "bytecount",
@@ -1389,7 +1389,7 @@
     },
     {
       "name": "libc",
-      "label": "@crates//:libc-0.2.189",
+      "label": "@crates//:libc-0.2.192",
       "aliases": [
         "@crates//:libc"
       ]

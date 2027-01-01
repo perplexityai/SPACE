@@ -26,7 +26,7 @@ space_rust_library(
         "@crates//:uuid-1.26.1",
     ] + select({
         "@platforms//os:linux": [
-            "@crates//:libc-0.2.189",
+            "@crates//:libc-0.2.192",
             "@crates//:tracing-0.1.44",
         ],
         "//conditions:default": [],
@@ -65,7 +65,7 @@ space_rust_test(
         "@crates//:uuid-1.26.1",
     ] + select({
         "@platforms//os:linux": [
-            "@crates//:libc-0.2.189",
+            "@crates//:libc-0.2.192",
             "@crates//:tracing-0.1.44",
         ],
         "//conditions:default": [],

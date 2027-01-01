@@ -16,7 +16,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:nix-0.31.3",
         "@crates//:thiserror-2.0.20",
         "@crates//:tracing-0.1.44",
@@ -48,7 +48,7 @@ space_rust_test(
     ],
     visibility = ["//visibility:public"],
     deps = [
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:nix-0.31.3",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",

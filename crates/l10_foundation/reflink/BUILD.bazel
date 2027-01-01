@@ -18,7 +18,7 @@ space_rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/sparse/file:lib",
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:tempfile-3.27.0",
     ] + select({
         "@platforms//os:linux": ["@crates//:rustix-1.1.6"],
@@ -46,7 +46,7 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/sparse/file:lib",
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:tempfile-3.27.0",
     ] + select({
         "@platforms//os:linux": ["@crates//:rustix-1.1.6"],

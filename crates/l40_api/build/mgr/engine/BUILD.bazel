@@ -356,7 +356,7 @@ space_rust_test(
         "@crates//:bytes-1.12.1",
         "@crates//:hex-0.4.3",
         "@crates//:jiff-0.2.37",
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:oci-spec-0.10.0",
         "@crates//:prost-0.14.4",
         "@crates//:rstest-0.27.0",
