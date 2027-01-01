@@ -865,8 +865,10 @@ func unconfirmedStartError(err error, done string, teardown error) error {
 
 // The capabilities --print-capabilities names. guarded_policy_delivery: the
 // shim sends a Pod's expected policy reference on Create and Start.
-// egress_forward_rules: it delivers forward rules, through guarded calls only.
-var shimCapabilities = []string{"guarded_policy_delivery", "egress_forward_rules"}
+// egress_forward_rules_v2: it delivers forward rules through guarded calls
+// only, and for an annotated Pod it wakes with GuardedWake and names kubelet's
+// pod UID when it prepares a teardown.
+var shimCapabilities = []string{"guarded_policy_delivery", "egress_forward_rules_v2"}
 
 // printCapabilities writes the shim's capabilities as one JSON line and
 // reports true when args, the arguments after the program name, are exactly

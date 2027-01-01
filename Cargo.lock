@@ -5811,6 +5811,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-capability-probe"
+version = "0.8.4"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-cgroup-v2"
 version = "0.8.4"
 dependencies = [
@@ -7858,6 +7868,7 @@ name = "pplx-space-net-gateway-client"
 version = "0.8.4"
 dependencies = [
  "nix 0.31.3",
+ "pplx-space-capability-probe",
  "pplx-space-common-grpc",
  "pplx-space-host-layout",
  "pplx-space-net-common",
@@ -8140,8 +8151,11 @@ name = "pplx-space-node-ctl-kubernetes"
 version = "0.8.4"
 dependencies = [
  "futures-util",
+ "http 1.5.0",
+ "http-body-util",
  "k8s-openapi",
  "kube",
+ "pplx-space-capability-probe",
  "pplx-space-common-grpc",
  "pplx-space-content-digest",
  "pplx-space-execution-catalog",
@@ -8154,10 +8168,12 @@ dependencies = [
  "pplx-space-template-mgr-client",
  "pplx-space-template-model",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",
  "tonic",
+ "tower",
  "tracing",
 ]
 
@@ -9827,6 +9843,7 @@ dependencies = [
  "pplx-space-bearer-token",
  "pplx-space-btrfs",
  "pplx-space-byte-size",
+ "pplx-space-capability-probe",
  "pplx-space-cgroup-v2",
  "pplx-space-cluster-id",
  "pplx-space-common-grpc",

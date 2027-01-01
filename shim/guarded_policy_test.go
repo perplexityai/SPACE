@@ -1772,7 +1772,7 @@ func TestPrintCapabilities(t *testing.T) {
 	if handled, err := printCapabilities([]string{"--print-capabilities"}, &out); !handled || err != nil {
 		t.Fatalf("handled = %v, err = %v", handled, err)
 	}
-	if got := out.String(); got != `{"capabilities":["guarded_policy_delivery","egress_forward_rules"]}`+"\n" {
+	if got := out.String(); got != `{"capabilities":["guarded_policy_delivery","egress_forward_rules_v2"]}`+"\n" {
 		t.Fatalf("printed %q", got)
 	}
 	for _, args := range [][]string{nil, {"start"}, {"--print-capabilities", "start"}, {"-namespace", "k8s.io", "--print-capabilities"}} {

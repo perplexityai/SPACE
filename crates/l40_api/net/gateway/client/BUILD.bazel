@@ -9,6 +9,7 @@ space_rust_library(
     name = "lib",
     srcs = ["src/lib.rs"],
     aliases = {
+        "//crates/l10_foundation/capability/probe:lib": "pplx_space_capability_probe",
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
         "//crates/l10_foundation/transparent/proxy/socket:lib": "pplx_space_transparent_proxy_socket",
         "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
@@ -21,6 +22,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/capability/probe:lib",
         "//crates/l10_foundation/common/grpc/transport:lib",
         "//crates/l10_foundation/transparent/proxy/socket:lib",
         "//crates/l20_domain/host/layout:lib",
@@ -38,6 +40,7 @@ space_rust_test(
         "src/tests.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/capability/probe:lib": "pplx_space_capability_probe",
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
         "//crates/l10_foundation/transparent/proxy/socket:lib": "pplx_space_transparent_proxy_socket",
         "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
@@ -52,6 +55,7 @@ space_rust_test(
     tags = ["privileged-rbe"],
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/capability/probe:lib",
         "//crates/l10_foundation/common/grpc/transport:lib",
         "//crates/l10_foundation/transparent/proxy/socket:lib",
         "//crates/l20_domain/host/layout:lib",

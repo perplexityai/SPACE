@@ -1,10 +1,10 @@
 //! node-ctl's Kubernetes Node publisher. On a Kubernetes worker it watches
 //! the worker's own Node object and writes what the node offers onto it:
 //! template presence labels and their content-hash annotations, environment
-//! labels, the host CPU label, the SSD headroom tier and placement-block
-//! labels, and network-slot capacity on the Node's status. It also serves the
-//! template pull requests left on the Node as annotations, and removes each
-//! one once its pull is satisfied.
+//! labels, the host CPU label, the egress forward rules label, the SSD
+//! headroom tier and placement-block labels, and network-slot capacity on the
+//! Node's status. It also serves the template pull requests left on the Node
+//! as annotations, and removes each one once its pull is satisfied.
 
 use futures_util::future::BoxFuture;
 use kube::Client;
@@ -14,6 +14,7 @@ use pplx_space_node_mgr_client::local_manager_request;
 use pplx_space_sandbox_pod::SPACE_K8S_NODE_NAME_ENV;
 use tokio_util::sync::CancellationToken;
 
+pub mod egress_forward_rules;
 mod environment_labels;
 mod host_cpu;
 mod network_slots;
@@ -99,6 +100,16 @@ impl Controller {
             read_inventory,
             advertise_sandbox_resource_capacity,
         }))
+    }
+
+    /// The egress forward rules label on this controller's Node, for
+    /// [`egress_forward_rules::spawn`].
+    pub fn egress_forward_rules_node_label(&self) -> egress_forward_rules::KubeNodeLabel {
+        egress_forward_rules::KubeNodeLabel::new(
+            self.kube.clone(),
+            self.node_name.clone(),
+            self.node_cache.clone(),
+        )
     }
 
     pub async fn reconcile_template_inventory(
