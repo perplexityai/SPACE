@@ -3051,6 +3051,15 @@ async fn spawn_process_fake(
                     .unwrap()
                     .operation
                     .unwrap();
+                if let Ok(binding) =
+                    serde_json::from_str::<protocol::DispatchReference>(fake_route.adapter_state)
+                {
+                    assert_eq!(operation.process_id, process_id);
+                    assert_eq!(
+                        operation.dispatch_id.as_deref(),
+                        Some(binding.dispatch_id.as_bytes().as_slice())
+                    );
+                }
                 assert!(
                     operation.resume_from_oldest_retained,
                     "a connect asks to start at the oldest retained output"
@@ -4237,6 +4246,34 @@ async fn window_misses_with_output_between_are_not_capped() {
     );
     assert_eq!(stdout_text(&frames), "line\n".repeat(6));
     assert_eq!(fake.opens.lock().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn guarded_backend_reconnect_only_connects_the_bound_process() {
+    if !binding_fake_test_process() {
+        return;
+    }
+    let session_id = DataPlaneSessionId::new_for_kind(SessionKind::Process);
+    let fake = spawn_process_fake(
+        session_id,
+        FakeRoute {
+            adapter_state: r#"{"operation_id":"00000000-0000-4000-8000-000000000001","dispatch_id":"00000000-0000-4000-8000-000000000002"}"#,
+            ..FakeRoute::bound()
+        },
+        None,
+        Arc::new(|opened, _| if opened == 0 {
+            vec![connected(), end(tonic::Code::Unavailable)]
+        } else {
+            vec![connected(), exited()]
+        }),
+    ).await;
+    let frames = process_events_to_close(&fake.endpoint, session_id, None).await;
+    assert_eq!(
+        frames_of_type(&frames, "backend_reconnected").count(),
+        1,
+        "{frames:?}"
+    );
+    assert_eq!(*fake.opens.lock().unwrap(), connects(&[Some(0), Some(0)]));
 }
 
 /// The reopen after a window miss uses the stream's route token; when the

@@ -21,6 +21,34 @@ does not establish that the transition is complete.
 
 The PostgreSQL migrator ignores `goose_db_version`, whether present or absent.
 
+## Network policy source rollout
+
+Before applying the network profile index, inventory every configured and
+persisted egress profile name, including offline writers. Stop if any exceeds
+255 ASCII bytes. Rename it in configuration and owner selections before
+upgrading and freeze profile edits on older writers during the transition.
+The GIN index stores each array element as an index key.
+
+Apply the nullable source column and concurrent indexes before upgrading
+controllers. Keep `SPACE_LIVE_NETWORK_POLICY` off on all replicas until every
+create, update, fork and refresh writer for that substrate understands sources.
+Old binaries can read the projection and write it without the new column;
+even a byte-identical write can change intent without advancing generation.
+Enable refresh only after draining older writers and checking that all
+replicas use the same profile definitions.
+
+Before an image rollback, disable refresh and source consumption everywhere,
+drain in-flight writes and leave the schema installed. Before re-enabling,
+invalidate bindings on rows exposed to projection-only writers (all rows on
+the substrate if the affected set is unknown). Preserve projections. Rebind
+explicit policies from authoritative owner input; only unambiguous inheritance
+is eligible for automatic backfill. Never infer intent from generation alone.
+
+Manual down requires a quiet maintenance window with readers and writers
+drained: the safety scan holds an exclusive table lock. If the scan times out
+or finds dependent projections, leave the column installed and roll back
+images only. Do not bypass the guard.
+
 SQLx records migration checksums. Editing an applied migration makes the bundled
 checksum diverge from the checksum stored in the database, which correctly stops
 Postgres migration on startup and requires operator intervention. Node-local

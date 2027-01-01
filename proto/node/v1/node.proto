@@ -1,9 +1,13 @@
 syntax = "proto3";
 package space.node.v1;
 
+import "execution/v1/cutoff.proto";
 import "execution/v1/execution.proto";
 
 service NodeManager {
+  rpc ArmExecutionCutoff(space.execution.v1.ArmExecutionCutoffRequest) returns (space.execution.v1.ExecutionCutoffStatus);
+  rpc InspectExecutionCutoff(space.execution.v1.ExecutionCutoffTarget) returns (space.execution.v1.ExecutionCutoffStatus);
+  rpc ReportExecutionWithdrawal(space.execution.v1.ReportExecutionWithdrawalRequest) returns (space.execution.v1.ExecutionCutoffStatus);
   // Request ACPI shutdown of the fenced execution; acknowledgement is not proof of exit.
   rpc RequestGuestShutdown(RequestGuestShutdownRequest) returns (RequestGuestShutdownResponse);
   // Probe a guest TCP port inside the assigned namespace; no caller-supplied address.

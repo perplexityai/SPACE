@@ -141,6 +141,10 @@ from space_smoke.execution_environment import (
     expect_runtime,
 )
 from space_smoke.firewall_rules import FirewallRulesAssertions, FirewallRulesControl
+from space_smoke.guest_egress_exceptions import (
+    GuestEgressExceptionsAssertions,
+    GuestEgressExceptionsControl,
+)
 from space_smoke.firewall_rules_faults import FirewallRulesFaultControl, FirewallRulesFaults
 from space_smoke.runtime_upgrade_campaign import CampaignControl, TemplateCampaignAssertions
 from space_smoke.warm_pool_policy import (
@@ -3103,6 +3107,21 @@ class KindAdmin(ScenarioFixture):
                 self, self._firewall_rules_control, self._context.scope, self.create_probe_sandbox
             )
         return self._firewall_rules_assertions
+
+    _guest_egress_exceptions_control: GuestEgressExceptionsControl | None = None
+    _guest_egress_exceptions_assertions: GuestEgressExceptionsAssertions | None = None
+
+    @property
+    def guest_egress_exceptions(self) -> GuestEgressExceptionsAssertions:
+        """Non-empty node-manager guest egress allow/deny exceptions, judged in nft and live guest traffic."""
+
+        if self._guest_egress_exceptions_control is None:
+            raise SmokeConfigurationError("guest egress exceptions control is only available on the kind backend")
+        if self._guest_egress_exceptions_assertions is None:
+            self._guest_egress_exceptions_assertions = GuestEgressExceptionsAssertions(
+                self, self._guest_egress_exceptions_control, self._context.scope, self.create_probe_sandbox
+            )
+        return self._guest_egress_exceptions_assertions
 
     _firewall_rules_faults: FirewallRulesFaults | None = None
 

@@ -248,33 +248,38 @@ spec:
             - name: SPACE_NODEMGR_DISK_IO_MAX_OPERATIONS_PER_SEC
               value: {{ .Values.diskIoMaxOperationsPerSec | quote }}
             {{- end }}
-            {{- with .Values.guestEgress }}
-            {{- if not (kindIs "map" .) }}
+            {{- if not (kindIs "map" .Values.guestEgress) }}
             {{- fail "guestEgress must be a map" }}
             {{- end }}
-            {{- range $key := list "allowDestinations" "denyCidrs" }}
-            {{- if and (hasKey $.Values.guestEgress $key) (not (kindIs "slice" (get $.Values.guestEgress $key))) }}
+            {{- $guestEgress := .Values.guestEgress }}
+            {{- $guestEgressKeys := list "allowDestinations" "denyCidrs" }}
+            {{- range $key := $guestEgressKeys }}
+            {{- if not (and (hasKey $guestEgress $key) (kindIs "slice" (get $guestEgress $key))) }}
             {{- fail (printf "guestEgress.%s must be a list" $key) }}
             {{- end }}
             {{- end }}
-            {{- range .allowDestinations }}
-            {{- if not (regexMatch "^[0-9]{1,3}([.][0-9]{1,3}){3}:[0-9]{1,5}$" (toString .)) }}
+            {{- range $key, $_ := $guestEgress }}
+            {{- if not (has $key $guestEgressKeys) }}
+            {{- fail (printf "guestEgress has unknown key %q" $key) }}
+            {{- end }}
+            {{- end }}
+            {{- range $guestEgress.allowDestinations }}
+            {{- if not (and (kindIs "string" .) (regexMatch "^[0-9]{1,3}([.][0-9]{1,3}){3}:[0-9]{1,5}$" .)) }}
             {{- fail (printf "guestEgress.allowDestinations entries must be IPv4:port, got %q" (toString .)) }}
             {{- end }}
             {{- end }}
-            {{- range .denyCidrs }}
-            {{- if not (regexMatch "^[0-9]{1,3}([.][0-9]{1,3}){3}/[0-9]{1,2}$" (toString .)) }}
+            {{- range $guestEgress.denyCidrs }}
+            {{- if not (and (kindIs "string" .) (regexMatch "^[0-9]{1,3}([.][0-9]{1,3}){3}/[0-9]{1,2}$" .)) }}
             {{- fail (printf "guestEgress.denyCidrs entries must be IPv4 CIDRs, got %q" (toString .)) }}
             {{- end }}
             {{- end }}
-            {{- if .allowDestinations }}
+            {{- if $guestEgress.allowDestinations }}
             - name: SPACE_NODEMGR_GUEST_EGRESS_ALLOW_DESTINATIONS
-              value: {{ join "," .allowDestinations | quote }}
+              value: {{ join "," $guestEgress.allowDestinations | quote }}
             {{- end }}
-            {{- if .denyCidrs }}
+            {{- if $guestEgress.denyCidrs }}
             - name: SPACE_NODEMGR_GUEST_EGRESS_DENY_CIDRS
-              value: {{ join "," .denyCidrs | quote }}
-            {{- end }}
+              value: {{ join "," $guestEgress.denyCidrs | quote }}
             {{- end }}
             {{- /* Workers only, and only when set (values.yaml). */}}
             {{- if and (eq (include "space-node-service.role" .) "worker") (ne (toString .Values.firewallRulesSyncEnabled) "") }}

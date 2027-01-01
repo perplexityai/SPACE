@@ -265,6 +265,7 @@ async fn reserved_udp_datagrams_are_independent_and_replies_preserve_the_destina
             network_state,
             known_egress_state: crate::known_egress::KnownEgressState::default(),
             reserved_dns: resolver.core(crate::egress::allows_dns_query),
+            upstream_proxy: None,
             shutdown_token: shutdown,
         },
         dns_tasks.clone(),
@@ -395,6 +396,7 @@ async fn pending_replay_rechecks_ca_readiness_before_each_datagram() {
                 reserved_dns: crate::reserved_dns::test_support::test_core(
                     crate::egress::allows_dns_query,
                 ),
+                upstream_proxy: None,
                 shutdown_token: CancellationToken::new(),
             },
             TaskTracker::new(),
@@ -449,6 +451,141 @@ async fn pending_replay_rechecks_ca_readiness_before_each_datagram() {
     }
 }
 
+/// With an upstream proxy, admitted UDP to a global address is dropped, not
+/// sent direct, and UDP to a private address still goes direct.
+#[tokio::test]
+async fn upstream_proxy_refuses_udp_to_a_global_address_only() {
+    let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut proxy = UdpProxy::new(
+        UdpProxyConfig {
+            sandbox_id: "test",
+            listener,
+            stats: Arc::new(ProxyStats::new()),
+            network_state: ready_network_state(NetworkPolicyV1::allow_all()).await,
+            known_egress_state: KnownEgressState::default(),
+            reserved_dns: crate::reserved_dns::test_support::test_core(
+                crate::egress::allows_dns_query,
+            ),
+            upstream_proxy: Some("http://10.0.0.5:3128".parse().unwrap()),
+            shutdown_token: CancellationToken::new(),
+        },
+        TaskTracker::new(),
+    )
+    .unwrap();
+
+    for (destination, sent) in [("93.184.216.34:9000", false), ("10.1.2.3:9000", true)] {
+        let destination: SocketAddrV4 = destination.parse().unwrap();
+        let flow = FlowKey {
+            guest_src: "127.0.0.1:10000".parse().unwrap(),
+            orig_dst: SocketAddr::V4(destination),
+        };
+        // An established session isolates the routing decision from
+        // transparent socket setup.
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let session = test_session(1).await;
+        session
+            .upstream_socket
+            .connect(receiver.local_addr().unwrap())
+            .await
+            .unwrap();
+        let upstream_socket = Arc::clone(&session.upstream_socket);
+        proxy.sessions.put(flow, session);
+
+        proxy
+            .handle_guest_datagram(flow.guest_src, destination, b"guest")
+            .await;
+        // A marker on the same socket bounds the observation: a datagram that
+        // was sent arrives before it.
+        upstream_socket.send(b"marker").await.unwrap();
+        let expected: &[&[u8]] = if sent {
+            &[b"guest", b"marker"]
+        } else {
+            &[b"marker"]
+        };
+        for wire in expected {
+            let mut received = [0; 16];
+            let length = tokio::time::timeout(Duration::from_secs(1), receiver.recv(&mut received))
+                .await
+                .expect("the receiver must get the datagram")
+                .unwrap();
+            assert_eq!(&received[..length], *wire, "{destination}");
+        }
+    }
+}
+
+// A guest whose policy admits a configured plain-DNS upstream must not send
+// it DNS directly: that would skip the domain policy and the query rate.
+// Other ports on that address still follow the policy.
+#[tokio::test]
+async fn guest_udp_to_a_plain_dns_upstream_dns_port_is_denied() {
+    let upstream: IpAddr = "192.0.2.53".parse().unwrap();
+    let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut proxy = UdpProxy::new(
+        UdpProxyConfig {
+            sandbox_id: "test",
+            listener,
+            stats: Arc::new(ProxyStats::new()),
+            network_state: ready_network_state(NetworkPolicyV1::allow_all()).await,
+            known_egress_state: KnownEgressState::default(),
+            reserved_dns: crate::reserved_dns::test_support::test_core(
+                crate::egress::allows_dns_query,
+            )
+            .with_plain_dns_upstreams(&[upstream]),
+            upstream_proxy: None,
+            shutdown_token: CancellationToken::new(),
+        },
+        TaskTracker::new(),
+    )
+    .unwrap();
+    let guest_src: SocketAddr = "127.0.0.1:10000".parse().unwrap();
+    // Established sessions backed by local receivers, so that only admission
+    // decides what is sent.
+    let mut receivers = Vec::new();
+    let mut upstream_sockets = Vec::new();
+    for (index, port) in [53, 5353].into_iter().enumerate() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let session = test_session(index as u64).await;
+        session
+            .upstream_socket
+            .connect(receiver.local_addr().unwrap())
+            .await
+            .unwrap();
+        upstream_sockets.push(Arc::clone(&session.upstream_socket));
+        let orig_dst = SocketAddr::new(upstream, port);
+        proxy.sessions.put(
+            FlowKey {
+                guest_src,
+                orig_dst,
+            },
+            session,
+        );
+        receivers.push(receiver);
+    }
+
+    for (port, wire) in [(53, b"direct-dns".as_slice()), (5353, b"other-port")] {
+        let SocketAddr::V4(destination) = SocketAddr::new(upstream, port) else {
+            unreachable!("the upstream is IPv4");
+        };
+        proxy
+            .handle_guest_datagram(guest_src, destination, wire)
+            .await;
+    }
+    // A marker on the same socket bounds the observation: a forwarded
+    // datagram would arrive before it.
+    upstream_sockets[0].send(b"marker").await.unwrap();
+
+    for (receiver, expected) in receivers.iter().zip([b"marker".as_slice(), b"other-port"]) {
+        let mut received = [0; 16];
+        let length = tokio::time::timeout(Duration::from_secs(1), receiver.recv(&mut received))
+            .await
+            .expect("no datagram reached the receiver")
+            .unwrap();
+        assert_eq!(&received[..length], expected);
+    }
+}
+
 #[tokio::test]
 async fn reserved_udp_capacity_rejection_reaches_the_guest_as_servfail() {
     let resolver =
@@ -471,6 +608,7 @@ async fn reserved_udp_capacity_rejection_reaches_the_guest_as_servfail() {
             network_state,
             known_egress_state: crate::known_egress::KnownEgressState::default(),
             reserved_dns: resolver.core(crate::egress::allows_dns_query),
+            upstream_proxy: None,
             shutdown_token: CancellationToken::new(),
         },
         TaskTracker::new(),

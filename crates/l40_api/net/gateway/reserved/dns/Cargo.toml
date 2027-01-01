@@ -33,5 +33,5 @@ pplx-space-transparent-proxy-socket = { workspace = true }
 pplx-space-metrics-emit = { workspace = true, features = ["test-capture"] }
 rcgen = { workspace = true, features = ["aws_lc_rs"] }
 rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }

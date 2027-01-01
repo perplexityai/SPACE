@@ -2,8 +2,9 @@
 //! command's event stream, so a client creates and attaches in one round trip.
 //!
 //! The API opens the same data-plane events stream a client would, with the
-//! session token it just minted, and relays the bytes unchanged. Any failure to
-//! open it degrades to the ordinary JSON handle: the client then attaches
+//! session token it just minted, and relays the bytes unchanged. Guarded
+//! streams require HTTPS and never fall back to a bearer handle. For ordinary
+//! commands, a failure returns the JSON handle: the client then attaches
 //! itself, exactly as in the two-request flow. A command whose route is not
 //! ready within a moment, as on a sandbox being woken, is one: its handle
 //! comes back at once instead of after a wait the client's attach repeats.
@@ -12,16 +13,12 @@ use std::time::Duration;
 
 use axum::{
     body::{Body, Bytes},
-    http::{HeaderValue, Request, StatusCode, Uri, header},
+    http::{HeaderValue, StatusCode, Uri, header},
     response::Response,
 };
 
 use futures_util::StreamExt;
-use http_body_util::{BodyExt, Empty};
-use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
-};
+use http_body_util::BodyExt;
 use pplx_space_public_api::{PublicCommand, data_plane_session_events_path};
 use tokio_util::sync::CancellationToken;
 
@@ -47,7 +44,9 @@ const PREFER: header::HeaderName = header::HeaderName::from_static("prefer");
 const ROUTE_WAIT_SECS: u64 = 2;
 
 #[derive(Debug, thiserror::Error)]
-#[error("{DATA_PLANE_INTERNAL_URL_ENV} must be an http:// origin without path or query, got {0:?}")]
+#[error(
+    "{DATA_PLANE_INTERNAL_URL_ENV} requires an HTTP or HTTPS origin without path or query: {0:?}"
+)]
 pub struct CommandStreamConfigError(String);
 
 #[derive(Debug, thiserror::Error)]
@@ -57,7 +56,9 @@ enum OpenError {
     #[error("invalid data-plane request: {0}")]
     Request(#[from] axum::http::Error),
     #[error("data-plane request failed: {0}")]
-    Transport(#[from] hyper_util::client::legacy::Error),
+    Transport(#[from] reqwest::Error),
+    #[error("guarded commands require HTTPS")]
+    Insecure,
     #[error("data-plane stream did not open within {OPEN_TIMEOUT:?}")]
     Timeout,
     #[error("data-plane stream answered {status} ({content_type:?})")]
@@ -73,7 +74,7 @@ enum OpenError {
 /// [`Self::from_env`]) unless the data plane's in-cluster origin is configured.
 #[derive(Clone)]
 pub struct CommandStreamProxy {
-    client: Client<HttpConnector, Empty<Bytes>>,
+    client: reqwest::Client,
     origin: String,
     shutdown: CancellationToken,
 }
@@ -93,26 +94,39 @@ impl CommandStreamProxy {
         let invalid = || CommandStreamConfigError(origin.to_string());
         let uri: Uri = origin.parse().map_err(|_| invalid())?;
         let authority = uri.authority().ok_or_else(invalid)?;
-        if uri.scheme_str() != Some("http")
+        let scheme = uri.scheme_str().ok_or_else(invalid)?;
+        if !matches!(scheme, "http" | "https")
+            || authority.as_str().contains('@')
+            || origin.contains('#')
             || !matches!(uri.path(), "" | "/")
             || uri.query().is_some()
         {
             return Err(invalid());
         }
-        let mut connector = HttpConnector::new();
-        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
-        connector.set_nodelay(true);
         Ok(Self {
-            client: Client::builder(TokioExecutor::new()).build(connector),
-            origin: format!("http://{authority}"),
+            client: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .map_err(|_| invalid())?,
+            origin: format!("{scheme}://{authority}"),
             shutdown,
         })
     }
 
+    pub(crate) fn supports_guarded(&self) -> bool {
+        self.origin.starts_with("https://")
+    }
+
     /// Returns a `201 text/event-stream` response for `command`, or `None` when
     /// the stream could not be opened and the caller should answer with JSON.
-    pub(crate) async fn stream(&self, command: &PublicCommand) -> Option<Response> {
-        match self.open(command).await {
+    pub(crate) async fn stream(
+        &self,
+        command: &PublicCommand,
+        proof: Option<&str>,
+    ) -> Option<Response> {
+        match self.open(command, proof).await {
             Ok(response) => Some(response),
             Err(error) => {
                 tracing::warn!(
@@ -125,18 +139,30 @@ impl CommandStreamProxy {
         }
     }
 
-    async fn open(&self, command: &PublicCommand) -> Result<Response, OpenError> {
+    async fn open(
+        &self,
+        command: &PublicCommand,
+        proof: Option<&str>,
+    ) -> Result<Response, OpenError> {
+        if proof.is_some() && !self.supports_guarded() {
+            return Err(OpenError::Insecure);
+        }
         let token = &command.attach.as_ref().ok_or(OpenError::NoAttach)?.token;
-        let request = Request::get(format!(
-            "{}{}",
-            self.origin,
-            data_plane_session_events_path(command.session_id)
-        ))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "text/event-stream")
-        .header(PREFER, format!("wait={ROUTE_WAIT_SECS}"))
-        .body(Empty::new())?;
-        let upstream = tokio::time::timeout(OPEN_TIMEOUT, self.client.request(request))
+        let request = self
+            .client
+            .get(format!(
+                "{}{}",
+                self.origin,
+                data_plane_session_events_path(command.session_id)
+            ))
+            .bearer_auth(token)
+            .header(header::ACCEPT, "text/event-stream")
+            .header(PREFER, format!("wait={ROUTE_WAIT_SECS}"));
+        let request = match proof {
+            Some(proof) => request.header("x-space-guarded-subject", proof),
+            None => request,
+        };
+        let upstream = tokio::time::timeout(OPEN_TIMEOUT, request.send())
             .await
             .map_err(|_| OpenError::Timeout)??;
         let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
@@ -151,15 +177,20 @@ impl CommandStreamProxy {
             });
         }
 
-        let frame =
-            serde_json::json!({ "type": COMMAND_EVENT, "command": serde_json::to_value(command)? });
+        let mut handle = serde_json::to_value(command)?;
+        if proof.is_some()
+            && let Some(fields) = handle.as_object_mut()
+        {
+            fields.remove("attach");
+        }
+        let frame = serde_json::json!({ "type": COMMAND_EVENT, "command": handle });
         let first = Bytes::from(format!("event: {COMMAND_EVENT}\ndata: {frame}\n\n"));
         let shutdown = self.shutdown.clone();
         // A relayed stream would otherwise hold the graceful drain open for
         // as long as the command runs; ending it lets the client re-attach to
         // the events endpoint, which the data plane keeps serving.
-        let body = futures_util::stream::once(async move { Ok::<_, hyper::Error>(first) })
-            .chain(upstream.into_body().into_data_stream())
+        let body = futures_util::stream::once(async move { Ok::<_, reqwest::Error>(first) })
+            .chain(reqwest::Body::from(upstream).into_data_stream())
             .take_until(async move { shutdown.cancelled().await });
 
         Response::builder()

@@ -57,6 +57,39 @@ networkCredentials:
 knownEgress:
   domains: ""
 
+# Where each sandbox's net gateway sends the guest's DNS questions to the
+# reserved resolvers (8.8.8.8, 1.1.1.1). Empty keeps the default: DNS over TLS
+# to the public Cloudflare and Google resolvers.
+#
+# `upstreams` is a comma-separated string of 1 to 4 IPv4 resolvers, e.g.
+# "10.0.0.2". The gateway asks them over plain DNS on port 53 (UDP, then TCP
+# for a truncated answer), in the given order. Each server gets an equal part
+# of the 4 s attempt across all stages (UDP, TCP connect, and TCP answer
+# together), and the first answer, NXDOMAIN included, is final, so list only
+# servers that know the same zones. Each sandbox sends at most 128 queries each
+# second, UDP and TCP together; a query over that rate gets SERVFAIL. Guests
+# can not send to these servers on port 53 directly, whatever their policy;
+# other ports and servers follow the policy. Guests can then
+# resolve every name the resolver answers, private zones included, that policy
+# admits. Use it when the sandbox uplink reaches a private resolver but not
+# the public resolvers. sandbox-manager
+# rejects the whole list, and keeps the default, if one address is not a
+# usable unicast IPv4 address or is in a range the platform always denies to
+# sandboxes (link-local included).
+#
+# The sandbox NetworkPolicy (space-sandbox-network-policy, `internetExcept`)
+# refuses private ranges by default, so a private resolver also needs an
+# egress rule there. This chart does not add it.
+#
+# Set it only when every node runs a gateway that knows the flag: an older
+# gateway refuses to start with it. This is a launch argument: an existing
+# gateway picks a change up only when its sandbox cycles. sandbox-manager reads
+# it once at startup and relaunches stopped gateways with that value, so to
+# roll back, unset it and restart sandbox-manager before you roll back the
+# gateways.
+reservedDns:
+  upstreams: ""
+
 # Cluster-deleted eviction quiescence: unset (600 s); Kind's is in values-kind.yaml.
 
 # Operator discard wait (SPACE_SBXMGR_DISCARD_WAIT_SECS): unset (six hours);

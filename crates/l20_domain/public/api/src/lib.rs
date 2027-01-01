@@ -1519,6 +1519,7 @@ impl SetSandboxPrivilegeElevationRequest {
         };
 
         Ok(GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(patch),
                 ..Default::default()
@@ -1602,6 +1603,7 @@ impl SetSandboxSshAccessRequest {
         };
 
         Ok(GuestConfigPatch {
+            confinement: None,
             access: Some(GuestAccessConfigPatch {
                 ssh: Some(patch),
                 ..Default::default()

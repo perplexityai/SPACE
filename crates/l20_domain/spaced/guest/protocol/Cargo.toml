@@ -14,6 +14,7 @@ workspace = true
 pplx-space-spaced-update = { workspace = true }
 uuid = { workspace = true }
 semver = { workspace = true }
+sha2 = { workspace = true }
 pplx-space-guest-process = { workspace = true }
 pplx-space-pii = { workspace = true }
 prost = { workspace = true }

@@ -26,6 +26,7 @@ pub mod tcp_proxy;
 pub mod tls_interception;
 pub mod tls_sni;
 pub mod udp_proxy;
+pub mod upstream_proxy;
 
 pub use pplx_space_net_gateway_client::connect;
 pub use pplx_space_net_gateway_client::connect_path;

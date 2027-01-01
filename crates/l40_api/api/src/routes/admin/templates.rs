@@ -626,6 +626,10 @@ pub async fn update_template(
         return api_error(StatusCode::BAD_REQUEST, message).into_response();
     }
     if let Some(patch) = &request.guest_config {
+        if patch.confinement.is_some() {
+            return api_error(StatusCode::BAD_REQUEST, "confinement is sandbox-scoped")
+                .into_response();
+        }
         let mut requested = GuestConfigV1::default();
         requested.apply_patch_at(patch.clone(), OffsetDateTime::now_utc());
         if requested.next_escalation_expires_at().is_some() {

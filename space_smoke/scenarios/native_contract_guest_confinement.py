@@ -64,7 +64,8 @@ def guest_confinement(test: NativeHardeningFixture) -> None:
         "process_tree",
     ):
         raise SmokeConfigurationError(f"set {RUNTIME} and {LEVEL} for this guest")
-    if not re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", test.config.template):
+    # Managed builds publish BLAKE3 references. Both formats require a full digest.
+    if not re.fullmatch(r"[^@]+@(?:sha256|blake3):[0-9a-f]{64}", test.config.template):
         raise SmokeConfigurationError("SPACE_TEMPLATE must pin a full artifact digest")
     profile = {
         "read_only": ["/usr"],

@@ -57,6 +57,7 @@ space_rust_library(
         "@crates//:prost-0.14.4",  # keep
         "@crates//:prost-types-0.14.4",  # keep
         "@crates//:semver-1.0.28",
+        "@crates//:sha2-0.11.0",
         "@crates//:tonic-0.14.6",  # keep
         "@crates//:tonic-prost-0.14.6",  # keep
         "@crates//:tracing-0.1.44",
@@ -102,6 +103,7 @@ space_rust_test(
         "@crates//:prost-0.14.4",  # keep
         "@crates//:prost-types-0.14.4",  # keep
         "@crates//:semver-1.0.28",
+        "@crates//:sha2-0.11.0",
         "@crates//:tonic-0.14.6",  # keep
         "@crates//:tonic-prost-0.14.6",  # keep
         "@crates//:tracing-0.1.44",

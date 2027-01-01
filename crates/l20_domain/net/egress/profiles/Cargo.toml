@@ -11,9 +11,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hex = { workspace = true }
 pplx-space-net-common = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

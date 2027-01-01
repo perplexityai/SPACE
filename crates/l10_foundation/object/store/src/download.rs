@@ -138,6 +138,13 @@ fn remove_stale_scratch_siblings(dst: &Path) {
 /// state machines. It returns whether the stream was actually transformed
 /// (decoded) rather than passed through, so callers can skip a redundant
 /// second decode pass.
+///
+/// A sink sees bytes while the body is still being read, and what it
+/// received counts only after the call that fed it returns `Ok`. `finish`
+/// is called after the whole body was read, its length matched and the SDK
+/// reported no checksum mismatch, where the answer carried a checksum that
+/// it checks. It is not called after a failed read. A call that is dropped
+/// while `finish` runs can still complete it.
 pub trait FinishingWrite: Write + Send {
     fn finish(self: Box<Self>) -> std::io::Result<bool>;
 }

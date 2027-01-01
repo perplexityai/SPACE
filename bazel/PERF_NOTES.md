@@ -94,6 +94,9 @@ tarball linearly once per `fileExistenceTest` entry:
 - **`sbx/mgr/server:unit_test` must stay `no-remote-exec`.** Standard UID-0 RBE
   containers trigger `root_or_skip` and `volmgr` retry loops; keep
   `no-remote-exec` on this target rather than trying to run it on default RBE.
+  It runs on the CI runner in four shards. `rust.bzl` shards it through
+  `service_test_wrapper.sh`, not rules_rust's `experimental_enable_sharding`,
+  whose `--exact` would stop `--skip` prefixes from excluding privileged tests.
 - **Do not split `cluster/controller/server` -> `api:lib`.** The dependency
   spans 13 imported modules and 100+ files (`SandboxController` alone covers
   73 files). Once `pipelined_compilation=True` is enabled, the refactoring

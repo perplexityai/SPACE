@@ -349,7 +349,108 @@ pub struct SpaceApiRouteEd25519Authority {
     signer: SpaceApiRouteEd25519Signer,
 }
 
+/// Both sides reconstruct the signed message from authenticated state. The
+/// wire proof carries only an expiry and signature, never identity claims.
+pub struct GuardedAttach<'a> {
+    pub actor: &'a str,
+    pub org: &'a str,
+    pub sandbox: &'a str,
+    pub session: &'a str,
+    pub epoch: i64,
+    pub org_epoch: i64,
+    pub scope: &'a str,
+    pub token_hash: &'a str,
+}
+
 impl SpaceApiRouteEd25519Authority {
+    /// An approval uses a resolver's public key, never the route signing
+    /// key. The signed prefix fixes both purpose and destination cluster.
+    pub fn approved_launch(&self, public_key: String, token: &str) -> Option<Vec<u8>> {
+        self.approval(public_key, token, "approved-launch")
+    }
+
+    pub fn approved_read(&self, public_key: String, token: &str) -> Option<Vec<u8>> {
+        self.approval(public_key, token, "approved-read")
+    }
+
+    fn approval(&self, public_key: String, token: &str, purpose: &str) -> Option<Vec<u8>> {
+        if token.len() > 8192 {
+            return None;
+        }
+        let key = decode_public_verification_key(Some(public_key), None).ok()?;
+        let (payload, signature) = token.split_once('.')?;
+        let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+        let message = format!("space/{purpose}/v1.{}.{payload}", self.cluster_id);
+        ED25519
+            .verify_sig(&key, message.as_bytes(), &signature)
+            .ok()?;
+        URL_SAFE_NO_PAD.decode(payload).ok()
+    }
+
+    fn guarded_message(
+        &self,
+        a: &GuardedAttach<'_>,
+        expiry: u64,
+    ) -> Result<Vec<u8>, SpaceApiRouteEd25519Error> {
+        Ok(serde_json::to_vec(&(
+            "space/guarded-attach/v1",
+            &self.issuer,
+            &self.cluster_id,
+            &self.signer.key_id,
+            a.actor,
+            a.org,
+            a.sandbox,
+            a.session,
+            a.epoch,
+            a.org_epoch,
+            a.scope,
+            a.token_hash,
+            expiry,
+        ))?)
+    }
+
+    pub fn attest_attach(
+        &self,
+        a: &GuardedAttach<'_>,
+    ) -> Result<String, SpaceApiRouteEd25519Error> {
+        let expiry = unix_now_secs() + Self::ATTACH_TTL;
+        let signature = self.signer.key_pair.sign(&self.guarded_message(a, expiry)?);
+        Ok(URL_SAFE_NO_PAD.encode([expiry.to_be_bytes().as_slice(), signature.as_ref()].concat()))
+    }
+
+    const ATTACH_TTL: u64 = 30;
+
+    pub fn verifies_attach(&self, a: &GuardedAttach<'_>, wire: &[u8]) -> bool {
+        self.verifies_attach_at(a, wire, unix_now_secs())
+    }
+
+    fn verifies_attach_at(&self, a: &GuardedAttach<'_>, wire: &[u8], now: u64) -> bool {
+        if wire.len() != 96 {
+            return false;
+        }
+        let Ok(proof) = URL_SAFE_NO_PAD.decode(wire) else {
+            return false;
+        };
+        let Some((time, signature)) = proof.split_first_chunk::<8>() else {
+            return false;
+        };
+        let expiry = u64::from_be_bytes(*time);
+        expiry > now
+            && expiry
+                <= now.saturating_add(
+                    Self::ATTACH_TTL + DEFAULT_SPACE_API_ROUTE_ED25519_CLOCK_SKEW_SECS,
+                )
+            && self.guarded_message(a, expiry).is_ok_and(|message| {
+                ED25519
+                    .verify_sig(
+                        self.signer.key_pair.public_key().as_ref(),
+                        &message,
+                        signature,
+                    )
+                    .is_ok()
+            })
+    }
+
     pub fn load_from_env() -> Result<Option<Self>, SpaceApiRouteEd25519Error> {
         Self::load_from_environment_impl(&pplx_space_env_vars::ProcessEnvironment)
     }

@@ -5,7 +5,7 @@ use pplx_space_test_env::TestResult;
 
 use super::*;
 
-fn new_session<'a>(
+pub(super) fn new_session<'a>(
     session_id: &'a str,
     sandbox_id: SandboxId,
     scopes: &'a [String],
@@ -158,7 +158,7 @@ async fn insert(
     .map_err(sqlx::Error::from)
 }
 
-async fn expire(pool: &sqlx::PgPool, session_id: &str) -> Result<(), sqlx::Error> {
+pub(super) async fn expire(pool: &sqlx::PgPool, session_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query(sql!(
         "UPDATE data_plane_sessions
          SET expires_at = NOW() - INTERVAL '1 minute'
@@ -357,7 +357,9 @@ async fn attach_token_refreshes_only_while_the_session_is_active() -> TestResult
     insert(&db.pool, "dps_token", sandbox_id, "process").await?;
     let later = OffsetDateTime::now_utc() + time::Duration::minutes(5);
 
-    assert!(refresh_live_attach_token(&db.pool, "dps_token", "fresh-hash", later, later).await?);
+    assert!(
+        refresh_live_attach_token(&db.pool, "dps_token", "fresh-hash", later, later, None).await?
+    );
     assert_eq!(
         writable_columns(&db.pool, "dps_token")
             .await?
@@ -368,8 +370,13 @@ async fn attach_token_refreshes_only_while_the_session_is_active() -> TestResult
 
     revoke(&db.pool, org_id, sandbox_id, "dps_token", "revoked", true).await?;
     let before = writable_columns(&db.pool, "dps_token").await?;
-    assert!(!refresh_live_attach_token(&db.pool, "dps_token", "late-hash", later, later).await?);
-    assert!(!refresh_live_attach_token(&db.pool, "dps_missing", "late-hash", later, later).await?);
+    assert!(
+        !refresh_live_attach_token(&db.pool, "dps_token", "late-hash", later, later, None).await?
+    );
+    assert!(
+        !refresh_live_attach_token(&db.pool, "dps_missing", "late-hash", later, later, None)
+            .await?
+    );
     assert_eq!(writable_columns(&db.pool, "dps_token").await?, before);
     Ok(())
 }

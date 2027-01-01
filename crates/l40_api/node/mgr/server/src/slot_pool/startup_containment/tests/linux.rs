@@ -130,3 +130,45 @@ fn linux_containment_benchmark() {
         assert!(!std::path::Path::new("/run/netns").join(name).exists());
     }
 }
+
+// Catches startup leaving a live namespace from an earlier release without the
+// drop, which no lease check reports.
+#[test]
+fn startup_adds_the_untracked_guest_drop_to_a_live_namespace() {
+    if !pplx_space_test_env::root_or_skip("create network namespaces and nftables tables") {
+        return;
+    }
+    let namespace = crate::netns_tests::TestNamespace::create();
+    let nft = |args: &[&str]| {
+        command(&[&["ip", "netns", "exec", namespace.name(), "nft"], args].concat())
+    };
+    for args in [
+        "add table ip sandbox",
+        "add chain ip sandbox forward",
+        "add chain ip sandbox pre_tproxy_guardrails",
+        "add rule ip sandbox pre_tproxy_guardrails ct state established,related return comment \"pre-tproxy-allow-established-related\"",
+        "add rule ip sandbox pre_tproxy_guardrails udp dport 443 drop",
+        "add table ip proxy",
+        "add chain ip proxy prerouting",
+    ] {
+        nft(&[args]);
+    }
+
+    assert!(contain_namespace(namespace.name()).unwrap());
+    assert!(contain_namespace(namespace.name()).unwrap());
+
+    let chain = nft(&["list chain ip sandbox pre_tproxy_guardrails"]);
+    let lines: Vec<&str> = chain
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.ends_with("return comment \"pre-tproxy-allow-established-related\"")
+                || line.contains("drop")
+        })
+        .collect();
+    assert_eq!(lines.len(), 3, "{chain}");
+    assert!(
+        lines[1].contains("ct state { invalid, untracked }"),
+        "{chain}"
+    );
+}

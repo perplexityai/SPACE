@@ -8,6 +8,7 @@ import "node/api/v1/common.proto";
 import "net/policy/v1/policy.proto";
 import "node/v1/node.proto";
 import "sandbox/manager/v1/manager.proto";
+import "spaced/operations/v1/operations.proto";
 import "template/manager/v1/manager.proto";
 
 // ClusterApi is served by cluster-role node-api processes. It exposes manual
@@ -111,6 +112,8 @@ service ClusterApi {
   // ALREADY_EXISTS so data-plane replicas do not create competing terminal or
   // process backends for the same public session.
   rpc BindDataPlaneSessionProcess(BindDataPlaneSessionProcessRequest) returns (BindDataPlaneSessionProcessResponse);
+  rpc ClaimProcessDispatch(ClaimProcessDispatchRequest) returns (ClaimProcessDispatchResponse);
+  rpc ReportProcessDispatch(ReportProcessDispatchRequest) returns (ProcessDispatchStatus);
 
   // Record an observed backend reconnect attempt for a data-plane session.
   // This is a diagnostic/state update only; route resolution remains the
@@ -749,6 +752,8 @@ message GetNodeSandboxDesiredStateRequest {
   string node_id = 1;
   repeated string sandbox_ids = 2;
   optional NodeRole role = 3;
+  // Exclusive worker-scoped recovery page, including retired executions.
+  DispatchCursor dispatch_cursor = 4;
 }
 
 message SandboxDesiredState {
@@ -809,6 +814,7 @@ message GetNodeSandboxDesiredStateResponse {
   // list is not a liveness signal, so consumers must only act on explicit
   // membership.
   repeated string deleted_sandbox_ids = 2;
+  repeated ProcessDispatchStatus pending_dispatches = 3;
 }
 
 // ── Data-plane session routes ──────────────────────────────────────────────
@@ -844,6 +850,8 @@ message SpaceApiRouteToken {
 }
 
 message ResolveDataPlaneSessionRouteRequest {
+  // A short-lived proxy assertion, never a client-supplied actor ID.
+  optional bytes guarded_subject = 7;
   string session_id = 1;
   optional string protocol_session_id = 2;
   // SHA-256 hex digest of the raw data-plane attach token. The data-plane
@@ -877,6 +885,73 @@ message ResolveDataPlaneSessionRouteResponse {
   optional string backend_process_id = 14;
   string org_id = 15;
   optional SpaceApiRouteToken space_api_route_token = 16;
+}
+
+message ClaimProcessDispatchRequest {
+  space.spaced.operations.v1.DispatchReference reference = 1;
+  reserved 2;
+  string sandbox_id = 3;
+  bytes activation_id = 4;
+  int64 execution_generation = 5;
+  space.spaced.operations.v1.ConfinementAck guest = 6;
+  bytes node_execution_id = 7;
+}
+
+// Only the winner receives start_by. Lost replies never renew a spend.
+message ClaimProcessDispatchResponse {
+  google.protobuf.Timestamp start_by = 1;
+  google.protobuf.Timestamp stop_by = 2;
+  ProcessDispatchStatus status = 3;
+  google.protobuf.Timestamp withdraw_at = 4;
+}
+
+message DispatchCursor {
+  google.protobuf.Timestamp after_recover_by = 1;
+  bytes after_operation_id = 2;
+  bool after_revoked = 3;
+}
+
+// No caller-supplied deadlines, policy flags or settlement decision.
+message ReportProcessDispatchRequest {
+  bytes operation_id = 1;
+  bytes dispatch_id = 2;
+  enum Evidence {
+    UNSPECIFIED = 0;
+    STARTED = 1;
+    EXITED = 2;
+    UNKNOWN = 3;
+    ADMISSION_CLOSED = 4;
+    TREE_DRAINED = 5;
+    RUNTIME_STOPPED = 6;
+    UNUSED = 7;
+    RECEIPT_RECLAIMED = 8;
+  }
+  Evidence evidence = 3;
+}
+
+message ProcessDispatchStatus {
+  space.spaced.operations.v1.ProcessDispatch dispatch = 1;
+  string sandbox_id = 2;
+  google.protobuf.Timestamp recover_by = 3;
+  bool revoked = 4;
+  enum Runtime {
+    RUNTIME_UNSPECIFIED = 0;
+    OPEN = 1;
+    CLOSED = 2;
+    DRAINED = 3;
+    STOPPED = 4;
+  }
+  Runtime runtime = 5;
+  enum Outcome {
+    UNSPECIFIED = 0;
+    STARTED = 1;
+    EXITED = 2;
+    UNKNOWN = 3;
+  }
+  Outcome outcome = 6;
+  bool settled = 7;
+  // The supervisor owns this VM identity, independently of route activation.
+  bytes node_execution_id = 8;
 }
 
 message BindDataPlaneSessionProcessRequest {

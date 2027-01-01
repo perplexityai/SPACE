@@ -23,6 +23,7 @@ serde = [
 ]
 
 [dependencies]
+pplx-space-policy-decision = { workspace = true }
 http = { workspace = true }
 hex = { workspace = true, optional = true }
 pplx-space-domain-name = { workspace = true }

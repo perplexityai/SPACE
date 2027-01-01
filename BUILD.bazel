@@ -398,6 +398,7 @@ filegroup(
         "//crates/l10_foundation/common/proto/build:crate_sources",
         "//crates/l10_foundation/domain/name:crate_sources",
         "//crates/l10_foundation/ip/cidr:crate_sources",
+        "//crates/l10_foundation/policy/decision:crate_sources",
         "//crates/l20_domain/net/common:crate_sources",
     ],
     visibility = ["//fuzz:__pkg__"],

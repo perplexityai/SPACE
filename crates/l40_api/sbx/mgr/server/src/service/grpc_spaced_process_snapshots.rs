@@ -27,6 +27,8 @@ use rollback_state::restage_rolled_back_full_snapshot;
 use std::str::FromStr;
 use tracing::Instrument;
 
+mod dispatch;
+
 /// This module's log target, kept by the handlers that moved into children.
 const LOG_TARGET: &str = module_path!();
 
@@ -159,6 +161,11 @@ impl SandboxManagerService {
             .operation
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("spaced operation payload is required"))?;
+        if let Some(reference) = operation.dispatch()? {
+            let sandbox = self.lookup_sandbox(&req.sandbox_id)?;
+            route_auth.authorize_sandbox(&sandbox)?;
+            return self.dispatch_once(sandbox, reference).await;
+        }
         if operation.command.is_empty() {
             return Err(Status::invalid_argument("command is required"));
         }
@@ -276,14 +283,7 @@ impl SandboxManagerService {
         route_auth.authorize_sandbox(&sandbox)?;
         let identity_token = self.route_stream_identity_token(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
-        let stream = client
-            .connect_process_stream_with_cursor(
-                operation.process_id.clone(),
-                proto_duration_to_std(operation.timeout),
-                operation.output_cursor,
-                operation.resume_from_oldest_retained,
-            )
-            .await?;
+        let stream = client.connect_process(operation.clone()).await?;
         // A reconnected foreground stream is the same liveness signal as the
         // original one (and reconnecting starts a fresh presence cap — by
         // design, reconnecting is real activity). This deliberately also
@@ -320,13 +320,11 @@ impl SandboxManagerService {
                 "spaced operation payload is required",
             ));
         };
-        let include_exited = operation.include_exited;
-        let process_id = operation.process_id.clone();
         let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         let processes = client
-            .list_processes(include_exited, process_id.as_deref())
+            .list_processes(operation.clone())
             .await?
             .into_iter()
             .map(process_info_to_spaced)

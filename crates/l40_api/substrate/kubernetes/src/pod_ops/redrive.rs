@@ -1132,7 +1132,10 @@ impl KubernetesSubstrate {
             });
             let auto_lifecycle = self
                 .store
-                .auto_lifecycle_policy_after_claim(sandbox.id)
+                .auto_lifecycle_policy_after_claim(
+                    sandbox.id,
+                    u64::try_from(sandbox.network_policy_generation).unwrap_or(0),
+                )
                 .await?;
             let auto_lifecycle_json =
                 serde_json::to_string(&auto_lifecycle).map_err(|err| SubstrateError::Failed {

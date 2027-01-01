@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::metrics::{DnsAttributionCacheObservationSource, UdpDatagramRoute};
+use crate::metrics::{DnsAttributionCacheObservationSource, UdpDatagramDecision, UdpDatagramRoute};
 use lru::LruCache;
 use pplx_space_net_common::{EgressDecision, NetworkPolicyV1};
 use pplx_space_net_gateway_client::OUTBOUND_MARK;
@@ -30,17 +30,21 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
 use crate::UDP_MAPPING_TIMEOUT_SECS;
+use crate::dns::DnsAllowCache;
 use crate::egress::{
     EgressContext, EgressPhase, EgressProtocol, admit_udp as evaluate_udp_egress, evaluate_egress,
 };
 use crate::known_egress::KnownEgressState;
 use crate::orig_dst;
-use crate::reserved_dns::{ReservedDnsCore, ReservedResolver, ResolveOutcome, ResolverSlots};
+use crate::reserved_dns::{
+    PLAIN_DNS_UPSTREAM_GUARDRAIL, ReservedDnsCore, ReservedResolver, ResolveOutcome, ResolverSlots,
+};
 use crate::resource_budget::{
     MAX_ACTIVE_RESERVED_DNS_DATAGRAMS_PER_RESOLVER, MAX_ACTIVE_UDP_SESSIONS,
 };
 use crate::state::{GatewayNetworkState, PolicyNotReady, TrafficPolicy};
 use crate::stats::ProxyStats;
+use crate::upstream_proxy::UpstreamProxy;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct FlowKey {
@@ -58,6 +62,20 @@ fn evaluate_reserved_dns_egress(
         false,
         policy,
     )
+}
+
+/// Generic UDP admission, except that direct traffic to a configured
+/// plain-DNS upstream on its DNS port is always denied.
+fn evaluate_generic_udp_egress(
+    reserved_dns: &ReservedDnsCore,
+    dns_allow_cache: &DnsAllowCache,
+    destination: SocketAddr,
+    policy: &NetworkPolicyV1,
+) -> EgressDecision {
+    if reserved_dns.is_plain_dns_upstream(destination) {
+        return EgressDecision::platform_guardrail(PLAIN_DNS_UPSTREAM_GUARDRAIL);
+    }
+    evaluate_udp_egress(dns_allow_cache, destination, policy)
 }
 
 fn udp_datagram_route(destination: SocketAddr, is_reserved_dns: bool) -> UdpDatagramRoute {
@@ -361,6 +379,8 @@ pub struct UdpProxyConfig {
     pub network_state: GatewayNetworkState,
     pub known_egress_state: KnownEgressState,
     pub reserved_dns: ReservedDnsCore,
+    /// When set, public non-DNS UDP is refused because it cannot use the proxy.
+    pub upstream_proxy: Option<UpstreamProxy>,
     pub shutdown_token: CancellationToken,
 }
 
@@ -384,6 +404,7 @@ struct UdpProxy {
     network_state: GatewayNetworkState,
     known_egress_state: KnownEgressState,
     reserved_dns: ReservedDnsCore,
+    upstream_proxy: Option<UpstreamProxy>,
     shutdown_token: CancellationToken,
     reserved_dns_tasks: TaskTracker,
     reserved_dns_task_slots: ResolverSlots,
@@ -410,6 +431,7 @@ impl UdpProxy {
             network_state,
             known_egress_state,
             reserved_dns,
+            upstream_proxy,
             shutdown_token,
         } = config;
         let (session_event_tx, session_event_rx) =
@@ -429,6 +451,7 @@ impl UdpProxy {
             network_state,
             known_egress_state,
             reserved_dns,
+            upstream_proxy,
             shutdown_token,
             reserved_dns_tasks,
             reserved_dns_task_slots: ResolverSlots::new(
@@ -664,13 +687,35 @@ impl UdpProxy {
         let decision = if reserved.is_some() {
             evaluate_reserved_dns_egress(flow.orig_dst, policy.as_ref())
         } else {
-            evaluate_udp_egress(
+            evaluate_generic_udp_egress(
+                &self.reserved_dns,
                 self.network_state.dns_allow_cache(),
                 flow.orig_dst,
                 policy.as_ref(),
             )
         };
-        crate::metrics::udp_datagram(route, decision.is_allowed());
+        let refused_by_upstream_proxy = decision.is_allowed()
+            && reserved.is_none()
+            && UpstreamProxy::refuses_udp(self.upstream_proxy, flow.orig_dst);
+        crate::metrics::udp_datagram(
+            route,
+            if refused_by_upstream_proxy {
+                UdpDatagramDecision::UpstreamProxyRefused
+            } else if decision.is_allowed() {
+                UdpDatagramDecision::Allow
+            } else {
+                UdpDatagramDecision::Deny
+            },
+        );
+        if refused_by_upstream_proxy {
+            debug!(
+                sandbox_id = self.sandbox_id,
+                guest = %flow.guest_src,
+                orig_dst = %flow.orig_dst,
+                "refused UDP egress that cannot use the upstream proxy"
+            );
+            return;
+        }
         if !decision.is_allowed() {
             self.known_egress_state.report_dns_failure(
                 self.sandbox_id,

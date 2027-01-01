@@ -339,14 +339,17 @@ impl K8sStore {
     pub(crate) async fn auto_lifecycle_policy_after_claim(
         &self,
         sandbox_id: SandboxId,
+        source_generation: u64,
     ) -> Result<pplx_space_auto_lifecycle::AutoLifecyclePolicy, SubstrateError> {
-        pplx_space_sandbox_store::auto_lifecycle_policy(&self.pool, sandbox_id)
-            .await
-            .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
-            .db_context("failed to reload claimed sandbox auto lifecycle policy")?
-            .ok_or_else(|| SubstrateError::NotFound {
-                message: format!("sandbox not found: {sandbox_id}"),
-            })
+        let (policy, required) =
+            pplx_space_substrate::activation_snapshot(&self.pool, sandbox_id).await?;
+        // Check the input revision, not the inherited pod's zero seed.
+        if required.is_some_and(|generation| generation != source_generation) {
+            return Err(SubstrateError::Unavailable {
+                message: "pod network projection superseded".into(),
+            });
+        }
+        Ok(policy)
     }
 
     pub(crate) async fn prior_state_exists(

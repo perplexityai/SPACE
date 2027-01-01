@@ -2,6 +2,47 @@ use super::*;
 use crate::db::test_fixtures::state_write_fixtures::{admit_stop, complete_stop};
 
 #[test]
+fn recovery_deadline_only_resolves_an_unobserved_start() {
+    use pplx_space_node_api_client::proto::{
+        process_dispatch_status::Outcome, report_process_dispatch_request::Evidence,
+    };
+    use std::time::{Duration, UNIX_EPOCH};
+    let at = |s| UNIX_EPOCH + Duration::from_secs(s);
+    let running = spaced_ops::ProcessInfo {
+        pid: 1,
+        ..Default::default()
+    };
+    let exited = spaced_ops::ProcessInfo {
+        exit: Some(Default::default()),
+        ..running.clone()
+    };
+    for (record, prior, time, expected) in [
+        (None, Outcome::Unspecified, 29, None),
+        (None, Outcome::Unspecified, 30, Some(Evidence::Unknown)),
+        (
+            Some(&running),
+            Outcome::Unspecified,
+            30,
+            Some(Evidence::Started),
+        ),
+        (Some(&running), Outcome::Started, 61, None),
+        (None, Outcome::Started, 61, None),
+        (Some(&exited), Outcome::Started, 62, Some(Evidence::Exited)),
+        (
+            Some(&exited),
+            Outcome::Unspecified,
+            3,
+            Some(Evidence::Exited),
+        ),
+    ] {
+        assert_eq!(
+            dispatch::observed_outcome(record, prior, at(time), at(30)),
+            expected
+        );
+    }
+}
+
+#[test]
 fn snapshot_inventory_does_not_return_partial_success_for_oversized_sidecars() {
     use pplx_space_rpc_contracts::inventory::MAX_ENCODED_BYTES;
     let root = tempfile::tempdir().unwrap();

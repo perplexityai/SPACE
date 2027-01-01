@@ -926,6 +926,7 @@ fn pooled_create_input<'a>(
         template_network_policy,
         template_network_policy_generation: 1,
         network_policy_override: req.network_policy.as_ref(),
+        sources: None,
         egress_profiles: Default::default(),
         boot_mode: CreateBootMode::Pool,
         federated_owner: None,
@@ -3727,7 +3728,7 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
             &req,
             SandboxApiMetricIdentity::native("fork"),
             RestoreForkDiskAsNewContext {
-                added_egress_profiles: &Default::default(),
+                added_egress_profiles: Some(&Default::default()),
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
                 federated: FederatedSandboxCreateContext::new(
@@ -3824,7 +3825,7 @@ async fn postgres_federated_fork_restore_composes_only_added_profiles() -> TestR
             &req,
             SandboxApiMetricIdentity::native("fork"),
             RestoreForkDiskAsNewContext {
-                added_egress_profiles: &added,
+                added_egress_profiles: Some(&added),
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
                 federated: FederatedSandboxCreateContext::new(
@@ -3918,7 +3919,7 @@ async fn postgres_federated_fork_restore_replacement_policy_composes_all_profile
             &req,
             SandboxApiMetricIdentity::native("fork"),
             RestoreForkDiskAsNewContext {
-                added_egress_profiles: &selection,
+                added_egress_profiles: None,
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
                 federated: FederatedSandboxCreateContext::new(
@@ -3951,6 +3952,11 @@ async fn postgres_federated_fork_restore_replacement_policy_composes_all_profile
 
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_pooled_sandbox_network_policy_override_enqueues_reconcile() -> TestResult {
+    check_pooled_override(false).await?;
+    check_pooled_override(true).await
+}
+
+async fn check_pooled_override(shared: bool) -> TestResult {
     let db = pg_test_db().await?;
     let actor = insert_actor(&db.pool).await?;
     let sandbox_id = SandboxId::new();
@@ -3958,12 +3964,27 @@ async fn postgres_pooled_sandbox_network_policy_override_enqueues_reconcile() ->
     insert_ready_worker_node(&db.pool, node_id).await?;
 
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
-    let req = pooled_create_request("pooled-sandbox-policy", Some(NetworkPolicyV1::default()));
+    let tenant: NetworkPolicyV1 = serde_json::from_str(
+        r#"{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"tenant.example.test"}]}}"#,
+    )?;
+    let original = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{"relay":{"allow":[{"domain":"old.example.test"}]},"other":{"allow":[{"domain":"other.example.test"}]}}"#,
+    )?;
+    let selection = original.select(Some("+relay +other"), true)?;
+    let sources = crate::egress_profiles::sources(Some(&tenant), Some(1), &original)?;
+    let req = pooled_create_request(
+        "pooled-sandbox-policy",
+        if shared {
+            crate::egress_profiles::compose_override(&original, Some(tenant), None)?
+        } else {
+            Some(NetworkPolicyV1::default())
+        },
+    );
     let template_network_policy = NetworkPolicyV1::deny_all();
     let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
     let create_owner = SandboxCreateOwner::local(&actor);
     let pool_db = Db::from(db.pool.clone());
-    let input = pooled_create_input(
+    let mut input = pooled_create_input(
         &pool_db,
         &req,
         &requested_template,
@@ -3971,6 +3992,10 @@ async fn postgres_pooled_sandbox_network_policy_override_enqueues_reconcile() ->
         &template_network_policy,
         &create_owner,
     );
+    if shared {
+        input.egress_profiles = selection;
+        input.sources = Some(&sources);
+    }
     let claim = pooled_claim(sandbox_id, node_id);
     let mut tx = pool_db.begin().await?;
 
@@ -4005,6 +4030,63 @@ async fn postgres_pooled_sandbox_network_policy_override_enqueues_reconcile() ->
         trigger.reasons,
         [ReconcileReason::SandboxNetworkPolicyUpdated.as_str()]
     );
+    if !shared {
+        return Ok(());
+    }
+    for (generation, config, relay, other) in [
+        (
+            2,
+            r#"{"relay":{"allow":[{"domain":"new.example.test","ports":"443"}]},"other":{"allow":[{"domain":"other.example.test"}]}}"#,
+            true,
+            true,
+        ),
+        (
+            3,
+            r#"{"relay":{"allow":[{"domain":"new.example.test","ports":"443"}]}}"#,
+            true,
+            false,
+        ),
+        (
+            4,
+            r#"{"relay":{"allow":[{"domain":"new.example.test","ports":"443"}]},"other":{"allow":[{"domain":"other.example.test"}]}}"#,
+            true,
+            true,
+        ),
+        (5, r#"{"relay":{"allow":[]}}"#, false, false),
+        (
+            6,
+            r#"{"relay":{"allow":[]},"other":{"allow":[{"domain":"other.example.test"}]}}"#,
+            false,
+            true,
+        ),
+    ] {
+        let profiles = crate::egress_profiles::EgressProfiles::from_config(config)?;
+        let revisions = profiles.revisions()?;
+        let activation = || {
+            pplx_space_sandbox_store::intent::activation_policy(&pool_db, sandbox_id, &revisions)
+        };
+        assert!(!activation().await?.unwrap().current);
+        let mut controller = direct_sandbox_controller(&db.pool).with_egress_profiles(profiles);
+        controller.live_network_policy = true;
+        for _ in 0..2 {
+            controller
+                .refresh_network_sources(&pool_db, &mut None)
+                .await?;
+            let saved =
+                pplx_space_sandbox_store::direct::sandbox_listing::by_id(&pool_db, sandbox_id)
+                    .await?
+                    .unwrap();
+            assert_eq!(saved.network_policy_generation, generation);
+            let gate = activation().await?.unwrap();
+            assert!(gate.current);
+            assert_eq!(gate.required_generation, Some(generation));
+            let policy = saved.network_policy.unwrap();
+            assert!(policy.allows_domain("tenant.example.test"));
+            assert_eq!(policy.allows_domain("new.example.test"), relay);
+            assert_eq!(policy.allows_domain("other.example.test"), other);
+            assert!(!policy.allows_domain("old.example.test"));
+        }
+    }
     Ok(())
 }
 

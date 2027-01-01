@@ -4,12 +4,11 @@
 //! `Process.Start`, without its retained output, reconnect or retry records.
 
 use pplx_space_guest_process::GuestUserName;
-use pplx_space_pii::Pii;
-use tokio::process::{Child, Command};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tonic::Status;
 
 use crate::identity::GuestAccount;
-use crate::process::{DEFAULT_LOGIN_PATH, SpawnProgress, reset_workload_oom_score, spawn_child};
+use crate::process::{OwnedChild, SpawnProgress, spawn_owned};
 use crate::{ExecutionService, WorkerExecutable};
 
 /// What an attached process runs as the requested account.
@@ -32,8 +31,16 @@ pub enum AttachedProgram<'a> {
 #[derive(Debug)]
 pub struct AttachedCommand {
     command: Command,
-    /// Keeps the selected inode open until the child has executed it.
+    admission: AttachedSpawn,
+}
+
+/// The spawning thread owns these through handoff or cleanup, even if
+/// the SSH channel disappears while the child is still entering exec.
+#[derive(Debug)]
+pub(crate) struct AttachedSpawn {
     _executable: Option<WorkerExecutable>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _operation: tokio_util::task::task_tracker::TaskTrackerToken,
 }
 
 impl AttachedCommand {
@@ -41,8 +48,44 @@ impl AttachedCommand {
         &mut self.command
     }
 
-    pub fn spawn(mut self) -> std::io::Result<Child> {
-        spawn_child(&mut self.command)
+    /// Spawn the command on a thread of its own, so a slow `exec` holds no
+    /// runtime thread. A child the runtime cannot take over is killed and
+    /// reaped, and the spawn fails.
+    pub async fn spawn(self) -> std::io::Result<AttachedChild> {
+        let (child, (stdin, stdout, stderr)) = spawn_owned(self.command, self.admission).await?;
+        Ok(AttachedChild {
+            child,
+            stdin,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+/// A spawned attached process. The caller owns its stdio and its
+/// termination, and reaps it with [`Self::wait`].
+pub struct AttachedChild {
+    child: OwnedChild,
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+}
+
+impl AttachedChild {
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Kill the process and its process group. Does nothing once the process
+    /// is reaped.
+    pub fn kill(&mut self) {
+        self.child.kill();
+    }
+
+    /// Wait for the process to exit, and reap it.
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        drop(self.stdin.take());
+        self.child.wait().await
     }
 }
 
@@ -67,8 +110,11 @@ impl ExecutionService {
         env: &[(String, String)],
     ) -> Result<AttachedCommand, Status> {
         crate::execution::require_running(&self.inner.shutdown)?;
+        let operation = self.inner.lifecycle.admit()?;
         #[cfg(target_os = "linux")]
-        if let Some(rules) = self.active_rules()? {
+        let rules = self.active_rules()?;
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = &rules {
             rules.require_user(&user)?;
         }
         let account = tokio::task::spawn_blocking(move || GuestAccount::resolve(user))
@@ -103,47 +149,30 @@ impl ExecutionService {
                 Some(executable.clone()),
             ),
         };
-        command.env_clear();
-        command.env("PATH", DEFAULT_LOGIN_PATH);
-        command.env("HOME", account.home());
-        command.env("USER", account.name().as_str());
-        command.env("LOGNAME", account.name().as_str());
-        command.env("SHELL", shell);
+        account.login_environment(&mut command, shell);
         if let AttachedProgram::Worker { mode_env, .. } = program {
             command.env(mode_env, "1");
         } else {
-            let process_env = self.inner.process_env.read().await.clone();
-            command.envs(
-                process_env
-                    .as_map()
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), Pii::new(value).expose_pii().expose())),
-            );
+            self.inherit_process_env(&mut command).await;
         }
         command.envs(env.iter().map(|(key, value)| (key, value)));
-
-        // Placement and the OOM score need root, so both come before the
-        // credential drop. Hooks run in registration order.
-        if let Some(cgroups) = self.inner.guest_cgroups.as_ref() {
-            cgroups.place_spawned_workload(&mut command);
-        }
-        reset_workload_oom_score(&mut command);
         let home = account.home();
         let working_dir = if home.is_dir() {
-            home.to_path_buf()
+            home
         } else {
-            std::path::PathBuf::from("/")
+            std::path::Path::new("/")
         };
         let progress = SpawnProgress::new()
             .map_err(|error| Status::internal(format!("preparing process start: {error}")))?;
-        account.configure_child_credentials(
+        self.prepare_workload(
             &mut command,
-            self.inner.identity_policy,
-            &working_dir,
+            &account,
+            working_dir,
             &progress,
+            self.inner.guest_cgroups.as_deref(),
         )?;
         #[cfg(target_os = "linux")]
-        if let Some(rules) = self.active_rules()? {
+        if let Some(rules) = rules {
             // Attached helpers (including SFTP) have a separate entry point,
             // not the confined filesystem worker protocol.
             if executable.is_some() {
@@ -155,7 +184,17 @@ impl ExecutionService {
         }
         Ok(AttachedCommand {
             command,
-            _executable: executable,
+            admission: AttachedSpawn {
+                _executable: executable,
+                _operation: operation,
+                _permit: self
+                    .inner
+                    .start_admission
+                    .detached_starts
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Status::resource_exhausted("attached spawn limit"))?,
+            },
         })
     }
 }

@@ -115,6 +115,7 @@ space_rust_library(
         "src/service/grpc_pool_wait_clone.rs",
         "src/service/grpc_spaced_files.rs",
         "src/service/grpc_spaced_process_snapshots.rs",
+        "src/service/grpc_spaced_process_snapshots/dispatch.rs",
         "src/service/grpc_spaced_process_snapshots/named_delete.rs",
         "src/service/grpc_spaced_process_snapshots/rollback_state.rs",
         "src/service/grpc_state_snapshot.rs",
@@ -130,6 +131,7 @@ space_rust_library(
         "src/service/network_policy.rs",
         "src/service/network_runtime.rs",
         "src/service/network_runtime/known_egress.rs",
+        "src/service/network_runtime/reserved_dns_upstream.rs",
         "src/service/peer_allow_lists.rs",
         "src/service/reconcile.rs",
         "src/service/recovery.rs",
@@ -564,6 +566,7 @@ space_rust_test(
         "src/service/grpc_spaced_files.rs",
         "src/service/grpc_spaced_files/tests.rs",
         "src/service/grpc_spaced_process_snapshots.rs",
+        "src/service/grpc_spaced_process_snapshots/dispatch.rs",
         "src/service/grpc_spaced_process_snapshots/internal_snapshot_name_tests.rs",
         "src/service/grpc_spaced_process_snapshots/named_delete.rs",
         "src/service/grpc_spaced_process_snapshots/rollback_state.rs",
@@ -593,6 +596,8 @@ space_rust_test(
         "src/service/network_runtime.rs",
         "src/service/network_runtime/known_egress.rs",
         "src/service/network_runtime/known_egress/tests.rs",
+        "src/service/network_runtime/reserved_dns_upstream.rs",
+        "src/service/network_runtime/reserved_dns_upstream/tests.rs",
         "src/service/network_runtime/tests.rs",
         "src/service/peer_allow_lists.rs",
         "src/service/reconcile.rs",
@@ -814,10 +819,10 @@ space_rust_test(
     rustc_env = {
         "INSTA_WORKSPACE_ROOT": ".",
     },
-    tags = [
-        "exclusive",
-        "no-remote-exec",
-    ],
+    # Tests share process-wide state, so each shard runs its tests one at a
+    # time. Shards are separate processes and can overlap other tests.
+    shard_count = 4,
+    tags = ["no-remote-exec"],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",
@@ -962,5 +967,5 @@ space_privileged_rbe_test_wrapper(
         "CARGO_MANIFEST_DIR": "crates/l40_api/sbx/mgr/server",
     },
     tags = ["privileged-rbe"],
-    test_target = ":unit_test",
+    test_target = ":_unit_test_raw",
 )

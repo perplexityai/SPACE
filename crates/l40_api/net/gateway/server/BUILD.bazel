@@ -55,6 +55,7 @@ space_rust_library(
         "src/tls_interception/admission.rs",
         "src/tls_sni.rs",
         "src/udp_proxy.rs",
+        "src/upstream_proxy.rs",
     ],
     aliases = {
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
@@ -228,6 +229,7 @@ space_rust_test(
         "src/tcp_proxy/tls_http/tests.rs",
         "src/tcp_proxy/tls_http/upgrade.rs",
         "src/tcp_proxy/transport.rs",
+        "src/tcp_proxy/transport/tests.rs",
         "src/tcp_proxy/upstream.rs",
         "src/tcp_proxy/upstream/tests.rs",
         "src/tls_interception.rs",
@@ -238,6 +240,8 @@ space_rust_test(
         "src/tls_sni/tests.rs",
         "src/udp_proxy.rs",
         "src/udp_proxy/tests.rs",
+        "src/upstream_proxy.rs",
+        "src/upstream_proxy/tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",

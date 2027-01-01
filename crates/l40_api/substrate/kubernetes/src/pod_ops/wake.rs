@@ -70,6 +70,7 @@ pub(crate) struct ActivationWakeFailure {
 
 #[derive(Clone, Copy, Debug)]
 struct SelectedWakeSettings {
+    required_generation: Option<u64>,
     policy: WakeWaitPolicy,
     require_split_receipt_capability: bool,
     phase_deadline: Instant,
@@ -360,15 +361,14 @@ impl KubernetesSubstrate {
                 require_split_receipt_capability,
                 publish_legacy_route_after_ack,
             } => {
-                let activation_policy = self
-                    .store
-                    .auto_lifecycle_policy_after_claim(sandbox_id)
-                    .await
-                    .map_err(|error| ActivationWakeFailure {
-                        error,
-                        dispatch: WakeDispatchStatus::NotDispatched,
-                        restore_taken_over: false,
-                    })?;
+                let (activation_policy, required_generation) =
+                    pplx_space_substrate::activation_snapshot(self.store.pool(), sandbox_id)
+                        .await
+                        .map_err(|error| ActivationWakeFailure {
+                            error,
+                            dispatch: WakeDispatchStatus::NotDispatched,
+                            restore_taken_over: false,
+                        })?;
                 let request = build_request(&route_identity, activation_policy.into());
                 let outcome = self
                     .wake_selected_execution(
@@ -376,6 +376,7 @@ impl KubernetesSubstrate {
                         request,
                         &route_identity,
                         SelectedWakeSettings {
+                            required_generation,
                             policy,
                             require_split_receipt_capability,
                             phase_deadline,
@@ -432,6 +433,7 @@ impl KubernetesSubstrate {
         D: FnOnce(),
     {
         let SelectedWakeSettings {
+            required_generation,
             policy,
             require_split_receipt_capability,
             phase_deadline,
@@ -544,6 +546,23 @@ impl KubernetesSubstrate {
                         };
                     }
                     if let Some((_, client)) = connection.as_mut() {
+                        if let Some(required) = required_generation {
+                            let observer = Self::pod_worker_client(
+                                pod_ip,
+                                self.k8s.sandbox_proxy_port,
+                                START_WAIT_CONNECT_TIMEOUT,
+                            )
+                            .await
+                            .ok_or_else(|| {
+                                SubstrateError::Unavailable {
+                                    message: "worker network projection unavailable".into(),
+                                }
+                            })?;
+                            pplx_space_substrate::verify_projection(
+                                sandbox_id, &observer, required, None,
+                            )
+                            .await?;
+                        }
                         // The last point before this owner's Wake: a re-drive
                         // that took the restore over from an owner it judged
                         // dead has changed the token, and this Wake must not

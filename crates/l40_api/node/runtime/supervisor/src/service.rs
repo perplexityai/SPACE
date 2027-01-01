@@ -143,6 +143,7 @@ type RuntimeLocks = Arc<DashMap<SandboxId, Weak<tokio::sync::RwLock<()>>>>;
 
 #[derive(Clone)]
 pub struct RuntimeSupervisorService {
+    cutoffs: Arc<DashMap<SandboxId, cutoff::Guard>>,
     execution_store: crate::execution_store::ExecutionStore,
     fork_children: Arc<Mutex<HashSet<u32>>>,
     launch_locks: LaunchLocks,
@@ -167,6 +168,7 @@ impl Default for RuntimeSupervisorService {
 impl RuntimeSupervisorService {
     pub fn new(shutdown: CancellationToken) -> Self {
         Self {
+            cutoffs: Arc::default(),
             execution_store: crate::execution_store::ExecutionStore::default(),
             fork_children: Arc::default(),
             launch_locks: Arc::default(),
@@ -420,12 +422,58 @@ fn required_update_cgroup_limits(
         .ok_or_else(|| Status::invalid_argument("cgroup_limits is required"))
 }
 
+mod cutoff;
 mod execution;
 #[cfg(test)]
 mod tests;
 
 #[tonic::async_trait]
 impl RuntimeSupervisor for RuntimeSupervisorService {
+    async fn arm_execution_cutoff(
+        &self,
+        request: Request<pplx_space_node_runtime_core::proto::ArmExecutionCutoffRequest>,
+    ) -> Result<Response<pplx_space_node_runtime_core::proto::ExecutionCutoffStatus>, Status> {
+        self.authorize_peer(&request, "ArmExecutionCutoff")?;
+        if !self.execution_store.dispatch {
+            return Err(Status::failed_precondition("dispatch recovery disabled"));
+        }
+        let caller = execution::pin_caller(&request)?;
+        let service = self.clone();
+        self.run_owned_operation(async move {
+            service
+                .arm_cutoff(request.into_inner(), caller)
+                .await
+                .map(Response::new)
+        })
+        .await
+    }
+
+    async fn report_execution_withdrawal(
+        &self,
+        request: Request<pplx_space_node_runtime_core::proto::ReportExecutionWithdrawalRequest>,
+    ) -> Result<Response<pplx_space_node_runtime_core::proto::ExecutionCutoffStatus>, Status> {
+        self.authorize_peer(&request, "ReportExecutionWithdrawal")?;
+        let caller = execution::pin_caller(&request)?;
+        let service = self.clone();
+        self.run_owned_operation(async move {
+            service
+                .report_withdrawal(request.into_inner(), caller)
+                .await
+                .map(Response::new)
+        })
+        .await
+    }
+
+    async fn inspect_execution_cutoff(
+        &self,
+        request: Request<pplx_space_node_runtime_core::proto::ExecutionCutoffTarget>,
+    ) -> Result<Response<pplx_space_node_runtime_core::proto::ExecutionCutoffStatus>, Status> {
+        self.authorize_peer(&request, "InspectExecutionCutoff")?;
+        self.inspect_cutoff(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
     async fn bind_execution(
         &self,
         request: Request<pplx_space_node_runtime_core::proto::BindExecutionRequest>,
@@ -719,6 +767,7 @@ impl RuntimeSupervisorService {
         let execution = self
             .check_parsed_execution(sandbox_id, req.execution_id, None, false)
             .await?;
+        self.require_unfenced(sandbox_id, execution)?;
         let result = async {
             let sandbox_id = launch_key.0;
             if let Some(limits) = req.cgroup_limits.as_ref() {
@@ -859,8 +908,10 @@ impl RuntimeSupervisorService {
         let runtime_lock = self.runtime_lock(sandbox_id);
         let runtime_guard = Arc::new(await_runtime_lock(runtime_lock.read_owned()).await?);
         execution::check_caller(caller.as_ref())?;
-        self.check_execution(sandbox_id, &req.execution_id, None, false)
+        let execution = self
+            .check_execution(sandbox_id, &req.execution_id, None, false)
             .await?;
+        self.require_unfenced(sandbox_id, execution)?;
         let result = async {
             let sandbox_id = launch_key.0;
             // A live sidecar is returned as it is, unless it is the gateway

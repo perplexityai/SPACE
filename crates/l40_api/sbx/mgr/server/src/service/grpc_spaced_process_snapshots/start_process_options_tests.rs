@@ -21,7 +21,10 @@ fn populated_request() -> spaced_ops::StartRequest {
         }),
         clean_env: true,
         confinement: Some(spaced_ops::LaunchConfinement {
+            dispatch: None,
             expected: Some(spaced_ops::ConfinementAck {
+                profile_digest: Vec::new(),
+                qualified_launches: Default::default(),
                 generation: 7,
                 service_generation: "guest".into(),
                 level: spaced_ops::ConfinementLevel::Landlock as i32,

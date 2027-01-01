@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -107,6 +108,7 @@ async fn failed_plaintext_connect() -> FailedPlaintextConnect {
         reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
+        dialer: transport::Dialer::default(),
         shutdown_token: CancellationToken::new(),
         refusal_warnings: Arc::default(),
         peek_budget: sniff::PeekBudget::DEFAULT,
@@ -197,6 +199,7 @@ async fn dns_attributed_pypi_proxy() -> (TcpProxy, Arc<NetworkPolicyV1>) {
         reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
+        dialer: transport::Dialer::default(),
         shutdown_token: CancellationToken::new(),
         refusal_warnings: Arc::default(),
         peek_budget: sniff::PeekBudget::DEFAULT,
@@ -360,6 +363,47 @@ async fn a_flow_refused_before_its_client_hello_arrives_is_reset_not_ended() {
         read.map_err(|error| error.kind()),
         Err(io::ErrorKind::ConnectionReset),
         "a refusal must reset, not end, the guest connection"
+    );
+}
+
+// A guest whose policy admits a configured plain-DNS upstream must not reach
+// its DNS port directly: that would skip the domain policy and the query rate.
+#[tokio::test]
+async fn guest_tcp_to_a_plain_dns_upstream_dns_port_is_denied() {
+    let upstream: IpAddr = "192.0.2.53".parse().unwrap();
+    let (mut proxy, _) = dns_attributed_pypi_proxy().await;
+    proxy.network_state = ready_policy(v1_allow_all()).await.0;
+    proxy.reserved_dns =
+        crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query)
+            .with_plain_dns_upstreams(&[upstream]);
+    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (guest, accepted) = tokio::join!(
+        TcpStream::connect(guest_listener.local_addr().unwrap()),
+        guest_listener.accept(),
+    );
+    let _guest = guest.unwrap();
+    let (gateway_guest, _) = accepted.unwrap();
+
+    let (_, outcome) = tokio::time::timeout(
+        Duration::from_secs(5),
+        proxy.handle(
+            gateway_guest,
+            SocketAddr::new(upstream, 53),
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the denial must not wait for the guest");
+    assert!(
+        matches!(
+            outcome,
+            FlowOutcome::Rejected(Rejection::Admission(TcpAdmissionDenial::DnsAttribution(
+                DenyReason::PlatformGuardrail {
+                    guardrail_id: crate::reserved_dns::PLAIN_DNS_UPSTREAM_GUARDRAIL
+                }
+            )))
+        ),
+        "direct TCP to the upstream's DNS port must be denied"
     );
 }
 
@@ -531,6 +575,7 @@ async fn tcp_admission_returns_the_authorized_route_or_deny() {
         reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
+        dialer: transport::Dialer::default(),
         shutdown_token: CancellationToken::new(),
         refusal_warnings: Arc::default(),
         peek_budget: sniff::PeekBudget::DEFAULT,
@@ -686,6 +731,7 @@ async fn tcp_handoff_allows_current_and_rejects_replaced_policy() {
         reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
+        dialer: transport::Dialer::default(),
         shutdown_token: CancellationToken::new(),
         refusal_warnings: Arc::default(),
         peek_budget: sniff::PeekBudget::DEFAULT,
@@ -737,6 +783,7 @@ async fn record_emits_one_connection_metric_and_reports_every_failure_outcome() 
         reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::new(vec![host.clone()]),
         debug_state: GatewayDebugState::default(),
+        dialer: transport::Dialer::default(),
         shutdown_token: CancellationToken::new(),
         refusal_warnings: Arc::default(),
         peek_budget: sniff::PeekBudget::DEFAULT,
@@ -925,6 +972,7 @@ async fn devbox_full_proxy_run_extracts_sni_from_real_client() {
         reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: crate::known_egress::KnownEgressState::default(),
         debug_state: debug_state.clone(),
+        upstream_proxy: None,
         shutdown_token: shutdown.clone(),
     }));
 
@@ -1008,6 +1056,77 @@ async fn devbox_full_proxy_run_extracts_sni_from_real_client() {
 
     shutdown.cancel();
     let _ = proxy.await;
+}
+
+/// The configured proxy must reach the dialer that `run` builds. The
+/// admitted destination goes to the proxy as `CONNECT <ip>:<port>` and the
+/// guest's bytes go through the tunnel. Needs `SO_MARK` for the dial.
+#[tokio::test]
+async fn an_admitted_flow_to_a_global_address_goes_through_the_upstream_proxy() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let upstream_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(proxy_address) = upstream_proxy.local_addr().unwrap() else {
+        panic!("the test proxy listens on IPv4");
+    };
+    let (network_state, _) = ready_policy(v1_allow_all()).await;
+    let (proxy, _listener) = TcpProxy::new(TcpProxyConfig {
+        sandbox_id: "test",
+        listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        stats: Arc::new(ProxyStats::new()),
+        network_state,
+        tls_interception: Default::default(),
+        reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
+        known_egress_state: crate::known_egress::KnownEgressState::default(),
+        debug_state: GatewayDebugState::default(),
+        upstream_proxy: Some(crate::upstream_proxy::UpstreamProxy::for_test(
+            proxy_address,
+        )),
+        shutdown_token: CancellationToken::new(),
+    });
+    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (guest, accepted) = tokio::join!(
+        TcpStream::connect(guest_listener.local_addr().unwrap()),
+        guest_listener.accept(),
+    );
+    let (mut guest, (gateway_guest, _)) = (guest.unwrap(), accepted.unwrap());
+    let hello = crate::tls_sni::test_fixtures::client_hello(Some("allowed.example"));
+    guest.write_all(&hello).await.unwrap();
+    let destination: SocketAddr = "93.184.216.34:443".parse().unwrap();
+    let flow = tokio::spawn(async move {
+        proxy
+            .handle(gateway_guest, destination, &CancellationToken::new())
+            .await
+            .1
+    });
+
+    let (mut tunnel, _) = tokio::time::timeout(Duration::from_secs(5), upstream_proxy.accept())
+        .await
+        .expect("the gateway must dial the upstream proxy")
+        .unwrap();
+    let expected = b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n";
+    let mut request = vec![0; expected.len()];
+    tunnel.read_exact(&mut request).await.unwrap();
+    assert_eq!(request, expected);
+    tunnel
+        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .await
+        .unwrap();
+    let mut relayed = vec![0; hello.len()];
+    tunnel.read_exact(&mut relayed).await.unwrap();
+    assert_eq!(relayed, hello);
+    tunnel.write_all(b"origin").await.unwrap();
+    let mut reply = [0; 6];
+    guest.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"origin");
+
+    drop(tunnel);
+    drop(guest);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), flow)
+        .await
+        .expect("the relay must end when both sides close")
+        .unwrap();
+    assert_eq!(outcome.metric_tags(), ("relayed", "tunnelled"));
 }
 
 /// A flooding cause must not spend another cause's first warning, and the

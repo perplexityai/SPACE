@@ -110,7 +110,10 @@ spec:
     # so guest traffic leaves as this pod. Guest DNS takes this route too: the
     # gateway answers the guest's reserved resolvers over DNS-over-TLS to the
     # public resolvers (crates/l40_api/net/gateway/reserved/dns/src/lib.rs),
-    # and a public resolver the guest names itself is ordinary egress. There
+    # and a public resolver the guest names itself is ordinary egress. With
+    # space-sandbox-manager-local's `reservedDns.upstreams` set, the gateway
+    # asks those resolvers on port 53 instead; a private one falls in
+    # `internetExcept`, so it needs its own egress rule. There
     # is no IPv6 rule, so the default-deny refuses IPv6 egress.
     - to:
         - ipBlock:

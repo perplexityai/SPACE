@@ -332,6 +332,16 @@ impl NodeManagerService {
             .sandbox_id
             .parse::<SandboxId>()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let state = self.current_vm_state(sandbox_id).await?;
+        Ok(Response::new(GetVmStateResponse {
+            state: state.into(),
+        }))
+    }
+
+    pub(super) async fn current_vm_state(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<crate::proto::VmState, Status> {
         let state = tokio::time::timeout(FIRECRACKER_VM_STATE_TIMEOUT, async {
             let execution = self.recorded_execution(sandbox_id.to_string()).await?;
             // Only absent historical metadata selects Firecracker. Present but
@@ -356,9 +366,40 @@ impl NodeManagerService {
             VmState::Paused => crate::proto::VmState::Paused,
             VmState::Shutdown => crate::proto::VmState::Shutdown,
         };
-        Ok(Response::new(GetVmStateResponse {
-            state: state.into(),
-        }))
+        Ok(state)
+    }
+
+    async fn require_capture_clear(&self, id: &str, execution: String) -> Result<(), Status> {
+        let target = pplx_space_execution_common::proto::ExecutionCutoffTarget {
+            sandbox_id: id.to_owned(),
+            execution_id: execution,
+            ..Default::default()
+        };
+        let evidence = match self
+            .runtime_supervisor
+            .inspect_execution_cutoff(target.clone())
+            .await
+        {
+            Ok(response) => response.into_inner(),
+            Err(error)
+                if !matches!(
+                    std::env::var("SPACE_POLICY_DISPATCH").as_deref(),
+                    Ok("1" | "drain")
+                ) && matches!(
+                    error.code(),
+                    tonic::Code::Unimplemented | tonic::Code::InvalidArgument
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if evidence.target != Some(target) || evidence.armed {
+            return Err(Status::failed_precondition(
+                "runtime withdrawal is unresolved",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) async fn pause_sandbox(
@@ -406,6 +447,11 @@ impl NodeManagerService {
         self.run_claimed_sandbox_work(claim, async move {
             let _gate = service.lock_sandbox_vm_cgroup_launch(&sandbox_id).await;
             let bound = service.check_execution(&sandbox_id, fence.as_ref(), false)?;
+            if let Some(fence) = bound.as_ref() {
+                service
+                    .require_capture_clear(&sandbox_id, fence.current().to_string())
+                    .await?;
+            }
             let execution = service.recorded_execution(sandbox_id.clone()).await?;
             let runtime = execution.as_ref().map_or(
                 pplx_space_execution_spec::RuntimeKind::Firecracker,
@@ -439,13 +485,14 @@ impl NodeManagerService {
         .await
     }
 
-    fn check_snapshot_execution(
+    async fn check_snapshot_execution(
         &self,
         sandbox_id: SandboxId,
         fence: pplx_space_node_mgr_client::execution_fence::ExecutionFence,
     ) -> Result<(), Status> {
         self.check_parsed_execution(&sandbox_id.to_string(), Some(fence), false)?;
-        Ok(())
+        self.require_capture_clear(&sandbox_id.to_string(), fence.current().to_string())
+            .await
     }
 
     pub(super) async fn capture_runtime_state(
@@ -497,7 +544,7 @@ impl NodeManagerService {
                 service.check_snapshot_execution(
                     request.get_ref().sandbox_id.id(),
                     request.get_ref().execution_fence,
-                )?;
+                ).await?;
                 if service
                     .pool
                     .get(req.sandbox_id.as_str())
@@ -793,10 +840,12 @@ impl NodeManagerService {
             let _vm_guard = service
                 .lock_sandbox_vm_cgroup_launch(request.get_ref().sandbox_id.as_str())
                 .await;
-            service.check_snapshot_execution(
-                request.get_ref().sandbox_id.id(),
-                request.get_ref().execution_fence,
-            )?;
+            service
+                .check_snapshot_execution(
+                    request.get_ref().sandbox_id.id(),
+                    request.get_ref().execution_fence,
+                )
+                .await?;
             service.load_snapshot_inner(request).await
         })
         .await

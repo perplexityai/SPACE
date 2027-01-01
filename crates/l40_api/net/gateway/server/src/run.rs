@@ -32,11 +32,12 @@ use crate::debug::GatewayDebugState;
 use crate::ingress::ServicePortIngressState;
 use crate::known_egress::KnownEgressState;
 use crate::proto::net_gateway_control_server::NetGatewayControlServer;
-use crate::reserved_dns::{BuildReservedDnsCoreError, ReservedDnsCore};
+use crate::reserved_dns::{BuildReservedDnsCoreError, ReservedDnsCore, ReservedDnsUpstream};
 use crate::resource_budget::MAX_CONTROL_CONNECTIONS;
 use crate::state::{GatewayNetworkState, NetworkStateReason, host_control_policy_loader};
 use crate::stats::ProxyStats;
 use crate::tls_interception::TlsInterception;
+use crate::upstream_proxy::UpstreamProxy;
 use crate::{TCP_PROXY_PORT, UDP_PROXY_PORT, tcp_proxy, udp_proxy};
 
 /// The service name the gateway reports to telemetry and names its
@@ -70,11 +71,15 @@ pub struct NetGatewayRunConfig {
     /// Exact domains whose failed DNS or TCP flows are logged; see
     /// [`KnownEgressState`] for which failures are errors.
     pub known_egress_domains: Vec<DomainName>,
+    /// Where the reserved resolvers send the guest questions that policy admits.
+    pub reserved_dns_upstream: ReservedDnsUpstream,
     /// May be partial while execution identity is being enriched.
     pub route_identity: Option<SpaceApiRouteIdentity>,
     /// The W3C `traceparent` of the traced launch that started this gateway,
     /// passed as `TRACEPARENT`; see [`startup_span`].
     pub launch_traceparent: Option<String>,
+    /// Proxy for admitted public TCP egress; `None` dials every origin direct.
+    pub upstream_proxy: Option<UpstreamProxy>,
 }
 
 /// The root of this gateway's startup, when a traced request launched it.
@@ -268,10 +273,21 @@ pub async fn run(
         no_identity = config.initial_policy_state == InitialPolicyState::NoIdentity,
         "starting net gateway"
     );
+    let upstream_proxy = config.upstream_proxy;
+    if let Some(proxy) = upstream_proxy {
+        tracing::info!(
+            sandbox_id = %config.sandbox_id,
+            upstream_proxy = %proxy.address(),
+            "public TCP egress uses the upstream proxy"
+        );
+    }
 
     let stats = Arc::new(ProxyStats::new());
-    let reserved_dns = ReservedDnsCore::new(crate::egress::allows_dns_query)
-        .map_err(RunNetGatewayError::ReservedDns)?;
+    let reserved_dns = ReservedDnsCore::new(
+        crate::egress::allows_dns_query,
+        &config.reserved_dns_upstream,
+    )
+    .map_err(RunNetGatewayError::ReservedDns)?;
     let network_state = if config.initial_policy_state == InitialPolicyState::NoIdentity {
         in_startup(startup.as_ref(), || {
             emit_sandbox_event(
@@ -388,6 +404,7 @@ pub async fn run(
             reserved_dns: tcp_reserved_dns,
             known_egress_state: tcp_known_egress_state,
             debug_state: tcp_debug_state,
+            upstream_proxy,
             shutdown_token: tcp_shutdown_token,
         })
         .await;
@@ -428,6 +445,7 @@ pub async fn run(
             network_state: udp_network_state,
             known_egress_state: udp_known_egress_state,
             reserved_dns: udp_reserved_dns,
+            upstream_proxy,
             shutdown_token: udp_shutdown_token,
         }))
         .await;

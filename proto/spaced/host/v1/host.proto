@@ -48,6 +48,7 @@ service Ssh {
 
 service Process {
   rpc Start(space.spaced.operations.v1.StartRequest) returns (stream space.spaced.operations.v1.ProcessEvent);
+  rpc CloseDispatch(space.spaced.operations.v1.ProcessDispatch) returns (space.spaced.operations.v1.DispatchClosure);
   rpc ConnectProcess(space.spaced.operations.v1.ConnectProcessRequest) returns (stream space.spaced.operations.v1.ProcessEvent);
   rpc ListProcesses(space.spaced.operations.v1.ListProcessesRequest) returns (stream space.spaced.operations.v1.ProcessInfo);
   rpc SendSignal(space.spaced.operations.v1.SendSignalRequest) returns (space.spaced.operations.v1.SendSignalResponse);
@@ -151,6 +152,8 @@ message GuestAccessConfig {
 message GuestConfig {
   GuestAccessConfig access = 1;
   space.spaced.operations.v1.ConfinementProfile confinement = 2;
+  // Optional ceiling, never installed as ordinary workload authority.
+  space.spaced.operations.v1.ConfinementProfile maximum_confinement = 4;
 }
 
 message ConfigureGuestRequest {

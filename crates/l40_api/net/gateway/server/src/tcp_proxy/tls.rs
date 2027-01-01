@@ -109,6 +109,10 @@ impl TlsTransportError {
             Self::Upstream(error) => TlsFailure::origin(error),
             Self::Connect(transport::Error::Timeout) => TlsFailure::new("timeout"),
             Self::Connect(transport::Error::Io(_)) => TlsFailure::new("io"),
+            Self::Connect(transport::Error::ProxyAddress) => {
+                TlsFailure::new("upstream_proxy_address")
+            }
+            Self::Connect(transport::Error::Proxy(error)) => TlsFailure::new(error.reason()),
         }
     }
 }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::metrics::TcpConnectionFault;
 use pplx_space_connection_admission::AcceptErrors;
-use pplx_space_net_common::DomainName;
+use pplx_space_net_common::{DenyReason, DomainName};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -24,12 +24,13 @@ use tracing::{debug, info, warn};
 use crate::debug::GatewayDebugState;
 use crate::egress::{EgressPhase, EgressProtocol};
 use crate::known_egress::KnownEgressState;
-use crate::reserved_dns::ReservedDnsCore;
+use crate::reserved_dns::{PLAIN_DNS_UPSTREAM_GUARDRAIL, ReservedDnsCore};
 use crate::resource_budget::MAX_ACTIVE_TCP_CONNECTIONS;
 use crate::sniff;
 use crate::state::{GatewayNetworkState, PolicyNotReady, TrafficPolicy};
 use crate::stats::ProxyStats;
 use crate::tls_interception::{TlsInterception, TlsInterceptionError};
+use crate::upstream_proxy::UpstreamProxy;
 
 mod accounting;
 mod admission;
@@ -90,6 +91,9 @@ pub struct TcpProxyConfig {
     /// emits a structured per-flow log of each TLS ClientHello SNI scan. Gated so
     /// the hot path stays quiet outside an operator's debug window.
     pub debug_state: GatewayDebugState,
+    /// When set, admitted TCP flows to globally routable IPv4 addresses are
+    /// dialed through this proxy.
+    pub upstream_proxy: Option<UpstreamProxy>,
     pub shutdown_token: CancellationToken,
 }
 
@@ -100,36 +104,43 @@ pub struct TcpProxyConfig {
 /// gateway is a per-sandbox process: the id is set once at startup and lives
 /// until process exit.
 pub async fn run(config: TcpProxyConfig) -> io::Result<()> {
-    let TcpProxyConfig {
-        sandbox_id,
-        listener,
-        stats,
-        network_state,
-        tls_interception,
-        reserved_dns,
-        known_egress_state,
-        debug_state,
-        shutdown_token,
-    } = config;
-
-    let proxy_shutdown_token = shutdown_token.child_token();
-    let result = TcpProxy {
-        sandbox_id,
-        stats,
-        network_state,
-        tls_interception,
-        reserved_dns,
-        known_egress_state,
-        debug_state,
-        shutdown_token: proxy_shutdown_token.clone(),
-        refusal_warnings: Arc::default(),
-        peek_budget: sniff::PeekBudget::DEFAULT,
-    }
-    .accept_loop(listener)
-    .await;
+    let (proxy, listener) = TcpProxy::new(config);
+    let proxy_shutdown_token = proxy.shutdown_token.clone();
+    let result = proxy.accept_loop(listener).await;
 
     proxy_shutdown_token.cancel();
     result
+}
+
+impl TcpProxy {
+    fn new(config: TcpProxyConfig) -> (Self, TcpListener) {
+        let TcpProxyConfig {
+            sandbox_id,
+            listener,
+            stats,
+            network_state,
+            tls_interception,
+            reserved_dns,
+            known_egress_state,
+            debug_state,
+            upstream_proxy,
+            shutdown_token,
+        } = config;
+        let proxy = Self {
+            sandbox_id,
+            stats,
+            network_state,
+            tls_interception,
+            reserved_dns,
+            known_egress_state,
+            debug_state,
+            dialer: transport::Dialer::new(upstream_proxy),
+            shutdown_token: shutdown_token.child_token(),
+            refusal_warnings: Arc::default(),
+            peek_budget: sniff::PeekBudget::DEFAULT,
+        };
+        (proxy, listener)
+    }
 }
 
 /// Per-sandbox proxy state, cloned into each connection task.
@@ -146,6 +157,8 @@ struct TcpProxy {
     reserved_dns: ReservedDnsCore,
     known_egress_state: KnownEgressState,
     debug_state: GatewayDebugState,
+    /// Every origin dial goes through this, after the policy decision.
+    dialer: transport::Dialer,
     shutdown_token: CancellationToken,
     refusal_warnings: Arc<RefusalWarnings>,
     /// Always [`sniff::PeekBudget::DEFAULT`] outside tests.
@@ -236,7 +249,9 @@ impl FlowOutcome {
             Self::HandledDns { .. } => ("handled", "reserved_dns"),
             Self::InspectedTls => ("relayed", "inspected_tls"),
             Self::RelayFailed(RelayFailure::Inspected(_)) => ("relay_failed", "inspected_http"),
-            Self::RelayFailed(RelayFailure::Connect(_)) => ("relay_failed", "connect"),
+            Self::RelayFailed(RelayFailure::Connect(error)) => {
+                ("relay_failed", error.proxy_reason().unwrap_or("connect"))
+            }
             Self::RelayFailed(RelayFailure::Plaintext(error)) => ("relay_failed", error.reason()),
             Self::RelayFailed(RelayFailure::Transfer { .. } | RelayFailure::ReservedDns(_)) => {
                 ("relay_failed", "transfer")
@@ -491,6 +506,19 @@ impl TcpProxy {
             );
         }
 
+        if self.reserved_dns.is_plain_dns_upstream(dst) {
+            // No policy can admit it, so do not wait for one.
+            let reason = DenyReason::PlatformGuardrail {
+                guardrail_id: PLAIN_DNS_UPSTREAM_GUARDRAIL,
+            };
+            return (
+                None,
+                FlowOutcome::Rejected(Rejection::Admission(TcpAdmissionDenial::DnsAttribution(
+                    reason,
+                ))),
+            );
+        }
+
         let mut inspection = accounting::Attempt::inspection_admission();
         let policy = self.network_state.wait_for_tcp_policy().await;
         // Policy readiness remains first on the success path. A failed wait
@@ -639,14 +667,15 @@ impl TcpProxy {
         match admitted {
             AdmittedTcp::Tunnel(destination) => self.pass_through(client, destination).await,
             AdmittedTcp::HostBoundHttp(destination) => {
-                self.host_bound_http(client, destination, transport::connect)
+                let dialer = self.dialer;
+                self.host_bound_http(client, destination, move |dst| dialer.connect(dst))
                     .await
             }
         }
     }
 
     async fn pass_through(&self, client: TcpStream, dst: SocketAddr) -> FlowOutcome {
-        let upstream = match transport::connect(dst).await {
+        let upstream = match self.dialer.connect(dst).await {
             Ok(upstream) => upstream,
             Err(error) => return FlowOutcome::RelayFailed(RelayFailure::Connect(error)),
         };

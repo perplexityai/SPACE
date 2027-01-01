@@ -38,6 +38,9 @@ const PRE_TPROXY_GUARDRAILS_CHAIN: &str = "pre_tproxy_guardrails";
 const DHCP_BOOTSTRAP_COMMENT: &str = "execution-dhcp-bootstrap";
 const UDP443_COMMENT: &str = "platform-egress-pre-tproxy-guardrail-quic-udp443";
 const MPTCP_GUARD_COMMENT: &str = "drop-guest-mptcp";
+const ESTABLISHED_RETURN_COMMENT: &str = "pre-tproxy-allow-established-related";
+const UNTRACKED_GUEST_DROP_COMMENT: &str =
+    "platform-egress-pre-tproxy-guardrail-ct-invalid-untracked";
 const SOURCE_GUARD_COMMENT: &str = "drop-spoofed-guest-source";
 const PRE_TPROXY_GUARDRAILS_PRIO: i32 = -175;
 const PRE_TPROXY_GUARDRAILS_POLICY_PATH: &str =
@@ -866,6 +869,98 @@ pub(crate) fn validate_pre_tproxy_chain(
     guest_egress::installed()
         .validate_chain(chain)
         .map_err(FirewallValidationError::Missing)
+}
+
+/// The check for a namespace about to take a new lease: everything
+/// [`validate_namespace_firewall_config`] requires, plus the drop of guest
+/// packets that conntrack cannot track. Startup adds that drop to live
+/// namespaces; a lease that still lacks it is not marked degraded.
+pub(crate) fn validate_reusable_namespace_firewall_config(
+    ns: &str,
+    vpeer: &str,
+    guest_ip: &str,
+) -> Result<(), FirewallValidationError> {
+    validate_namespace_firewall_config(ns, vpeer, guest_ip)?;
+    let chain = nft_chain_json(Some(ns), "ip", SANDBOX_TABLE, PRE_TPROXY_GUARDRAILS_CHAIN)?;
+    validate_untracked_guest_drop(chain.as_ref())
+}
+
+fn untracked_guest_match() -> [serde_json::Value; 2] {
+    [
+        serde_json::json!({
+            "match": { "left": { "meta": { "key": "iifname" } }, "right": "tap0", "op": "==" }
+        }),
+        serde_json::json!({
+            "match": {
+                "left": { "ct": { "key": "state" } },
+                "right": { "set": ["invalid", "untracked"] },
+                "op": "in"
+            }
+        }),
+    ]
+}
+
+/// Adds the drop of guest packets that conntrack cannot track to a namespace
+/// built without it, so a live lease gets it at node-manager start instead of
+/// at its next reset. Does nothing when the drop is already there.
+pub(crate) fn ensure_untracked_guest_drop(ns: &str) -> FirewallResult<()> {
+    // A namespace without the chain has no guardrail to extend; its lease
+    // check already reports the missing chain.
+    let Some(chain) = nft_chain_json(Some(ns), "ip", SANDBOX_TABLE, PRE_TPROXY_GUARDRAILS_CHAIN)?
+    else {
+        return Ok(());
+    };
+    if validate_untracked_guest_drop(Some(&chain)).is_ok() {
+        return Ok(());
+    }
+    let [interface, state] = untracked_guest_match();
+    let mut rule = serde_json::json!({
+        "family": "ip", "table": SANDBOX_TABLE, "chain": PRE_TPROXY_GUARDRAILS_CHAIN,
+        "comment": UNTRACKED_GUEST_DROP_COMMENT,
+        "expr": [interface, state, { "counter": null }, { "drop": null }]
+    });
+    // As in a fresh namespace, the drop goes before the rule that follows the
+    // established return. Without one, appending still drops these packets.
+    let next_handle = chain
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("rule"))
+        .skip_while(|rule| {
+            rule.get("comment").and_then(serde_json::Value::as_str)
+                != Some(ESTABLISHED_RETURN_COMMENT)
+        })
+        .nth(1)
+        .and_then(|rule| rule.get("handle"))
+        .and_then(serde_json::Value::as_u64);
+    let verb = match (next_handle, rule.as_object_mut()) {
+        (Some(handle), Some(fields)) => {
+            fields.insert("handle".into(), handle.into());
+            "insert"
+        }
+        _ => "add",
+    };
+    apply_nft_json(
+        &serde_json::json!({ "nftables": [{ verb: { "rule": rule } }] }).to_string(),
+        Some(ns),
+    )
+}
+
+fn validate_untracked_guest_drop(
+    chain: Option<&serde_json::Value>,
+) -> Result<(), FirewallValidationError> {
+    let [interface, state] = untracked_guest_match();
+    let drop = [interface, state, serde_json::json!({ "drop": null })];
+    chain
+        .and_then(|chain| nft_chain_rule_position(chain, &drop))
+        .map(|_| ())
+        .ok_or_else(|| {
+            FirewallValidationError::Missing(
+                "namespace pre-TPROXY guardrails chain is missing tap0 invalid/untracked drop"
+                    .to_string(),
+            )
+        })
 }
 
 fn validate_guest_l2_ingress_chain(

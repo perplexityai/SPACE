@@ -47,3 +47,44 @@ fn route_hints_remain_optional_and_partial_at_startup() {
         .into_config()
         .unwrap_err();
 }
+
+// The address rules are net-common's; this checks only that the repeated flag
+// keeps its order and that the gateway applies the list rules before running.
+#[test]
+fn reserved_dns_upstream_flags_select_plain_dns_in_order() {
+    assert_eq!(
+        cli(&[]).into_config().unwrap().reserved_dns_upstream,
+        ReservedDnsUpstream::PublicDnsOverTls
+    );
+    assert_eq!(
+        cli(&[
+            "--reserved-dns-upstream",
+            "10.0.1.2",
+            "--reserved-dns-upstream",
+            "10.0.0.2",
+        ])
+        .into_config()
+        .unwrap()
+        .reserved_dns_upstream,
+        ReservedDnsUpstream::PlainDns("10.0.1.2,10.0.0.2".parse().unwrap())
+    );
+    cli(&[
+        "--reserved-dns-upstream",
+        "10.0.0.2",
+        "--reserved-dns-upstream",
+        "10.0.0.2",
+    ])
+    .into_config()
+    .unwrap_err();
+    Cli::try_parse_from([
+        "space-netgtw-svc",
+        "--socket",
+        "/tmp/gateway-control.sock",
+        "--sandbox-id",
+        "019d84bd-280d-7331-99c6-b63377f3a3a2",
+        "--reserved-dns-upstream",
+        "169.254.169.253",
+    ])
+    .err()
+    .expect("a link-local resolver is not dialable from the gateway");
+}

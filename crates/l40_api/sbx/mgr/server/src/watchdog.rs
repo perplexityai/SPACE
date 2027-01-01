@@ -3587,6 +3587,7 @@ async fn relaunch_netgtw(
         .map_err(|error| failed(error.to_string()))?;
     let process_uid = crate::service::gateway_identity::launch_uid(uid)
         .map_err(|error| failed(error.to_string()))?;
+    let env = crate::sidecar_env::net_gateway_env().map_err(|error| failed(error.to_string()))?;
 
     let resp = node_client
         .launch(pplx_space_node_mgr_client::proto::LaunchRequest {
@@ -3598,7 +3599,7 @@ async fn relaunch_netgtw(
             args,
             uid: process_uid,
             gid: process_uid,
-            env: crate::sidecar_env::net_gateway_env(),
+            env,
             replace_gateway_pid,
         })
         .await

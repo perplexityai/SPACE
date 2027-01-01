@@ -18252,6 +18252,7 @@ pub(crate) mod service_tests {
             sandbox_id: sandbox_id.to_string(),
             operation: Some(
                 pplx_space_spaced_guest_protocol::proto::operations::ConnectProcessRequest {
+                    dispatch_id: None,
                     process_id: "process".to_string(),
                     timeout: None,
                     output_cursor: Some(7),

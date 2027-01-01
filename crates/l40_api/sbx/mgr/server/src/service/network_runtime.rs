@@ -18,6 +18,8 @@ mod known_egress;
 pub(crate) use known_egress::{
     NetGatewayLaunchConfig, log_known_egress_configuration, net_gateway_launch_config,
 };
+mod reserved_dns_upstream;
+pub(crate) use reserved_dns_upstream::log_reserved_dns_upstream_configuration;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum NetworkPolicyRefreshError {
@@ -96,6 +98,15 @@ pub(crate) fn netgtw_launch_args(
         args.push("--known-egress-domain".to_string());
         args.push(domain.to_string());
     }
+    // Only when configured: a gateway binary older than this flag rejects it.
+    for upstream in config
+        .reserved_dns_upstreams
+        .iter()
+        .flat_map(|upstreams| upstreams.servers())
+    {
+        args.push("--reserved-dns-upstream".to_string());
+        args.push(upstream.to_string());
+    }
     args
 }
 
@@ -145,7 +156,8 @@ pub(super) async fn launch_net_gateway_via_node(
     let args = netgtw_launch_args(sandbox_id, no_identity, route_identity, config);
     let process_uid = super::gateway_identity::launch_uid(uid)?;
     let span = tracing::info_span!("sbxmgr.start.node.launch_net_gateway", sandbox_id);
-    let mut env = crate::sidecar_env::net_gateway_env();
+    let mut env = crate::sidecar_env::net_gateway_env()
+        .map_err(|error| Status::failed_precondition(error.to_string()))?;
     // The gateway's startup links to this launch; see its `startup_span`.
     if let Some(traceparent) =
         pplx_space_observability::trace_propagation::traceparent_for_span(&span)

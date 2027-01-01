@@ -20,11 +20,17 @@ For example:
 }
 ```
 
-Names contain lowercase letters, digits, and hyphens. `default` defaults to false;
+Names contain 1–255 lowercase letters, digits, or hyphens. `default` defaults to false;
 `tls_interception_exemptions` defaults to an empty list. Every profile needs a
-nonempty `allow` list. Both lists accept IP, CIDR, and exact domain destinations.
+declared `allow` list. To withdraw a contribution, keep its name and set
+`"allow": []` with no TLS exemptions. It then contributes no destinations,
+DNS allowances or exemptions. Removing the name blocks explicit resolution,
+but live refresh drops the missing contribution from known projections and
+keeps the selection so it can follow a restored definition. Both lists accept
+IP, CIDR, and exact domain destinations.
 Invalid JSON, duplicate or invalid names, unknown fields, and unsupported
-selectors fail startup. Wildcard domains are not accepted.
+selectors fail startup. Wildcard domain allows require explicit ports.
+TLS exemptions cannot use wildcards.
 
 Authenticated federated native (`POST /v1/sandboxes`) and ECW (`POST /sandboxes`)
 creates select profiles with `X-Space-Egress-Profiles: +sensor -audit`.
@@ -49,10 +55,16 @@ Native queued creates persist the names, including an explicit empty array, and
 resolve definitions at execution. Nonempty selections participate in idempotency
 matching; empty selections retain the pre-profile fingerprint.
 
-Running sandboxes and lifecycle operations (stop/start, pause/resume,
-suspend/restore, rollback, and forks) retain the saved effective policy. Forks
-also carry the selected names. The original tenant base is not stored. To refresh
-destinations, recreate with the intended policy or inherit the template default
+Enable `SPACE_LIVE_NETWORK_POLICY` only after the
+[writer rollout](../db/README.md#network-policy-source-rollout). With it off
+(the default), creates and updates retain only the effective policy and forks
+compose only requested additions onto that frozen policy. With it on, the
+controller refreshes known bindings for its own substrate and a fork of a
+known binding resolves the selected profiles against the original tenant
+or template base. A source-generation race retries the fork. This periodic pass
+does not guarantee withdrawal by a deadline or before a dormant sandbox wakes.
+Verify the installed policy before relying on removal. For unresolved bindings,
+replace the tenant policy or explicitly inherit the template default
 (which discards tenant overrides). Replacement resolves current definitions only
 against the supplied policy: supply a fresh, uncomposed tenant base. Resubmitting
 the saved effective policy retains old profile allows as tenant allows. Keep
@@ -61,8 +73,8 @@ selected profiles configured while replacing or inheriting policies.
 With `SPACE_FORK_EGRESS_PROFILE_ADDITIONS_ENABLED` on, a federated ECW fork
 (`POST /sandboxes/{id}/fork`) may add profiles with
 `X-Space-Egress-Profiles: +sensor`; off, the default, forks ignore the header.
-The target selects the source's names plus the added ones, and only the added
-definitions are composed onto the source's saved policy; defaults are not
+The target selects the source's names plus the added ones. For a frozen
+source, only the additions are composed onto its saved policy. Defaults are not
 re-applied. A fork cannot remove a profile from the saved policy, so `-name`
 returns HTTP 400, as do malformed, repeated, and unknown tokens and additions to
 a non-federated source. A non-federated fork ignores the header. Added names
@@ -91,5 +103,9 @@ policies; a worker missing a selected name returns 503 and may exhaust retries.
 All policy readers and running gateways must support TLS exemptions before
 configuring nonempty exemption lists. Before downgrading, use compatible binaries
 to remove exemptions from stored policies or retire the affected resources.
-Disabling configuration does not remove saved policies. There is no automatic
-refresh or separate definition registry.
+Disabling configuration does not remove saved policies. Before rolling back to
+readers that reject empty lists, reconcile affected policies and replace empty
+definitions with a configuration supported by the rollback target. Replace
+port-bearing and wildcard entries before returning to a parser that accepts
+only bare IP, CIDR and exact domains. Do not broaden a rule by stripping
+its port restriction.

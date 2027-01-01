@@ -45,10 +45,9 @@ pub(super) async fn initial_process_stream(
     if input == ProcessInput::ConnectOnly {
         return connect_process_stream(
             client,
-            &attached.sandbox_id,
+            attached,
             &process_id_for_session(session_id),
             output_cursor,
-            attached.space_api_route_token.as_ref(),
         )
         .await;
     }
@@ -65,6 +64,9 @@ pub(super) async fn initial_process_stream(
     )
     .await;
 
+    if attached.dispatch_reference().is_some() {
+        return started;
+    }
     match started {
         // The guest already holds the process this session assigned, so the
         // start succeeded earlier and its binding was never persisted. The
@@ -100,15 +102,9 @@ async fn reconnect_process_stream(
     process_id: &ProcessId,
     output_cursor: Option<u64>,
 ) -> Result<tonic::Streaming<ProcessEvent>, StreamBridgeError> {
-    connect_process_stream(
-        client,
-        &attached.sandbox_id,
-        process_id,
-        output_cursor,
-        attached.space_api_route_token.as_ref(),
-    )
-    .await
-    .map_err(process_not_retained)
+    connect_process_stream(client, attached, process_id, output_cursor)
+        .await
+        .map_err(process_not_retained)
 }
 
 pub(super) fn process_not_retained(error: StreamBridgeError) -> StreamBridgeError {
@@ -136,7 +132,7 @@ pub(super) async fn open_native_process_stream(
     ),
     StreamBridgeError,
 > {
-    native_route_call(state, attached, move |route| async move {
+    let open = |route: AttachedSession| async move {
         let channel = state
             .backend_channels
             .channel(&route.backend_endpoint, session_id)
@@ -145,8 +141,11 @@ pub(super) async fn open_native_process_stream(
         let stream =
             initial_process_stream(&mut client, &route, session_id, output_cursor, input).await?;
         Ok((client, stream))
-    })
-    .await
+    };
+    if attached.dispatch_reference().is_some() {
+        return open(attached.clone()).await;
+    }
+    native_route_call(state, attached, open).await
 }
 
 /// A backend refusal made before this request did anything (an admission
@@ -549,15 +548,17 @@ pub(crate) async fn start_process_stream(
 
 pub(crate) async fn connect_process_stream(
     client: &mut WorkerApiClient<GrpcClientTrace<Channel>>,
-    sandbox_id: &SandboxId,
+    attached: &AttachedSession,
     process_id: &ProcessId,
     output_cursor: Option<u64>,
-    route_token: Option<&SpaceApiRouteTokenState>,
 ) -> Result<tonic::Streaming<ProcessEvent>, StreamBridgeError> {
     let request = node_api_request_with_route_token_state(
         SpacedConnectProcessRequest {
-            sandbox_id: sandbox_id.to_string(),
+            sandbox_id: attached.sandbox_id.to_string(),
             operation: Some(ConnectProcessRequest {
+                dispatch_id: attached
+                    .dispatch_reference()
+                    .map(|r| r.dispatch_id.as_bytes().to_vec()),
                 process_id: process_id.to_string(),
                 timeout: None,
                 output_cursor,
@@ -566,7 +567,7 @@ pub(crate) async fn connect_process_stream(
                 resume_from_oldest_retained: true,
             }),
         },
-        route_token,
+        attached.space_api_route_token.as_ref(),
     )?;
     Ok(client
         .spaced_connect_process(request)

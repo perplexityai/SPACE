@@ -14,6 +14,7 @@ async fn resolve(fixture: &ClusterFixture, session_id: &str) -> Result<(), Statu
     fixture
         .service
         .resolve_data_plane_session_route(data_plane_request(ResolveDataPlaneSessionRouteRequest {
+            guarded_subject: None,
             session_id: session_id.to_owned(),
             protocol_session_id: None,
             token_sha256: None,

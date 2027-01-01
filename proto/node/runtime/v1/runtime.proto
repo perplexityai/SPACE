@@ -1,6 +1,7 @@
 syntax = "proto3";
 package space.node.runtime.v1;
 
+import "execution/v1/cutoff.proto";
 import "execution/v1/execution.proto";
 
 service RuntimeSupervisor {
@@ -11,6 +12,9 @@ service RuntimeSupervisor {
   rpc LaunchSidecar(LaunchSidecarRequest) returns (LaunchSidecarResponse);
   rpc StopProcess(StopProcessRequest) returns (StopProcessResponse);
   rpc StopSandboxRuntime(StopSandboxRuntimeRequest) returns (StopSandboxRuntimeResponse);
+  rpc ArmExecutionCutoff(space.execution.v1.ArmExecutionCutoffRequest) returns (space.execution.v1.ExecutionCutoffStatus);
+  rpc InspectExecutionCutoff(space.execution.v1.ExecutionCutoffTarget) returns (space.execution.v1.ExecutionCutoffStatus);
+  rpc ReportExecutionWithdrawal(space.execution.v1.ReportExecutionWithdrawalRequest) returns (space.execution.v1.ExecutionCutoffStatus);
   rpc UpdateCgroup(UpdateCgroupRequest) returns (UpdateCgroupResponse);
   // Usage accounting only: never changes the VM. A supervisor that predates it
   // answers UNIMPLEMENTED and meters nothing.

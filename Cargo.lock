@@ -6283,6 +6283,7 @@ dependencies = [
  "rand 0.10.2",
  "rcgen",
  "regex",
+ "reqwest",
  "rstest",
  "schemars 1.2.2",
  "serde",
@@ -6655,6 +6656,7 @@ dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
+ "serde",
  "serde_json",
  "sqlx",
  "time",
@@ -7087,6 +7089,7 @@ dependencies = [
  "pplx-space-cpu-arch",
  "pplx-space-execution-spec",
  "prost",
+ "prost-types",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -7330,6 +7333,7 @@ name = "pplx-space-guest-config"
 version = "0.8.4"
 dependencies = [
  "pplx-space-execution-spec",
+ "pplx-space-policy-decision",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -7485,6 +7489,7 @@ dependencies = [
  "pplx-space-public-operation-store",
  "pplx-space-reconcile-metrics",
  "pplx-space-rpc-auth",
+ "pplx-space-rpc-contracts",
  "pplx-space-rpc-status-protocol",
  "pplx-space-runtime-environment-catalog-store",
  "pplx-space-runtime-environment-policy-store",
@@ -7743,6 +7748,7 @@ dependencies = [
  "pplx-space-common-proto-build",
  "pplx-space-domain-name",
  "pplx-space-ip-cidr",
+ "pplx-space-policy-decision",
  "prost",
  "rstest",
  "serde",
@@ -7757,10 +7763,12 @@ dependencies = [
 name = "pplx-space-net-egress-profiles"
 version = "0.8.4"
 dependencies = [
+ "hex",
  "pplx-space-net-common",
  "rstest",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "thiserror 2.0.20",
 ]
 
@@ -10372,6 +10380,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "nix 0.31.3",
+ "object",
  "pplx-space-cluster-id",
  "pplx-space-common-grpc",
  "pplx-space-env-vars",
@@ -10454,6 +10463,7 @@ dependencies = [
  "prost",
  "prost-types",
  "semver",
+ "sha2 0.11.0",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -10869,6 +10879,7 @@ dependencies = [
  "pplx-space-metrics-emit",
  "pplx-space-native-files",
  "pplx-space-net-common",
+ "pplx-space-net-egress-profiles",
  "pplx-space-node-api-client",
  "pplx-space-node-model",
  "pplx-space-observability",

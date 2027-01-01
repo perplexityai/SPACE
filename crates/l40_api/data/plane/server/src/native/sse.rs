@@ -89,6 +89,7 @@ pub(crate) async fn require_events_auth(
             session_id,
             &token,
             attach_route_wait(headers),
+            headers.get("x-space-guarded-subject").map(|v| v.as_bytes()),
         ) => attached,
     };
     let attached = match attached {
@@ -746,9 +747,8 @@ impl ProcessSseState {
                     RETAINED_START_SEARCH_TIMEOUT,
                     exited_process_retained_start(
                         &mut self.client,
-                        &self.attached.sandbox_id,
+                        &self.attached,
                         &process_id,
-                        self.attached.space_api_route_token.as_ref(),
                         cursor,
                         PROCESS_EVENT_ID_MAX_POSITION,
                     ),
@@ -773,10 +773,9 @@ impl ProcessSseState {
         self.window_reopens_without_progress += 1;
         match connect_process_stream(
             &mut self.client,
-            &self.attached.sandbox_id,
+            &self.attached,
             &process_id,
             self.backend_output_cursor,
-            self.attached.space_api_route_token.as_ref(),
         )
         .await
         {
@@ -827,10 +826,9 @@ impl ProcessSseState {
             let mut client = WorkerApiClient::new(wrap_grpc_client_channel(channel));
             let stream = connect_process_stream(
                 &mut client,
-                &refreshed.sandbox_id,
+                &refreshed,
                 &current_process_id,
                 self.backend_output_cursor,
-                refreshed.space_api_route_token.as_ref(),
             )
             .await
             .map_err(process_not_retained)?;
@@ -1139,22 +1137,24 @@ pub(super) const RETAINED_START_SEARCH_TIMEOUT: Duration = Duration::from_secs(3
 /// above `max_position`, the highest cursor the caller can number output from.
 pub(super) async fn exited_process_retained_start(
     client: &mut WorkerApiClient<GrpcClientTrace<Channel>>,
-    sandbox_id: &SandboxId,
+    attached: &AttachedSession,
     process_id: &ProcessId,
-    route_token: Option<&SpaceApiRouteTokenState>,
     evicted: u64,
     max_position: u64,
 ) -> Option<u64> {
     let request = node_api_request_with_timeout_and_route_token_state(
         SpacedListProcessesRequest {
-            sandbox_id: sandbox_id.to_string(),
+            sandbox_id: attached.sandbox_id.to_string(),
             operation: Some(ListProcessesRequest {
+                dispatch_id: attached
+                    .dispatch_reference()
+                    .map(|r| r.dispatch_id.as_bytes().to_vec()),
                 include_exited: false,
                 process_id: Some(process_id.to_string()),
             }),
         },
         RETAINED_START_PROBE_TIMEOUT,
-        route_token,
+        attached.space_api_route_token.as_ref(),
     )
     .ok()?;
     let running = client
@@ -1175,7 +1175,7 @@ pub(super) async fn exited_process_retained_start(
         let cursor = below
             .checked_add(step)
             .filter(|cursor| *cursor <= max_position)?;
-        if output_retained_at(client, sandbox_id, process_id, route_token, cursor).await? {
+        if output_retained_at(client, attached, process_id, cursor).await? {
             break cursor;
         }
         below = cursor;
@@ -1183,7 +1183,7 @@ pub(super) async fn exited_process_retained_start(
     };
     while retained - below > 1 {
         let cursor = below + (retained - below) / 2;
-        if output_retained_at(client, sandbox_id, process_id, route_token, cursor).await? {
+        if output_retained_at(client, attached, process_id, cursor).await? {
             retained = cursor;
         } else {
             below = cursor;
@@ -1203,14 +1203,13 @@ pub(super) async fn exited_process_retained_start(
 /// the output, and `None` for any other answer.
 async fn output_retained_at(
     client: &mut WorkerApiClient<GrpcClientTrace<Channel>>,
-    sandbox_id: &SandboxId,
+    attached: &AttachedSession,
     process_id: &ProcessId,
-    route_token: Option<&SpaceApiRouteTokenState>,
     cursor: u64,
 ) -> Option<bool> {
     let mut stream = tokio::time::timeout(
         RETAINED_START_PROBE_TIMEOUT,
-        connect_process_stream(client, sandbox_id, process_id, Some(cursor), route_token),
+        connect_process_stream(client, attached, process_id, Some(cursor)),
     )
     .await
     .ok()?

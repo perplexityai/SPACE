@@ -387,6 +387,16 @@ impl Filesystem for MockBridgeGuest {
 
 #[tonic::async_trait]
 impl Process for MockBridgeGuest {
+    async fn close_dispatch(
+        &self,
+        _request: Request<pplx_space_spaced_guest_protocol::proto::operations::ProcessDispatch>,
+    ) -> Result<
+        tonic::Response<pplx_space_spaced_guest_protocol::proto::operations::DispatchClosure>,
+        Status,
+    > {
+        Err(Status::unimplemented("unused"))
+    }
+
     type StartStream =
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
     type ConnectProcessStream =
@@ -472,7 +482,10 @@ impl Process for MockBridgeGuest {
         &self,
         request: Request<ConnectProcessRequest>,
     ) -> Result<Response<Self::ConnectProcessStream>, Status> {
-        assert_eq!(request.into_inner().process_id, "proc-1");
+        let request = request.into_inner();
+        assert_eq!(request.process_id, "proc-1");
+        assert_eq!(request.output_cursor, Some(7));
+        assert!(request.resume_from_oldest_retained);
         let events = vec![Ok(ProcessEvent {
             process_id: "proc-1".into(),
             pid: Some(123),
@@ -632,14 +645,25 @@ impl Meta for MockBridgeGuest {
                     .config
                     .as_ref()
                     .and_then(|config| config.confinement.as_ref())
-                    .map(|_| {
+                    .map(|profile| {
                         use pplx_space_spaced_guest_protocol::proto::operations::{
                             ConfinementAck, ConfinementLevel,
                         };
+                        let maximum = request
+                            .get_ref()
+                            .config
+                            .as_ref()
+                            .and_then(|config| config.maximum_confinement.as_ref());
                         ConfinementAck {
+                            profile_digest: profile.profile_digest(maximum).unwrap(),
+                            qualified_launches: Default::default(),
                             generation: request.get_ref().generation,
                             service_generation: "mock-gen".into(),
-                            level: ConfinementLevel::RpcOnly as i32,
+                            level: if maximum.is_some() {
+                                ConfinementLevel::Landlock
+                            } else {
+                                ConfinementLevel::RpcOnly
+                            } as i32,
                         }
                     }),
                 applied_generation: request.into_inner().generation,

@@ -199,6 +199,12 @@ pub enum PoolOpenError {
         #[source]
         source: crate::firewall::FirewallError,
     },
+    #[error("cannot drop untracked guest packets in namespace {namespace}: {source}")]
+    UntrackedGuestDrop {
+        namespace: String,
+        #[source]
+        source: crate::firewall::FirewallError,
+    },
     #[error("cannot inspect existing TAP containment boundary in namespace {namespace}: {source}")]
     ExistingTapProbe {
         namespace: String,
@@ -775,9 +781,10 @@ impl NetworkPool {
             query_startup_young_leases(&conn, now_secs(), STARTUP_YOUNG_LEASE_GRACE)?;
         reconcile_runtime_state(&mut conn, &config, &startup_young_leases)
             .map_err(SlotStoreError::from)?;
-        // Existing durable TAP namespaces must carry both containments before
-        // the node admits work: guest L2 ingress filtering and the constrained
-        // direct inbound reply path. Probe each TAP once and apply both.
+        // Existing durable TAP namespaces must carry these containments before
+        // the node admits work: guest L2 ingress filtering, the constrained
+        // direct inbound reply path and the drop of untracked guest packets.
+        // Probe each TAP once and apply all of them.
         let namespaces: Vec<_> = query_all_records(&conn)
             .map_err(SlotStoreError::from)?
             .into_iter()

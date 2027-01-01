@@ -40,6 +40,10 @@ pub mod proto {
         clippy::allow_attributes_without_reason,
         reason = "tonic and prost emit bare allows"
     )]
+    pub use pplx_space_execution_common::proto::{
+        ArmExecutionCutoffRequest, ExecutionCutoffStatus, ExecutionCutoffTarget,
+        ReportExecutionWithdrawalRequest,
+    };
     tonic::include_proto!("space.node.runtime.v1");
 }
 

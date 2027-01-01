@@ -97,7 +97,7 @@ impl GuestConfigController {
             let _guard = guard;
             // Both operations serialize access changes, but only the manager
             // advances the access fence. The execution service owns the
-            // immutable profile identity, including after a lost reply.
+            // profile generation and pinned maximum, including after a lost reply.
             let generation = match revision {
                 Generation::Access(generation) => {
                     let current = applied_generation.load(Ordering::Acquire);

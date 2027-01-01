@@ -143,6 +143,7 @@ struct PooledCreateInput<'a> {
     template_network_policy: &'a NetworkPolicyV1,
     template_network_policy_generation: u64,
     network_policy_override: Option<&'a NetworkPolicyV1>,
+    sources: Option<&'a pplx_space_sandbox_store::intent::NetworkSources>,
     egress_profiles: crate::egress_profiles::EgressProfileSelection,
     boot_mode: CreateBootMode,
     federated_owner: Option<&'a crate::federated_identity::FederatedOwner>,
@@ -569,9 +570,8 @@ pub struct RestoreForkDiskAsNewContext<'a> {
     pub operation_id: OperationId,
     pub restore_lease_seconds: u32,
     pub volume_encryption: bool,
-    /// Profiles the fork added beyond the source's selection; composed onto the
-    /// source's saved effective policy.
-    pub(crate) added_egress_profiles: &'a crate::egress_profiles::EgressProfileSelection,
+    /// Only an unresolved base needs incremental composition.
+    pub(crate) added_egress_profiles: Option<&'a crate::egress_profiles::EgressProfileSelection>,
     /// Whose fork this is, from the persisted operation.
     pub activating_client: ActivationClient,
 }
@@ -1227,7 +1227,7 @@ fn pool_slot_claimed_event_details(
 struct ForkDiskRestore<'a> {
     snapshot: crate::controllers::substrate::SnapshotRef<'a>,
     volume_encryption: bool,
-    added_egress_profiles: &'a crate::egress_profiles::EgressProfileSelection,
+    added_egress_profiles: Option<&'a crate::egress_profiles::EgressProfileSelection>,
 }
 
 struct SandboxCreateExecutionMode<'a> {
@@ -1582,7 +1582,7 @@ impl SandboxController {
             .map(|restore| restore.volume_encryption);
         let fork_added_egress_profiles = restore_from
             .as_ref()
-            .map(|restore| restore.added_egress_profiles);
+            .and_then(|restore| restore.added_egress_profiles);
         let restore_from = restore_from.map(|restore| restore.snapshot);
         let egress_profiles = if let Some(selected) = federated.egress_profiles {
             selected.clone()
@@ -1654,9 +1654,8 @@ impl SandboxController {
         )
         .await?;
         let template_network_policy = resolved_template.default_network_policy;
-        // Fork restoration reuses the source's saved effective policy. Re-resolving
-        // its names here would add new destinations without removing old profile
-        // allows, so only profiles the fork added are composed onto it.
+        // Never subtract a guessed profile from an unresolved source.
+        let mut sources = None;
         let network_policy_override = if let Some(added) = fork_added_egress_profiles {
             if added.is_empty() {
                 req.network_policy.clone()
@@ -1668,8 +1667,16 @@ impl SandboxController {
                 )?
             }
         } else {
+            let selected = self.egress_profiles.resolve(&egress_profiles)?;
+            if self.live_network_policy {
+                sources = Some(crate::egress_profiles::sources(
+                    req.network_policy.as_ref(),
+                    Some(resolved_template.default_network_policy_generation as i64),
+                    &selected,
+                )?);
+            }
             crate::egress_profiles::compose_override(
-                &self.egress_profiles.resolve(&egress_profiles)?,
+                &selected,
                 req.network_policy.clone(),
                 Some(&template_network_policy),
             )?
@@ -1778,6 +1785,7 @@ impl SandboxController {
             template_network_policy: &template_network_policy,
             template_network_policy_generation,
             network_policy_override: network_policy_override.as_ref(),
+            sources: sources.as_ref(),
             boot_mode: pool_attempt_boot_mode,
             federated_owner,
             federated_service_grant,
@@ -1922,6 +1930,7 @@ impl SandboxController {
                         volume_encryption,
                         restore_operation_id.map(|operation_id| operation_id.as_uuid()),
                         i64::from(restore_lease_seconds),
+                        sources.as_ref(),
                     )
                     .await
                     .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
@@ -1949,6 +1958,7 @@ impl SandboxController {
                         volume_encryption,
                         restore_operation_id.map(|operation_id| operation_id.as_uuid()),
                         i64::from(restore_lease_seconds),
+                        sources.as_ref(),
                     )
                     .await
                     .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?
@@ -1968,6 +1978,7 @@ impl SandboxController {
                     volume_encryption,
                     restore_operation_id.map(|operation_id| operation_id.as_uuid()),
                     i64::from(restore_lease_seconds),
+                    sources.as_ref(),
                 )
                 .await
                 .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
@@ -3667,6 +3678,7 @@ async fn insert_pooled_sandbox(
         },
         claim.active_node_id,
         input.tenant,
+        input.sources,
     )
     .await
     // Classified like its five siblings in this transaction. The

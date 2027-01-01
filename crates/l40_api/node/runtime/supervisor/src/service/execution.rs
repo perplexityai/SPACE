@@ -42,6 +42,36 @@ fn require_quiescence(sandbox_id: SandboxId) -> Result<(), Status> {
     Ok(())
 }
 
+// Called under the runtime write lock after quiescence, before retiring
+// the only live timer. A failed sync must leave the execution retryable.
+fn retain_stop(
+    store: &crate::execution_store::ExecutionStore,
+    cutoffs: &DashMap<SandboxId, cutoff::Guard>,
+    sandbox: SandboxId,
+    execution: SandboxActivationAttemptId,
+) -> Result<(), Status> {
+    if let Some(mut guard) = cutoffs.get_mut(&sandbox)
+        && guard.cutoff.execution == execution
+    {
+        let mut receipt = guard.cutoff;
+        receipt
+            .stopped_at
+            .get_or_insert_with(std::time::SystemTime::now);
+        if !store
+            .persist_cutoff(sandbox, receipt)
+            .map_err(store_status)?
+        {
+            return Err(Status::unavailable("stop receipt not synced"));
+        }
+        guard.cutoff = receipt;
+    } else if store.dispatch {
+        store
+            .mark_stopped(sandbox, execution)
+            .map_err(store_status)?;
+    }
+    Ok(())
+}
+
 impl RuntimeSupervisorService {
     pub(super) async fn execution_io<T: Send + 'static>(
         &self,
@@ -62,7 +92,7 @@ impl RuntimeSupervisorService {
         sandbox: SandboxId,
         requested: &str,
         previous: Option<&str>,
-        allow_absent: bool,
+        cleanup: bool,
     ) -> Result<SandboxActivationAttemptId, Status> {
         if requested.is_empty() {
             return Err(Status::failed_precondition(
@@ -71,7 +101,7 @@ impl RuntimeSupervisorService {
         }
         let requested = parse_execution(requested)?;
         let previous = previous.map(parse_execution).transpose()?;
-        self.check_parsed_execution(sandbox, requested, previous, allow_absent)
+        self.check_parsed_execution(sandbox, requested, previous, cleanup)
             .await
     }
 
@@ -80,13 +110,16 @@ impl RuntimeSupervisorService {
         sandbox: SandboxId,
         requested: SandboxActivationAttemptId,
         previous: Option<SandboxActivationAttemptId>,
-        allow_absent: bool,
+        cleanup: bool,
     ) -> Result<SandboxActivationAttemptId, Status> {
         self.execution_io(move |store| {
             let current = store.read(sandbox).map_err(store_status)?;
+            if !cleanup && store.stopped(sandbox, requested).map_err(store_status)? {
+                return Err(Status::failed_precondition("execution retired"));
+            }
             match current {
                 Some(current) if requested == current || previous == Some(current) => Ok(requested),
-                None if allow_absent => {
+                None if cleanup => {
                     require_quiescence(sandbox)?;
                     Ok(requested)
                 }
@@ -113,10 +146,17 @@ impl RuntimeSupervisorService {
             .transpose()?;
         check_caller(Some(&caller))?;
         let usage = self.usage.clone();
+        let cutoffs = self.cutoffs.clone();
         self.execution_io(move |store| {
             check_caller(Some(&caller))?;
             let current = store.read(sandbox).map_err(store_status)?;
+            if store.stopped(sandbox, execution).map_err(store_status)? {
+                return Err(Status::failed_precondition("execution was stopped"));
+            }
             if current == Some(execution) {
+                // A previous rename may have succeeded before its directory
+                // sync failed. Never clear a fence for the current owner.
+                cutoffs.remove_if(&sandbox, |_, g| g.cutoff.execution != execution);
                 return Ok(());
             }
             if current.is_some() && current != previous {
@@ -124,9 +164,19 @@ impl RuntimeSupervisorService {
                     "runtime execution binding was superseded",
                 ));
             }
+            if current.is_some_and(|id| execution <= id)
+                && (store.dispatch || cutoffs.contains_key(&sandbox))
+            {
+                return Err(Status::failed_precondition("execution did not advance"));
+            }
             require_quiescence(sandbox)?;
+            if let Some(previous) = current {
+                retain_stop(&store, &cutoffs, sandbox, previous)?;
+            }
             usage.ended(sandbox);
-            store.write(sandbox, execution).map_err(store_status)
+            store.write(sandbox, execution).map_err(store_status)?;
+            cutoffs.remove(&sandbox);
+            Ok(())
         })
         .await
     }
@@ -142,20 +192,23 @@ impl RuntimeSupervisorService {
         let _guard = await_runtime_lock(lock.write()).await?;
         check_caller(Some(&caller))?;
         let usage = self.usage.clone();
+        let cutoffs = self.cutoffs.clone();
         self.execution_io(move |store| {
             check_caller(Some(&caller))?;
-            if store
-                .read(sandbox)
-                .map_err(store_status)?
-                .is_some_and(|id| id != execution)
-            {
+            let current = store.read(sandbox).map_err(store_status)?;
+            if current.is_some_and(|id| id != execution) {
                 return Err(Status::failed_precondition(
                     "runtime execution retirement was superseded",
                 ));
             }
             require_quiescence(sandbox)?;
+            if current.is_some() {
+                retain_stop(&store, &cutoffs, sandbox, execution)?;
+            }
             usage.ended(sandbox);
-            store.remove(sandbox).map_err(store_status)
+            store.remove(sandbox).map_err(store_status)?;
+            cutoffs.remove(&sandbox);
+            Ok(())
         })
         .await
     }

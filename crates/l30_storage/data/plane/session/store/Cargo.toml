@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [package.metadata.space.state]
-postgres = ["data_plane_org_revocation_epochs", "data_plane_sessions"]
+postgres = ["data_plane_org_revocation_epochs", "data_plane_sessions", "sandbox_policy_grants"]
 
 [lints]
 workspace = true
@@ -22,6 +22,7 @@ default = []
 test-support = []
 
 [dependencies]
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sqlx = { workspace = true, features = ["derive", "json", "postgres", "runtime-tokio", "time", "tls-rustls-aws-lc-rs", "uuid"] }
 time = { workspace = true }

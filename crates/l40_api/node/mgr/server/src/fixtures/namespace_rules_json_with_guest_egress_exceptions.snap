@@ -148,6 +148,51 @@ expression: sorted_json(rendered)
       "add": {
         "rule": {
           "chain": "pre_tproxy_guardrails",
+          "comment": "platform-egress-pre-tproxy-guardrail-ct-invalid-untracked",
+          "expr": [
+            {
+              "match": {
+                "left": {
+                  "meta": {
+                    "key": "iifname"
+                  }
+                },
+                "op": "==",
+                "right": "tap0"
+              }
+            },
+            {
+              "match": {
+                "left": {
+                  "ct": {
+                    "key": "state"
+                  }
+                },
+                "op": "in",
+                "right": {
+                  "set": [
+                    "invalid",
+                    "untracked"
+                  ]
+                }
+              }
+            },
+            {
+              "counter": null
+            },
+            {
+              "drop": null
+            }
+          ],
+          "family": "ip",
+          "table": "sandbox"
+        }
+      }
+    },
+    {
+      "add": {
+        "rule": {
+          "chain": "pre_tproxy_guardrails",
           "comment": "platform-egress-pre-tproxy-guardrail-quic-udp443",
           "expr": [
             {

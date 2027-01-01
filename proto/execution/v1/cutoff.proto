@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package space.execution.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// A whole-runtime stop is irreversible for this activation. Never transfer a
+// deadline to another activation, including one using the same sandbox ID.
+message ExecutionCutoffTarget {
+  string sandbox_id = 1;
+  string execution_id = 2;
+  string operation_id = 3;
+  bytes launch_digest = 4;
+  string daemon_id = 5;
+  string dispatch_id = 6;
+}
+
+// Only the trusted launch owner may attest withdrawal. Process exit or
+// an absent guest record alone is never evidence of tree quiescence.
+message ReportExecutionWithdrawalRequest {
+  ExecutionCutoffTarget target = 1;
+  bool admission_closed = 2;
+  bool tree_drained = 3;
+  // Mutually exclusive with new evidence. Reclaim only after retirement.
+  bool settlement_committed = 4;
+}
+message ArmExecutionCutoffRequest {
+  ExecutionCutoffTarget target = 1;
+  google.protobuf.Timestamp stop_by = 2;
+  bool allow_vm_fence = 3;
+  // Earlier than stop_by by the qualified withdrawal and clock budget.
+  google.protobuf.Timestamp withdraw_at = 4;
+}
+message ExecutionCutoffStatus {
+  ExecutionCutoffTarget target = 1;
+  google.protobuf.Timestamp stop_by = 2;
+  // Acknowledges runtime quiescence only, not external I/O withdrawal.
+  google.protobuf.Timestamp stopped_at = 3;
+  google.protobuf.Timestamp withdraw_at = 4;
+  // True only while the original monotonic timer is live. A recovered
+  // record is withdrawing even if its wall-clock deadline is in the future.
+  bool armed = 5;
+  // Verified selective completion, distinct from stopping the VM.
+  google.protobuf.Timestamp withdrawn_at = 6;
+}
