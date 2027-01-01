@@ -1,8 +1,11 @@
 syntax = "proto3";
 package space.spaced.volumes.v1;
 
-// Payloads for mounting the block device of a disk slot at a guest path, and
-// for unmounting it. Hops forward them unchanged to the guest service.
+import "google/protobuf/duration.proto";
+
+// Payloads for mounting the block device of a disk slot at a guest path, for
+// unmounting it, and for checking a mount path before a disk is there. Hops
+// forward them unchanged to the guest service.
 //
 // A refusal or failure is a gRPC status whose `space-error-reason` metadata
 // holds one of the stable `volume-*` reasons. The status message is for
@@ -10,32 +13,283 @@ package space.spaced.volumes.v1;
 
 enum VolumeAccess {
   VOLUME_ACCESS_UNSPECIFIED = 0;
-  // The file system is mounted read-only.
+  // A read-only place. The guest refuses a request that has one: it mounts a
+  // volume only for writing.
   VOLUME_ACCESS_READ = 1;
   VOLUME_ACCESS_WRITE = 2;
 }
 
-message MountVolumeRequest {
-  // Zero-based index of the disk slot whose block device is mounted.
+// What a flush of the guest's file systems did for the volume in one slot.
+enum VolumeFlushState {
+  // Never counts as flushed.
+  VOLUME_FLUSH_STATE_UNSPECIFIED = 0;
+  // A sync passed through a file that the guest holds open from the mount of
+  // the volume on. So no write failed since the mount, also none that only
+  // another program was told of. FLUSHED means that the guest handed the writes
+  // to the host, not that they are on stable storage: the cache mode of the
+  // virtual disk on the host decides that.
+  VOLUME_FLUSH_STATE_FLUSHED = 1;
+  // The file system is read-only and was not synced. This counts only for a
+  // volume that was attached for reading. One that was mounted for writing
+  // turned read-only after a disk error and is FAILED.
+  VOLUME_FLUSH_STATE_READ_ONLY = 2;
+  // The guest holds no mount of the disk, and an exclusive open of it passed.
+  // The volume was not mounted since the VM started, or the guest synced it
+  // without an error right before it unmounted it. An unmount after a failed
+  // sync is FAILED, and one that the guest did not sync, as that of another
+  // program, is UNKNOWN or FAILED.
+  VOLUME_FLUSH_STATE_NOT_MOUNTED = 3;
+  // The guest cannot show that the volume's writes are on the disk. A failed
+  // sync, an error of the file system's journal, or a file system that turned
+  // read-only stays FAILED until the volume is mounted under a new attachment,
+  // also after an unmount, or until the guest agent starts again: it is then
+  // UNKNOWN.
+  VOLUME_FLUSH_STATE_FAILED = 4;
+  // Never counts as flushed. The guest does not know whether a write failed.
+  // Its agent started again while the volume was mounted, or the volume was
+  // unmounted with no sync by the guest: it then stays so until the volume is
+  // unmounted, if it is mounted, and mounted under a new attachment; a mount
+  // under the same attachment does not end it. Or the sync did not end in the
+  // time of the flush, or the kernel could not say whether the disk still takes
+  // writes: a later flush can then answer another state.
+  VOLUME_FLUSH_STATE_UNKNOWN = 5;
+  // Never counts as flushed. The guest found that another program had unmounted
+  // a path of the volume, so what was written at that path since then can be
+  // missing on the volume; `unmounted_paths` names it. The other paths and
+  // volumes are synced all the same. It stays so, also when a program or a
+  // repeated mount call puts the path back and after an unmount, until the
+  // volume is unmounted by the guest and mounted under a new attachment, or the
+  // VM starts again. A path that was unmounted and put back between two calls is
+  // not found.
+  VOLUME_FLUSH_STATE_UNMOUNTED_IN_GUEST = 6;
+}
+
+message VolumeFlush {
   uint32 slot = 1;
+  // Empty when the guest read no file system on the disk.
+  string filesystem_uuid = 2;
+  VolumeFlushState state = 3;
+  // The guest paths, as the mount call gave them, that another program unmounted
+  // under this attachment. They are given in each state, also when a path was
+  // put back.
+  repeated string unmounted_paths = 4;
+}
+
+// One row for each disk of a slot, however many paths show it. An empty report
+// is a guest with no such disk. A guest that cannot list them sends no report.
+// A slot with no row, and each slot of an answer with no report, is not
+// flushed, also when the guest advertises the operation. A row speaks for a
+// volume only when its slot and its file-system UUID both match.
+message VolumeFlushReport {
+  repeated VolumeFlush volumes = 1;
+}
+
+// One place a volume is mounted at: a directory of the volume, a guest path
+// and an access.
+message VolumeMountEntry {
   // Absolute guest path to mount at. The guest creates it when it is missing;
   // when it exists it must be an empty directory that is not a mount point.
-  string path = 2;
-  VolumeAccess access = 3;
+  // It must not be above or below a path that shows another volume: the guest
+  // refuses that with `volume-paths-overlap` and changes nothing.
+  string path = 1;
   // Directory inside the volume to mount instead of its root. Absent mounts
-  // the root.
-  optional string subpath = 4;
-  // UUID of the file system the caller expects on the slot's device. The
-  // guest mounts only a device that carries exactly this file system, and
-  // never creates one.
+  // the root. The guest creates it when it is missing, with the owner of the
+  // volume's root.
+  optional string subpath = 2;
+  VolumeAccess access = 3;
+}
+
+message MountVolumeRequest {
+  // Fields of an older form of this message. The guest does not read them: a
+  // caller that still sets one has it dropped without an error, also beside
+  // `entries`.
+  reserved 2, 3, 4, 7;
+  reserved "path", "access", "subpath", "counter";
+
+  // Zero-based index of the disk slot whose block device is mounted. The
+  // guest finds the device by its place on the bus: slot 0 is the first
+  // virtio disk after the root disk, slot 1 the next one. A sandbox starts
+  // with its slots. Each is a drive from the start, with a small placeholder
+  // until a disk is attached, so an empty slot is not a gap. The guest relies
+  // on the host for the order of the drives and for no gap: the bus does not
+  // show it that either is wrong.
+  uint32 slot = 1;
+  // UUID of the file system the caller expects on the slot's device, in the
+  // hyphenated lower-case form only. The guest mounts only a device that
+  // carries exactly this file system, and never creates one.
   string filesystem_uuid = 5;
+  // Id of the volume the caller put in the slot: 1 to 128 visible ASCII
+  // characters. The guest compares it and reads nothing else from it.
+  string volume_id = 6;
+  // The places the volume is mounted at, 1 to 16. No path may equal another
+  // or be inside another. Two entries may name the same subpath, and the
+  // root may stand beside a subpath. A call that succeeds has mounted all of
+  // them. A call that fails after the device was mounted takes every mount
+  // of the slot's device off again, also the mount of the device that an
+  // earlier call left. A mount that is in use stays, and the failure then
+  // says `space-volume-undo-complete: false`. A directory the guest made for
+  // a path stays. The guest then refuses each later mount of that attachment
+  // with `volume-attachment-ended`, whether the undo was complete or not: a
+  // mount after it needs a new attachment id. An unmount of the attachment is
+  // still taken. The guest keeps this in memory until its agent starts again.
+  //
+  // One call makes the paths of a volume. When a path of the guest shows the
+  // volume already, a request whose paths all show it is a repeat: it
+  // succeeds and changes nothing, also when it names fewer paths than are
+  // mounted. A request with a path that does not show the volume is then
+  // refused with `volume-paths-mismatch`, and nothing is mounted or taken
+  // off.
+  repeated VolumeMountEntry entries = 8;
+  // How long the call may wait for its turn, counted by the guest's own
+  // clock from the start of its work on the call. A mount waits for the call
+  // in progress of its slot, for the host's answer about the slot, and for
+  // the call that changes the guest at that time. The guest does not wait
+  // for the host past this time. A mount whose time ends
+  // before it has its turn fails with `volume-deadline-exceeded`: it mounted
+  // nothing and changed nothing. A mount that has its turn runs to its end,
+  // also past this time, and answers what it did. Without the field the
+  // waits have no limit. A time that is zero or negative is refused with
+  // `volume-time-left-invalid`.
+  optional google.protobuf.Duration time_left = 9;
+  // The VM the caller means: the random UUID, lower case with hyphens, made by
+  // the sandbox manager at each VM start. Required. The guest compares it with
+  // the one the host names in its answer about the slot. It answers another or
+  // an empty one with FAILED_PRECONDITION and the reason volume-wrong-vm, and
+  // does nothing.
+  string vm_run_id = 10;
+  // Id of the attachment that put the volume in the slot: 1 to 128 visible
+  // ASCII characters. The guest compares it and reads nothing else from it. An
+  // id is never used for a second attachment.
+  string attachment_id = 11;
 }
 message MountVolumeResponse {}
 
+// Asks whether the guest could mount a volume at the paths of `entries`. The
+// guest answers for each path what a mount would answer before it looks at a
+// disk, so the call needs no disk in the guest. It changes nothing in the
+// guest. The answer also names the owner a new volume for this guest gets.
+message CheckVolumeMountRequest {
+  // Fields of an older form of this message, dropped as in a mount request.
+  reserved 1, 2;
+  reserved "path", "subpath";
+
+  // The places a mount would name, under the rules of a mount request. Each
+  // path passes when nothing is there, or an empty directory that is not a
+  // mount point.
+  repeated VolumeMountEntry entries = 3;
+  // How long the call may wait for its turn, as `time_left` of a mount
+  // request. A check waits for the call that changes the guest at that time.
+  // A check whose time ends before it has its turn fails with
+  // `volume-deadline-exceeded`: it read nothing of the guest's mounts and
+  // paths. A check that reads them runs to its end, also past this time.
+  optional google.protobuf.Duration time_left = 4;
+}
+message CheckVolumeMountResponse {
+  // The guest's default user: the user a process runs as when its start names
+  // none. A guest that answers always sets it, so an answer without it comes
+  // from a guest that cannot say and is not an answer for root.
+  VolumeOwner owner = 1;
+}
+
+// The numeric user and group the root directory of a volume belongs to.
+message VolumeOwner {
+  uint32 uid = 1;
+  uint32 gid = 2;
+}
+
+// Takes the volume of a slot out of the guest: every mount of the slot's
+// device, each path and then the guest's own mount of the device. The call
+// succeeds only when no mount of the device is left and an exclusive open of
+// the device passes, which says that the guest's kernel has no mount and no
+// exclusive holder of it. A process that holds the device by a plain open is
+// not seen. A repeat succeeds and changes nothing. A mount that is in use
+// stays, and the call fails.
+//
+// When the guest's last sync of the volume did not pass, the call takes every
+// mount off all the same and fails with `volume-unmount-unsaved`, also on each
+// repeat: the volume is out of the guest, and its last writes may be lost.
 message UnmountVolumeRequest {
-  // The slot whose device is mounted at `path`. Any other mount at `path` is
-  // left alone.
+  reserved 2, 4;
+  reserved "path", "counter";
+
+  // The slot whose device is unmounted. A mount of another device is left
+  // alone.
   uint32 slot = 1;
-  string path = 2;
+  // Id of the volume the caller put in the slot, as in a mount.
+  string volume_id = 3;
+  // How long the call may wait for its turn, as `time_left` of a mount
+  // request. An unmount waits as a mount does. An unmount whose time ends
+  // before it has its turn fails with `volume-deadline-exceeded`: it took
+  // nothing off and changed nothing. An unmount that has its turn runs to
+  // its end, also past this time, and answers what it did.
+  optional google.protobuf.Duration time_left = 5;
+  // The VM the caller means: the random UUID, lower case with hyphens, made by
+  // the sandbox manager at each VM start. Required. Checked as in a
+  // mount.
+  string vm_run_id = 6;
+  // Id of the attachment that put the volume in the slot, as in a mount.
+  string attachment_id = 7;
+  // UUID of the file system the caller expects on the slot's device, in the
+  // form a mount takes. The guest reads the device before it takes anything
+  // off, and refuses another file system, or none, with
+  // `volume-filesystem-mismatch`: every mount stays. A repeat of an unmount
+  // that the guest answered "done" still succeeds, whatever the slot carries
+  // now. Absent, the guest compares nothing. A guest from before this field
+  // drops it and unmounts as if it were absent, so the success of a guest does
+  // not show that it compared.
+  optional string filesystem_uuid = 8;
 }
 message UnmountVolumeResponse {}
+
+// Asks the host what it holds in a disk slot of this sandbox. The guest asks
+// before each mount and each unmount and keeps no answer. The call changes
+// nothing on the host.
+message GetVolumeSlotRequest {
+  // Zero-based index of the disk slot, as in a mount request.
+  uint32 slot = 1;
+}
+message GetVolumeSlotResponse {
+  // What the slot holds. Absent is a slot that holds no volume.
+  VolumeSlotContent content = 1;
+  // The VM that runs in this sandbox now, as `vm_run_id` of a mount request.
+  // The guest cannot name its own run, so it takes the host's word for it. An
+  // answer without it is no answer: the call fails with
+  // `volume-slot-unconfirmed`.
+  string vm_run_id = 2;
+}
+
+// Whether the volume in a slot may be mounted.
+enum VolumeSlotState {
+  // The answer does not say. The guest reads it as no answer: nothing
+  // changes, and the call fails with `volume-slot-unconfirmed`.
+  VOLUME_SLOT_STATE_UNSPECIFIED = 0;
+  VOLUME_SLOT_STATE_MOUNTABLE = 1;
+  // The volume is on its way out of the slot.
+  VOLUME_SLOT_STATE_LEAVING = 2;
+}
+
+// The volume in a slot, the attachment that put it there, and whether it may
+// be mounted.
+message VolumeSlotContent {
+  reserved 2;
+  reserved "counter";
+
+  string volume_id = 1;
+  // The guest takes a mount of the volume only on MOUNTABLE and refuses it on
+  // LEAVING with `volume-slot-leaving`. It takes an unmount on both, so the
+  // repeat of an unmount is still taken.
+  //
+  // The guest notes, for each slot, the volume and attachment of the last
+  // unmount it answered "done". It refuses a mount of that volume and
+  // attachment with `volume-slot-leaving`, also on MOUNTABLE, so a mount after
+  // that unmount needs a new attachment id. The note is in the memory of the
+  // guest agent and is gone when the agent starts again. From then on a mount
+  // that waited, or that comes late, mounts nothing after an unmount of the
+  // same volume and attachment only when the host made the state LEAVING
+  // before it sent that unmount and does not make it MOUNTABLE again for that
+  // attachment. That is the host's rule; the guest cannot check it.
+  VolumeSlotState state = 3;
+  // The attachment that put the volume in the slot, as `attachment_id` of a
+  // mount request.
+  string attachment_id = 4;
+}

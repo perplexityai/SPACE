@@ -32,6 +32,9 @@ enum GuestOperation {
   // Mount and unmount the block device of a disk slot at a guest path.
   GUEST_OPERATION_VOLUME_MOUNT = 10;
   GUEST_OPERATION_PROCESS_CONFINEMENT = 11;
+  // The answer of a filesystem flush has a row for each disk of a slot. A
+  // guest names it only when it sends the report.
+  GUEST_OPERATION_VOLUME_FLUSH = 16;
 }
 
 // Individual guest OS settings that a guest agent can apply via ConfigureGuest.

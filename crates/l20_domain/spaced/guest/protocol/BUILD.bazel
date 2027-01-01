@@ -79,6 +79,7 @@ space_rust_test(
         "src/update.rs",
         "src/validate.rs",
         "src/validate/tests.rs",
+        "src/volume_wire_tests.rs",
         "src/wire.rs",
         "src/wire/tests.rs",
     ],
@@ -90,6 +91,7 @@ space_rust_test(
     crate_features = ["default"],
     crate_name = "pplx_space_spaced_guest_protocol",
     crate_root = "src/lib.rs",
+    data = ["//proto:srcs"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l20_domain/spaced/guest/protocol",

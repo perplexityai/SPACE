@@ -5,8 +5,11 @@ fn main() -> anyhow::Result<()> {
         proto_root.clone(),
         pplx_space_spaced_build::protobuf_include_dir()?,
     ];
-    pplx_space_common_proto_build::compile_protos(
+    let out_dir = std::env::var("OUT_DIR")?;
+    pplx_space_common_proto_build::compile_protos_with_descriptor_set(
         tonic_prost_build::configure().boxed(".space.spaced.update.v1.StageRequest.part.header"),
+        // A test reads the numbers of the volume calls from it.
+        &std::path::Path::new(&out_dir).join("volumes_descriptor_set.bin"),
         &[
             proto_root.join("spaced/platform/v1/platform.proto"),
             proto_root.join("spaced/update/v1/update.proto"),

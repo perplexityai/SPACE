@@ -691,7 +691,7 @@ impl Meta for MockBridgeGuest {
         _request: Request<FlushFilesystemsRequest>,
     ) -> Result<Response<FlushFilesystemsResponse>, Status> {
         self.flush_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(Response::new(FlushFilesystemsResponse {}))
+        Ok(Response::new(FlushFilesystemsResponse { volumes: None }))
     }
 }
 

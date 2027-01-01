@@ -119,6 +119,6 @@ impl meta_server::Meta for Meta {
         _: Request<FlushFilesystemsRequest>,
     ) -> Result<Response<FlushFilesystemsResponse>, Status> {
         super::lifecycle::flush(self.flush_slots.clone()).await?;
-        Ok(Response::new(FlushFilesystemsResponse {}))
+        Ok(Response::new(FlushFilesystemsResponse { volumes: None }))
     }
 }

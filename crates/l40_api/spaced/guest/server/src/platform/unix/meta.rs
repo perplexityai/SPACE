@@ -519,7 +519,7 @@ impl BridgeGuestMeta for SpacedGuestService {
             command = "bridge_guest_flush_filesystems",
             "guest filesystems flushed"
         );
-        Ok(Response::new(FlushFilesystemsResponse {}))
+        Ok(Response::new(FlushFilesystemsResponse { volumes: None }))
     }
 }
 

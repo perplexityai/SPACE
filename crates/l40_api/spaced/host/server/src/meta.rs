@@ -330,7 +330,8 @@ impl Meta for SpacedHostService {
             Requirement::Operations(&[GuestOperation::Flush]),
             BridgeGuestOperationBudget::FilesystemFlush(timeout),
             |mut client| async move {
-                let mut request = Request::new(BridgeGuestFlushFilesystemsRequest {});
+                let mut request =
+                    Request::new(BridgeGuestFlushFilesystemsRequest { time_left: None });
                 request.set_timeout(timeout);
                 client.flush_filesystems(request).await
             },
@@ -340,7 +341,9 @@ impl Meta for SpacedHostService {
             command = "flush_guest_filesystems",
             "guest filesystems flushed"
         );
-        Ok(Response::new(FlushGuestFilesystemsResponse {}))
+        Ok(Response::new(FlushGuestFilesystemsResponse {
+            volumes: None,
+        }))
     }
 
     async fn prepare_suspend(
@@ -384,7 +387,8 @@ impl Meta for SpacedHostService {
                 Requirement::Operations(&[GuestOperation::Flush]),
                 BridgeGuestOperationBudget::FilesystemFlush(timeout),
                 |mut client| async move {
-                    let mut request = Request::new(BridgeGuestFlushFilesystemsRequest {});
+                    let mut request =
+                        Request::new(BridgeGuestFlushFilesystemsRequest { time_left: None });
                     request.set_timeout(timeout);
                     client.flush_filesystems(request).await
                 },
@@ -397,7 +401,7 @@ impl Meta for SpacedHostService {
             command = "prepare_suspend",
             "guest filesystems flushed and spaced host bridge guest clients cleared before suspend"
         );
-        Ok(Response::new(PrepareSuspendResponse {}))
+        Ok(Response::new(PrepareSuspendResponse { volumes: None }))
     }
 }
 

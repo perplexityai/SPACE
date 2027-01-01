@@ -78,9 +78,14 @@ service Filesystem {
   rpc GetModifiedFiles(space.spaced.operations.v1.GetModifiedFilesRequest) returns (space.spaced.operations.v1.GetModifiedFilesResponse);
 }
 
-// Requires GUEST_OPERATION_VOLUME_MOUNT; a guest that does not advertise it
-// has no such service.
+// Requires GUEST_OPERATION_VOLUME_MOUNT. A caller reads the operations that
+// the guest advertises and calls this service only when that one is among
+// them. That the service answers does not say that the guest mounts volumes:
+// a guest that does not advertise the operation may serve it and refuse each
+// call.
 service Volumes {
+  // Changes nothing in the guest.
+  rpc CheckMount(space.spaced.volumes.v1.CheckVolumeMountRequest) returns (space.spaced.volumes.v1.CheckVolumeMountResponse);
   rpc Mount(space.spaced.volumes.v1.MountVolumeRequest) returns (space.spaced.volumes.v1.MountVolumeResponse);
   rpc Unmount(space.spaced.volumes.v1.UnmountVolumeRequest) returns (space.spaced.volumes.v1.UnmountVolumeResponse);
 }
@@ -204,5 +209,16 @@ message NotifyResumeResponse {
   bool ready = 2;
 }
 
-message FlushFilesystemsRequest {}
-message FlushFilesystemsResponse {}
+message FlushFilesystemsRequest {
+  // How long the flush may take. A sync that has not ended by then is answered
+  // as not known. Absent, the call ends only after the sync of the root.
+  google.protobuf.Duration time_left = 1;
+}
+// A flush whose sync of the root failed or did not end is a failed call, also
+// when each volume was flushed. Its status details hold this message with the
+// state of each volume and no `unmounted_paths`. The `space-error-reason`
+// metadata is `guest-flush-root-not-known` when a sync of the root still runs,
+// so nothing is known of the root's writes.
+message FlushFilesystemsResponse {
+  space.spaced.volumes.v1.VolumeFlushReport volumes = 1;
+}
