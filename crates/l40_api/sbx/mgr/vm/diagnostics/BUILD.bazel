@@ -30,6 +30,7 @@ space_rust_library(
         "//crates/l20_domain/host/layout:lib",
         "//crates/l20_domain/spaced/guest/protocol:lib",
         "@crates//:libc-0.2.189",
+        "@crates//:nix-0.31.3",
         "@crates//:serde_json-1.0.157",
         "@crates//:tokio-1.53.3",
         "@crates//:tokio-util-0.7.19",

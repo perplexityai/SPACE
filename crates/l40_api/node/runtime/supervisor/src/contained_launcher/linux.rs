@@ -100,7 +100,13 @@ fn prepare_and_exec(config: &Config, stream: &mut Option<UnixStream>) -> Result<
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&config.network_namespace)
         .map_err(io("open network namespace"))?;
-    let output = open_runtime_output(&config.output)?;
+    let pipes = config
+        .root
+        .join(pplx_space_host_layout::paths::CLOUD_HYPERVISOR_PIPE_DIR);
+    let output = match config.output.file_name() {
+        Some(name) if config.output.parent() == Some(&pipes) => open_runtime_pipe(&root, name)?,
+        _ => open_runtime_output(&config.output)?,
+    };
     let registration = open_registration_directory(&config.registration_directory, config.uid)?;
     let procs = config.cgroup.join("cgroup.procs");
     std::fs::write(procs, "0").map_err(io("join runtime cgroup"))?;
@@ -447,6 +453,56 @@ fn open_runtime_output(path: &Path) -> Result<File, Error> {
     output
         .persist(path)
         .map_err(|error| io("publish runtime output")(error.error))
+}
+
+/// node-manager mounted a private tmpfs for the runtime's output, but the
+/// sandbox owns it. Pin it under the verified root, prove it is that mount and
+/// create a fresh root-owned FIFO there. This end stays open for reading too,
+/// so a write never blocks or fails for want of a reader: a full pipe returns
+/// EAGAIN, and Cloud Hypervisor drops that output.
+fn open_runtime_pipe(root: &File, name: &std::ffi::OsStr) -> Result<File, Error> {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::statfs::{TMPFS_MAGIC, fstatfs};
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+    let pinned = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let pipes = openat(
+        root,
+        pplx_space_host_layout::paths::CLOUD_HYPERVISOR_PIPE_DIR,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | pinned,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(sys("open runtime pipe directory"))?;
+    let mounted = pipes
+        .metadata()
+        .map_err(io("inspect runtime pipe directory"))?;
+    if fstatfs(&pipes)
+        .map_err(sys("inspect runtime pipe filesystem"))?
+        .filesystem_type()
+        != TMPFS_MAGIC
+        || mounted.dev() == root.metadata().map_err(io("inspect isolation root"))?.dev()
+    {
+        return Err(Error::Invalid("runtime pipe directory is not its mount"));
+    }
+    nix::unistd::mkfifoat(&pipes, name, Mode::S_IRUSR | Mode::S_IWUSR)
+        .map_err(sys("create runtime output pipe"))?;
+    let pipe = openat(
+        &pipes,
+        name,
+        OFlag::O_RDWR | OFlag::O_NONBLOCK | pinned,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(sys("open runtime output pipe"))?;
+    let metadata = pipe.metadata().map_err(io("inspect runtime output pipe"))?;
+    if !metadata.file_type().is_fifo() || metadata.uid() != 0 || metadata.nlink() != 1 {
+        return Err(Error::Invalid("runtime output pipe was replaced"));
+    }
+    let reader = Gid::from_raw(pplx_space_host_layout::identities::groups::SPACE_SBXMGR.gid);
+    nix::unistd::fchown(&pipe, None, Some(reader)).map_err(sys("share runtime output pipe"))?;
+    pipe.set_permissions(std::fs::Permissions::from_mode(0o640))
+        .map_err(io("share runtime output pipe"))?;
+    Ok(pipe)
 }
 
 fn open_registration_directory(path: &Path, sandbox_uid: u32) -> Result<File, Error> {

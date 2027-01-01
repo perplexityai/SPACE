@@ -824,7 +824,7 @@ pub struct SandboxWatchdog {
     expected_route_verification_key_generation: Arc<AtomicU64>,
     feature_flags: pplx_space_feature_flags::FeatureFlagClient,
     node_manager: NodeManagerConnector,
-    vm_outputs: crate::vm_diagnostics::VmOutputReaders,
+    vm_outputs: Arc<crate::vm_diagnostics::VmOutputReaders>,
     restored_guests: crate::vm_diagnostics::RestoredGuests,
 }
 
@@ -910,7 +910,10 @@ impl SandboxWatchdog {
             drain_state,
         );
         let restored_guests = crate::vm_diagnostics::RestoredGuests::default();
-        let host_reads = diagnostics::host_reads();
+        let vm_outputs = Arc::new(crate::vm_diagnostics::VmOutputReaders::new(
+            shutdown_token.child_token(),
+        ));
+        let host_reads = diagnostics::host_reads(&vm_outputs);
         if pplx_space_observability::metrics_enabled() {
             task_tracker.spawn(vm_memory::run(
                 Arc::clone(&sidecars),
@@ -942,7 +945,7 @@ impl SandboxWatchdog {
             expected_route_verification_key_generation,
             feature_flags,
             node_manager,
-            vm_outputs: crate::vm_diagnostics::VmOutputReaders::new(shutdown_token.child_token()),
+            vm_outputs,
             restored_guests,
         }
     }

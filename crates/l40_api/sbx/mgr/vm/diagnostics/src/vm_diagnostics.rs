@@ -6,15 +6,16 @@
 //!
 //! - Firecracker's metrics flushes, from a FIFO node-manager creates in the
 //!   jail, become the node-wide `sandbox.firecracker.*` metrics.
-//! - Firecracker's ERROR log lines, tailed from its log file, are re-logged
-//!   here with `sandbox_id`. WARN, INFO and DEBUG lines are not; the
-//!   watchdog's failure-time tail of the file still captures them.
+//! - Firecracker's ERROR log lines, from its file or FIFO, are re-logged
+//!   here with `sandbox_id`. WARN, INFO and DEBUG lines are not;
+//!   the watchdog can still include them in a failure-time tail.
 //! - spaced's WARN and ERROR callsites arrive on the health probe's Ping and
 //!   are re-logged by [`forward_guest_diagnostics`].
 //!
-//! Nothing here can slow a VM. Firecracker opens its FIFO non-blocking and
-//! drops, and counts, a flush the reader has not drained; the log is read in
-//! bounded chunks, and the shared poll reads only regular files. Re-logging is
+//! Firecracker opens its FIFOs non-blocking and drops, and counts, writes
+//! the reader has not drained. node-manager puts both FIFOs, or Cloud
+//! Hypervisor's output FIFO, on a per-jail tmpfs, so a write never waits on
+//! the jail filesystem. The log is read in bounded chunks. Re-logging is
 //! rate limited per sandbox, and the metrics carry no sandbox id.
 //!
 //! Each running VM has one task, which reads its metrics FIFO without the
@@ -27,17 +28,64 @@ mod firecracker_metrics;
 mod guest;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use pplx_space_host_layout::paths::{FIRECRACKER_LOG_FILE, FIRECRACKER_METRICS_FIFO, jail_root};
+use pplx_space_host_layout::paths::{
+    CLOUD_HYPERVISOR_OUTPUT_FIFO, CLOUD_HYPERVISOR_PIPE_DIR, FIRECRACKER_LOG_FIFO,
+    FIRECRACKER_LOG_FILE, FIRECRACKER_METRICS_FIFO, FIRECRACKER_PIPE_DIR,
+    cloud_hypervisor_jail_root, jail_root,
+};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::AbortOnDropHandle;
 
 pub use guest::{RestoredGuests, forward_guest_diagnostics};
+
+/// The metrics FIFO and log of one launch. node-manager creates the log FIFO
+/// last, so only a complete pipe directory has it, and both outputs follow it.
+/// `None` when that FIFO cannot be looked up or opened: nothing is registered,
+/// so the next attach of the same process retries it.
+fn outputs(
+    jail_root: &Path,
+    started_at: SystemTime,
+) -> Option<(Option<PathBuf>, firecracker_log::LogTail)> {
+    let pipes = jail_root.join(FIRECRACKER_PIPE_DIR);
+    let log_fifo = pipes.join(FIRECRACKER_LOG_FIFO);
+    if !log_fifo.try_exists().ok()? {
+        let log = jail_root.join(FIRECRACKER_LOG_FILE);
+        let tail = firecracker_log::LogTail::new(log, started_at);
+        return Some((Some(jail_root.join(FIRECRACKER_METRICS_FIFO)), tail));
+    }
+    let tail = firecracker_log::LogTail::firecracker_pipe(log_fifo, started_at)?;
+    Some((Some(pipes.join(FIRECRACKER_METRICS_FIFO)), tail))
+}
+
+/// Cloud Hypervisor's output, read only from the pipe directory: without it,
+/// its log is a root-only file. It has no metrics FIFO.
+fn cloud_hypervisor_outputs(
+    sandbox_id: &str,
+    started_at: SystemTime,
+) -> Option<(Option<PathBuf>, firecracker_log::LogTail)> {
+    let fifo = cloud_hypervisor_jail_root(sandbox_id)
+        .join(CLOUD_HYPERVISOR_PIPE_DIR)
+        .join(CLOUD_HYPERVISOR_OUTPUT_FIFO);
+    if !fifo.exists() {
+        return None;
+    }
+    firecracker_log::LogTail::unparsed_pipe(fifo, started_at).map(|tail| (None, tail))
+}
+
+/// A log pipe's retained bytes, by who can write them.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PipeTail {
+    /// Firecracker's own log.
+    Firecracker(Vec<u8>),
+    /// Cloud Hypervisor's output, which guest serial output shares.
+    GuestWritable(Vec<u8>),
+}
 
 /// How often the logs are tailed and a closed metrics FIFO reopened. An attach
 /// also wakes the log poll, so a new sandbox's log is read without waiting.
@@ -69,7 +117,7 @@ impl std::fmt::Debug for VmOutputReaders {
 struct Reader {
     runtime_pid: u32,
     log: Arc<LogRegistration>,
-    _metrics: AbortOnDropHandle<()>,
+    _metrics: Option<AbortOnDropHandle<()>>,
 }
 
 impl Drop for Reader {
@@ -87,7 +135,7 @@ struct LogRegistration {
     /// The admission lock: set under it on retirement, and held by the poll
     /// while it accepts a read, never while it reads.
     retired: Mutex<bool>,
-    /// Locked only by the log poll, so attach and detach never wait on a read.
+    /// Only the log poll waits for this lock. Evidence collection tries it once.
     state: Mutex<VmLog>,
 }
 
@@ -104,7 +152,7 @@ impl LogRegistration {
     }
 
     /// Accept `read` unless the registration was retired since: the read may
-    /// have raced a detach or a replace, and a replacement reads the log itself.
+    /// have raced a detach or a replace. Never forward the retired VM's bytes.
     fn admit(&self, state: &mut VmLog, read: firecracker_log::LogRead) {
         let retired = lock(&self.retired);
         if *retired {
@@ -145,27 +193,64 @@ impl VmOutputReaders {
         }
     }
 
-    /// Start reading a sandbox's Firecracker outputs. A sandbox already read
-    /// for the same Firecracker process keeps its reader; a new process (a
-    /// restart or a restore) gets a fresh one, and its log is read without
-    /// waiting for the next tick. A sandbox with no jail on this host has
-    /// nothing to read.
+    /// Start reading a sandbox's VMM outputs. A sandbox already read for the
+    /// same VMM process keeps its reader; a new process (a restart or a
+    /// restore) gets a fresh one, and its log is read without waiting for the
+    /// next tick. A sandbox with no readable output on this host has nothing
+    /// to read.
     pub async fn attach(&self, sandbox_id: &str, runtime_pid: Option<u32>) {
         let Some(runtime_pid) = runtime_pid else {
             return;
         };
         let jail_root = jail_root(sandbox_id);
-        if !tokio::fs::metadata(&jail_root)
-            .await
-            .is_ok_and(|metadata| metadata.is_dir())
-        {
-            return;
-        }
-        self.attach_at(sandbox_id, runtime_pid, jail_root);
+        let id = sandbox_id.to_string();
+        let started_at = self.started_at;
+        let prepared = tokio::task::spawn_blocking(move || {
+            if jail_root.is_dir() {
+                outputs(&jail_root, started_at)
+            } else {
+                cloud_hypervisor_outputs(&id, started_at)
+            }
+        })
+        .await;
+        let prepared = prepared.unwrap_or_else(|error| {
+            tracing::warn!(sandbox_id, %error, "could not attach VM diagnostics");
+            None
+        });
+        self.register(sandbox_id, runtime_pid, prepared);
     }
 
-    /// [`Self::attach`] for a jail that exists at `jail_root`.
+    /// [`Self::attach`] for a jail that exists at `jail_root`. Opens the log
+    /// pipe synchronously; production async callers use [`Self::attach`].
     pub fn attach_at(&self, sandbox_id: &str, runtime_pid: u32, jail_root: PathBuf) {
+        let prepared = outputs(&jail_root, self.started_at);
+        self.register(sandbox_id, runtime_pid, prepared);
+    }
+
+    /// A bounded snapshot, never a second consumer of the pipe. Do not wait
+    /// behind a regular file read on the shared poll.
+    pub fn pipe_tail(&self, sandbox_id: &str, runtime_pid: u32) -> Option<PipeTail> {
+        let log = {
+            let readers = lock(&self.readers);
+            let reader = readers.get(sandbox_id)?;
+            if reader.runtime_pid != runtime_pid {
+                return None;
+            }
+            Arc::clone(&reader.log)
+        };
+        let state = log.state.try_lock().ok()?;
+        if *lock(&log.retired) {
+            return None;
+        }
+        state.tail.pipe_tail()
+    }
+
+    fn register(
+        &self,
+        sandbox_id: &str,
+        runtime_pid: u32,
+        prepared: Option<(Option<PathBuf>, firecracker_log::LogTail)>,
+    ) {
         let mut readers = lock(&self.readers);
         if readers
             .get(sandbox_id)
@@ -173,16 +258,21 @@ impl VmOutputReaders {
         {
             return;
         }
-        let metrics = tokio::spawn(read_metrics(
-            jail_root.join(FIRECRACKER_METRICS_FIFO),
-            self.shutdown.child_token(),
-        ));
+        // A new process retires the previous one's reader even when its own
+        // outputs cannot be read.
+        let Some((metrics, tail)) = prepared else {
+            readers.remove(sandbox_id);
+            return;
+        };
+        let metrics = metrics.map(|fifo| {
+            AbortOnDropHandle::new(tokio::spawn(read_metrics(
+                fifo,
+                self.shutdown.child_token(),
+            )))
+        });
         let log = VmLog {
             sandbox_id: sandbox_id.to_string(),
-            tail: firecracker_log::LogTail::new(
-                jail_root.join(FIRECRACKER_LOG_FILE),
-                self.started_at,
-            ),
+            tail,
             budget: LogBudget::new(),
         };
         readers.insert(
@@ -193,7 +283,7 @@ impl VmOutputReaders {
                     retired: Mutex::new(false),
                     state: Mutex::new(log),
                 }),
-                _metrics: AbortOnDropHandle::new(metrics),
+                _metrics: metrics,
             },
         );
         drop(readers);

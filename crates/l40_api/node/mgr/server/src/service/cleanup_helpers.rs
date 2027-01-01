@@ -1285,12 +1285,13 @@ fn cleanup_runtime_artifacts_with(
     Ok(actions)
 }
 
-pub(super) const JAIL_BIND_NAMES: [&str; 5] = [
+pub(super) const JAIL_BIND_NAMES: [&str; 6] = [
     "rootfs.ext4",
     "memory",
     super::snapshots::ENC_SNAPSHOT_JAIL_SUBDIR,
     "state/encsnap",
     "state",
+    pplx_space_host_layout::paths::CLOUD_HYPERVISOR_PIPE_DIR,
 ];
 
 #[derive(Debug, thiserror::Error)]

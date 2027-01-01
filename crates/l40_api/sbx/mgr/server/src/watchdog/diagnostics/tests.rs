@@ -779,3 +779,18 @@ async fn cgroup_parent_is_the_mount_when_present_and_the_host_path_otherwise() {
         jailer_cgroup_path(&sandbox_id)
     );
 }
+
+/// A pipe's tail is its newest window; one cut from a longer buffer drops the
+/// partial line the cut starts in.
+#[test]
+fn pipe_lines_keep_the_newest_window() {
+    let newest = "2026-10-19T00:00:00 [anonymous-instance:main:ERROR] from the guest\n";
+    let bytes = format!("{}{newest}", "older\n".repeat(CONSOLE_TAIL_MAX_BYTES));
+    let text = pipe_lines(bytes.as_bytes(), GUEST_CONSOLE_TAIL).unwrap();
+    assert!(text.starts_with("older\n") && text.ends_with(newest));
+    assert!(text.len() <= CONSOLE_TAIL_MAX_BYTES);
+    assert_eq!(
+        pipe_lines(b"a\nb\n", GUEST_CONSOLE_TAIL).as_deref(),
+        Some("a\nb\n")
+    );
+}

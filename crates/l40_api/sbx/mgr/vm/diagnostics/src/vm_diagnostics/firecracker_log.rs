@@ -2,9 +2,9 @@
 //! `<time> [<instance>:<thread>:<LEVEL>] <message>`.
 //!
 //! Only ERROR lines are re-logged. Firecracker warns on every snapshot restore,
-//! so WARN lines stay in the file, where the watchdog's failure-time tail of it
-//! still reads them. One ERROR is expected and logged at DEBUG instead: the
-//! "Device not found" answer to `GET /balloon` on a VM without a balloon
+//! so WARN lines stay in the diagnostic tail. One ERROR is expected and
+//! logged at DEBUG instead: the "Device not found" answer to `GET /balloon`
+//! on a VM without a balloon
 //! device, which node-manager probes before every snapshot pause. Firecracker
 //! gives missing drives and network interfaces the same message, so it is
 //! expected only when the API request before it, which Firecracker logs at
@@ -13,13 +13,13 @@
 //! poll's blocking job, never on the runtime.
 //!
 //! That one job reads every VM's log, and the jail is the sandbox's to write,
-//! so the shared poll reads only regular files. The path is opened without
-//! blocking and without following a final symlink (Firecracker creates the
-//! file itself), and anything that is not a regular file is skipped for that
-//! poll: a FIFO or device there cannot hold up the other VMs' logs.
+//! so both opens are nonblocking and reject final symlinks. Only the dedicated
+//! pipe path accepts a FIFO. Pin it at attach so a late poll cannot consume
+//! the next VM's bytes after the jail has been replaced.
 
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -47,6 +47,9 @@ pub(super) struct LogRead {
 
 pub(super) struct LogTail {
     path: PathBuf,
+    pipe: Option<(std::fs::File, VecDeque<u8>)>,
+    /// Whether lines are Firecracker's own, to re-log.
+    parsed: bool,
     readers_started_at: SystemTime,
     /// Where the next read starts; `None` until the file is first seen.
     offset: Option<u64>,
@@ -59,6 +62,8 @@ impl LogTail {
     pub(super) fn new(path: PathBuf, readers_started_at: SystemTime) -> Self {
         Self {
             path,
+            pipe: None,
+            parsed: true,
             readers_started_at,
             offset: None,
             partial: Vec::new(),
@@ -66,9 +71,57 @@ impl LogTail {
         }
     }
 
-    /// Read what is new in the log, changing nothing: the read is applied by
-    /// [`Self::accept_read`]. `None` when there is no regular file to read.
+    /// Firecracker's log FIFO, whose lines are re-logged.
+    pub(super) fn firecracker_pipe(path: PathBuf, readers_started_at: SystemTime) -> Option<Self> {
+        Self::pipe(path, readers_started_at, true)
+    }
+
+    /// Cloud Hypervisor's output FIFO. Guest serial output shares it, so its
+    /// bytes are kept for watchdog reports but never re-logged.
+    pub(super) fn unparsed_pipe(path: PathBuf, readers_started_at: SystemTime) -> Option<Self> {
+        Self::pipe(path, readers_started_at, false)
+    }
+
+    /// Pinned once opened. A failure is logged and registers nothing, so the
+    /// next attach of the same process retries.
+    fn pipe(path: PathBuf, readers_started_at: SystemTime, parsed: bool) -> Option<Self> {
+        let Some(pipe) = open_pipe(&path) else {
+            tracing::warn!(path = %path.display(), "could not open the VMM output pipe");
+            return None;
+        };
+        Some(Self {
+            pipe: Some((pipe, VecDeque::new())),
+            parsed,
+            ..Self::new(path, readers_started_at)
+        })
+    }
+
+    pub(super) fn pipe_tail(&self) -> Option<super::PipeTail> {
+        let (_, bytes) = self.pipe.as_ref()?;
+        let bytes = bytes.iter().copied().collect();
+        Some(if self.parsed {
+            super::PipeTail::Firecracker(bytes)
+        } else {
+            super::PipeTail::GuestWritable(bytes)
+        })
+    }
+
+    /// A FIFO read consumes bytes. Only the attached registration may keep them.
     pub(super) fn read(&self) -> Option<LogRead> {
+        if let Some((file, _)) = &self.pipe {
+            let mut chunk = Vec::new();
+            // A nonblocking read may return WouldBlock *after* draining data.
+            if let Err(error) = file.take(MAX_READ_BYTES).read_to_end(&mut chunk)
+                && error.kind() != std::io::ErrorKind::WouldBlock
+            {
+                return None;
+            }
+            return (!chunk.is_empty()).then_some(LogRead {
+                start: 0,
+                restarted: false,
+                chunk,
+            });
+        }
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -111,8 +164,16 @@ impl LogTail {
             self.partial.clear();
             self.after_balloon_read = false;
         }
-        self.offset = Some(read.start + read.chunk.len() as u64);
-        self.accept(sandbox_id, &read.chunk, budget);
+        if let Some((_, bytes)) = &mut self.pipe {
+            let excess = (bytes.len() + read.chunk.len()).saturating_sub(MAX_READ_BYTES as usize);
+            bytes.drain(..excess);
+            bytes.extend(&read.chunk);
+        } else {
+            self.offset = Some(read.start + read.chunk.len() as u64);
+        }
+        if self.parsed {
+            self.accept(sandbox_id, &read.chunk, budget);
+        }
     }
 
     fn accept(&mut self, sandbox_id: &str, mut bytes: &[u8], budget: &mut LogBudget) {
@@ -148,6 +209,20 @@ impl LogTail {
         }
         forward_error(sandbox_id, message, budget);
     }
+}
+
+/// Open a jail FIFO for reading without waiting for a writer. The sandbox can
+/// replace both its name and its directory, so neither may be a symlink.
+pub(super) fn open_pipe(path: &std::path::Path) -> Option<std::fs::File> {
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::Mode;
+    let pinned = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let directory = open(path.parent()?, OFlag::O_DIRECTORY | pinned, Mode::empty()).ok()?;
+    let name = path.file_name()?;
+    openat(&directory, name, OFlag::O_NONBLOCK | pinned, Mode::empty())
+        .ok()
+        .map(std::fs::File::from)
+        .filter(|file| file.metadata().is_ok_and(|meta| meta.file_type().is_fifo()))
 }
 
 fn created_since(metadata: &std::fs::Metadata, instant: SystemTime) -> bool {

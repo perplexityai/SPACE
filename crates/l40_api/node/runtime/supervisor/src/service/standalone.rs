@@ -225,7 +225,11 @@ fn standalone_config_for_environment(
         .join("root");
     // Paths are locators from node-manager, not executable arguments supplied
     // by a guest. Keep control access private to the VM identity and node-manager.
-    if Path::new(&req.console_path) != root.join("console.log") {
+    let piped = root
+        .join(pplx_space_host_layout::paths::CLOUD_HYPERVISOR_PIPE_DIR)
+        .join(pplx_space_host_layout::paths::CLOUD_HYPERVISOR_OUTPUT_FIFO);
+    let output = Path::new(&req.console_path);
+    if output != root.join("console.log") && output != piped {
         return Err(Status::invalid_argument(
             "runtime output must be inside its isolation root",
         ));

@@ -12,7 +12,7 @@ const FIRECRACKER_LAUNCH_READINESS_POLL: Duration = Duration::from_millis(1);
 const FIRECRACKER_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 /// How much of each output stream a timed-out jailer left behind to report.
 const JAILER_OUTPUT_TAIL_BYTES: usize = 1024;
-/// How much of Firecracker's log file to capture on launch failure.
+/// How much of Firecracker's log to capture on launch failure.
 const FIRECRACKER_DIAG_TAIL_BYTES: usize = 4096;
 
 fn read_firecracker_pidfile(pid_file: &str) -> Option<String> {
@@ -398,6 +398,8 @@ pub fn launch_via_jailer(config: JailerLaunch<'_>) -> Result<u32, String> {
     } = config;
 
     let pid_file = format!("{chroot_base_dir}/firecracker/{sandbox_id}/root/firecracker.pid");
+    let launch_log = firecracker_chroot_log_path(chroot_base_dir, sandbox_id, fc_log_path)
+        .and_then(LaunchLog::open);
     let jailer_args = jailer_args(JailerArgs {
         sandbox_id,
         firecracker_bin,
@@ -436,24 +438,12 @@ pub fn launch_via_jailer(config: JailerLaunch<'_>) -> Result<u32, String> {
     let pid = match pid_result {
         Ok(pid) => pid,
         Err(error) => {
-            log_firecracker_launch_diagnostics(
-                sandbox_id,
-                chroot_base_dir,
-                fc_log_path,
-                None,
-                &error,
-            );
+            log_firecracker_launch_diagnostics(sandbox_id, launch_log.as_ref(), None, &error);
             return Err(error);
         }
     };
     if let Err(error) = wait_for_firecracker_api_socket(sandbox_id, chroot_base_dir) {
-        log_firecracker_launch_diagnostics(
-            sandbox_id,
-            chroot_base_dir,
-            fc_log_path,
-            Some(pid),
-            &error,
-        );
+        log_firecracker_launch_diagnostics(sandbox_id, launch_log.as_ref(), Some(pid), &error);
         return Err(error);
     }
 
@@ -484,6 +474,57 @@ fn firecracker_chroot_log_path(
     )
 }
 
+/// Firecracker's log as launch diagnostics read it. A FIFO's bytes are gone
+/// once its last descriptor closes, as when Firecracker exits before it is
+/// ready and before sandbox-manager attaches, so its read end is held from
+/// before the launch until the launch settles.
+enum LaunchLog {
+    File(std::path::PathBuf),
+    Pipe(std::fs::File),
+}
+
+impl LaunchLog {
+    /// Through its directory, as sandbox-manager opens it: neither the pipe
+    /// directory nor the FIFO may be a symlink to another jail's, and a
+    /// symlinked directory yields no log at all.
+    fn open(path: std::path::PathBuf) -> Option<Self> {
+        use nix::fcntl::{OFlag, open, openat};
+        use std::os::unix::fs::FileTypeExt as _;
+        let pinned = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let mode = nix::sys::stat::Mode::empty();
+        let directory = open(path.parent()?, OFlag::O_DIRECTORY | pinned, mode).ok()?;
+        let pipe = openat(
+            &directory,
+            path.file_name()?,
+            OFlag::O_NONBLOCK | pinned,
+            mode,
+        )
+        .ok()
+        .map(std::fs::File::from)
+        .filter(|file| file.metadata().is_ok_and(|meta| meta.file_type().is_fifo()));
+        Some(pipe.map_or(Self::File(path), Self::Pipe))
+    }
+
+    fn tail(&self, max_bytes: usize) -> Option<String> {
+        let pipe = match self {
+            Self::File(path) => return read_bounded_file_tail(path, max_bytes),
+            Self::Pipe(pipe) => pipe,
+        };
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        // Stops at WouldBlock, or at end of file once Firecracker has exited;
+        // the bound only matters if Firecracker keeps writing.
+        let _ = pipe.take(1 << 20).read_to_end(&mut bytes);
+        bytes.drain(..bytes.len().saturating_sub(max_bytes));
+        trimmed_tail(&bytes)
+    }
+}
+
+fn trimmed_tail(bytes: &[u8]) -> Option<String> {
+    let trimmed = String::from_utf8_lossy(bytes).trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 fn read_bounded_file_tail(path: &std::path::Path, max_bytes: usize) -> Option<String> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -507,20 +548,17 @@ fn read_bounded_file_tail(path: &std::path::Path, max_bytes: usize) -> Option<St
     let capacity = usize::try_from(len.min(max_bytes_u64)).unwrap_or(max_bytes);
     let mut buf = Vec::with_capacity(capacity);
     file.take(max_bytes_u64).read_to_end(&mut buf).ok()?;
-    let trimmed = String::from_utf8_lossy(&buf).trim().to_owned();
-    (!trimmed.is_empty()).then_some(trimmed)
+    trimmed_tail(&buf)
 }
 
 fn log_firecracker_launch_diagnostics(
     sandbox_id: &str,
-    chroot_base_dir: &str,
-    fc_log_path: &str,
+    launch_log: Option<&LaunchLog>,
     pid: Option<u32>,
     error: &str,
 ) {
     let pid_alive = pid.map(crate::launch::is_pid_alive);
-    let fc_log_tail = firecracker_chroot_log_path(chroot_base_dir, sandbox_id, fc_log_path)
-        .and_then(|path| read_bounded_file_tail(&path, FIRECRACKER_DIAG_TAIL_BYTES));
+    let fc_log_tail = launch_log.and_then(|log| log.tail(FIRECRACKER_DIAG_TAIL_BYTES));
 
     tracing::warn!(
         sandbox_id,

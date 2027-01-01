@@ -49,6 +49,20 @@ pub mod paths {
     pub const FIRECRACKER_JAIL_DIR: &str = "/space/cache/firecracker/jails";
     /// Firecracker's log file, in its jail root.
     pub const FIRECRACKER_LOG_FILE: &str = "fc.log";
+    /// Separate from the seekable log so older readers never block on a pipe.
+    pub const FIRECRACKER_LOG_FIFO: &str = "fc-log.fifo";
+    /// A per-jail tmpfs holding Firecracker's output FIFOs. A pipe write
+    /// updates its inode's times, which on btrfs can wait for filesystem-wide
+    /// metadata space; on tmpfs it cannot. Firecracker jails do not otherwise
+    /// use `state`, and every node-manager's cleanup detaches that name, so a
+    /// rolled-back node-manager still removes these jails.
+    pub const FIRECRACKER_PIPE_DIR: &str = "state";
+    /// The same tmpfs in a Cloud Hypervisor jail, whose `state` holds
+    /// snapshots.
+    pub const CLOUD_HYPERVISOR_PIPE_DIR: &str = "pipes";
+    /// Cloud Hypervisor's stdout and stderr in [`CLOUD_HYPERVISOR_PIPE_DIR`], replacing
+    /// `console.log` in its jail root.
+    pub const CLOUD_HYPERVISOR_OUTPUT_FIFO: &str = "console.fifo";
     /// The FIFO Firecracker writes its metrics flushes to, in its jail root.
     pub const FIRECRACKER_METRICS_FIFO: &str = "fc-metrics.fifo";
 
@@ -57,6 +71,12 @@ pub mod paths {
     pub fn jail_root(sandbox_id: &str) -> PathBuf {
         PathBuf::from(format!(
             "{FIRECRACKER_JAIL_DIR}/firecracker/{sandbox_id}/root"
+        ))
+    }
+    /// A Cloud Hypervisor sandbox's isolation root.
+    pub fn cloud_hypervisor_jail_root(sandbox_id: &str) -> PathBuf {
+        PathBuf::from(format!(
+            "{FIRECRACKER_JAIL_DIR}/cloud-hypervisor/{sandbox_id}/root"
         ))
     }
     /// Template artifact directory root.
