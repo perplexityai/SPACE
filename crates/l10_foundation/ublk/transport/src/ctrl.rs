@@ -1147,5 +1147,17 @@ mod tests;
 
 #[cfg(test)]
 mod added_tests;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "not every part of the scripted port is used by the tests of other crates"
+    )
+)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "the scripted port is test code, also when the feature builds it"
+)]
 pub(crate) mod scripted_port;

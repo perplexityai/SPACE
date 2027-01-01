@@ -5,9 +5,10 @@ exports_files(
     visibility = ["//bazel:__pkg__"],
 )
 
-# Of the crates of other packages, only the one that ends a device, //crates/l10_foundation/disk/device/end, may use the library. The visibility of lib, unit_test and integration_capability names this package, and that of lib also names that one; Bazel also lets //bazel see them, because the macros _space_rust_library and _space_rust_test of bazel/rust.bzl make them. A target in the package of another crate that names the library does not build.
+# Of the crates of other packages, only the one that ends a device, //crates/l10_foundation/disk/device/end, and the one that serves a disk, //crates/l10_foundation/disk/serve, may use the library. The visibility of lib, unit_test and integration_capability names this package, and that of lib also names those two; Bazel also lets //bazel see them, because the macros _space_rust_library and _space_rust_test of bazel/rust.bzl make them. A target in the package of another crate that names the library does not build.
 # gazelle:rust_visibility //crates/l10_foundation/ublk/transport:__pkg__
 # gazelle:rust_visibility //crates/l10_foundation/disk/device/end:__pkg__
+# gazelle:rust_visibility //crates/l10_foundation/disk/serve:__pkg__
 
 space_rust_library(
     name = "lib",
@@ -20,6 +21,7 @@ space_rust_library(
         "src/ctrl/io_buf.rs",
         "src/ctrl/port.rs",
         "src/ctrl/ring_port.rs",
+        "src/ctrl/scripted_port.rs",
         "src/ctrl/uring_ring.rs",
         "src/dev.rs",
         "src/devnode.rs",
@@ -44,6 +46,7 @@ space_rust_library(
         "src/server_lock.rs",
         "src/slot.rs",
         "src/target.rs",
+        "src/test_support.rs",
         "src/ublk_caps.rs",
         "src/uring.rs",
         "src/wait.rs",
@@ -51,14 +54,91 @@ space_rust_library(
     aliases = {
         "//crates/l10_foundation/ublk/uapi:lib": "pplx_space_ublk_uapi",
     },
-    crate_features = ["default"],
+    crate_features = [
+        "default",
+        "test-support",
+    ],
     crate_name = "pplx_space_ublk_transport",
     crate_root = "src/lib.rs",
     edition = "2024",
+    # :lib leaves out the test-support feature that Gazelle lists for the
+    # package's tests; :lib_test_support keeps it.
+    strip_test_support = True,
     visibility = [
         "//crates/l10_foundation/disk/device/end:__pkg__",
+        "//crates/l10_foundation/disk/serve:__pkg__",
         "//crates/l10_foundation/ublk/transport:__pkg__",  # keep
     ],
+    deps = [
+        "//crates/l10_foundation/ublk/uapi:lib",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:libc-0.2.189",
+            "@crates//:nix-0.31.3",
+            "@crates//:sha2-0.11.0",
+            "@crates//:thiserror-2.0.20",
+            "@crates//:tokio-1.53.3",
+            "@crates//:tracing-0.1.44",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_library(
+    name = "lib_test_support",
+    # Stand-ins for the kernel and the queue workers: for the tests of
+    # //crates/l10_foundation/disk/serve only.
+    testonly = True,
+    srcs = [
+        "src/claim.rs",
+        "src/claim_place.rs",
+        "src/ctrl.rs",
+        "src/ctrl/control_file.rs",
+        "src/ctrl/delete.rs",
+        "src/ctrl/io_buf.rs",
+        "src/ctrl/port.rs",
+        "src/ctrl/ring_port.rs",
+        "src/ctrl/scripted_port.rs",
+        "src/ctrl/uring_ring.rs",
+        "src/dev.rs",
+        "src/devnode.rs",
+        "src/end_device.rs",
+        "src/end_device/answer.rs",
+        "src/end_device/reading.rs",
+        "src/errno.rs",
+        "src/failure.rs",
+        "src/flush.rs",
+        "src/impls.rs",
+        "src/impls/file_target.rs",
+        "src/in_flight.rs",
+        "src/io_buffer.rs",
+        "src/lib.rs",
+        "src/linux_cap.rs",
+        "src/probe.rs",
+        "src/queue.rs",
+        "src/queue/ring.rs",
+        "src/queue/uring_ring.rs",
+        "src/queue_thread.rs",
+        "src/served.rs",
+        "src/server_lock.rs",
+        "src/slot.rs",
+        "src/target.rs",
+        "src/test_support.rs",
+        "src/ublk_caps.rs",
+        "src/uring.rs",
+        "src/wait.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/ublk/uapi:lib": "pplx_space_ublk_uapi",
+    },
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_ublk_transport",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//crates/l10_foundation/disk/serve:__pkg__"],  # keep
     deps = [
         "//crates/l10_foundation/ublk/uapi:lib",
     ] + select({
@@ -118,6 +198,7 @@ space_rust_test(
         "src/server_lock/added_tests.rs",
         "src/slot.rs",
         "src/target.rs",
+        "src/test_support.rs",
         "src/ublk_caps.rs",
         "src/ublk_caps/added_tests.rs",
         "src/ublk_caps/tests.rs",
@@ -129,7 +210,10 @@ space_rust_test(
         "//crates/l10_foundation/ublk/uapi:lib": "pplx_space_ublk_uapi",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    crate_features = ["default"],
+    crate_features = [
+        "default",
+        "test-support",
+    ],
     crate_name = "pplx_space_ublk_transport",
     crate_root = "src/lib.rs",
     edition = "2024",

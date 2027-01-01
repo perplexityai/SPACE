@@ -1,0 +1,64 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/queue_end.rs",
+        "src/volume.rs",
+        "src/witness.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/ublk/transport:lib": "pplx_space_ublk_transport",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_disk_serve",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/ublk/transport:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/queue_end.rs",
+        "src/queue_end/tests.rs",
+        "src/queue_end/tests/adapter.rs",
+        "src/queue_end/tests/linux.rs",
+        "src/volume.rs",
+        "src/volume/tests.rs",
+        "src/witness.rs",
+        "src/witness/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/ublk/transport:lib_test_support": "pplx_space_ublk_transport",
+        "//crates/l10_foundation/ublk/uapi:lib": "pplx_space_ublk_uapi",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_disk_serve",
+    crate_root = "src/lib.rs",
+    # :lib_test_support in deps has the crate name of the transport that the
+    # library already brings; the documentation examples need only the library.
+    doc_test_deps = [],
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/ublk/transport:lib_test_support",  # keep
+        "//crates/l10_foundation/ublk/uapi:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:rustix-1.1.6",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+    ],
+)

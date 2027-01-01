@@ -1,12 +1,13 @@
 # pplx-space-ublk-transport
 
-Pieces of a ublk server. No test of this crate needs a ublk device. Of the crates of
-this repository only the one that ends a device, `disk/device/end`, depends
-on it. In `BUILD.bazel` the `visibility` of `lib`, `unit_test` and
-`integration_capability` names this package, and that of `lib` also names that
-one. Bazel also lets the package `//bazel` see them, because the macros
-`_space_rust_library` and `_space_rust_test` of `bazel/rust.bzl` make them. A
-target in the package of another crate that names the library does not build.
+Pieces of a ublk server. No test of this crate needs a ublk device. Of the
+crates of this repository only the one that ends a device, `disk/device/end`,
+and the one that serves a disk, `disk/serve`, depend on it. In `BUILD.bazel` the
+`visibility` of `lib`, `unit_test` and `integration_capability` names this
+package, and that of `lib` also names those two. Bazel also lets the package
+`//bazel` see them, because the macros `_space_rust_library` and
+`_space_rust_test` of `bazel/rust.bzl` make them. A target in the package of
+another crate that names the library does not build.
 
 - `linux_cap`: read the capability sets of a thread, take one capability
   out of the effective set of the calling thread, and set the sets and the

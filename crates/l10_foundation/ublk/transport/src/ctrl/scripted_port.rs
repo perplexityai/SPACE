@@ -70,7 +70,7 @@ enum Outcome {
 }
 
 /// The answer to one command.
-pub(crate) struct Reply {
+pub struct Reply {
     outcome: Outcome,
     kernel_writes: Vec<u8>,
     later: bool,
@@ -78,7 +78,7 @@ pub(crate) struct Reply {
 
 impl Reply {
     /// The command completes with `res`, and the kernel writes nothing.
-    pub(crate) fn completes(res: i32) -> Self {
+    pub fn completes(res: i32) -> Self {
         Self {
             outcome: Outcome::Completes(res),
             kernel_writes: Vec::new(),
@@ -88,7 +88,7 @@ impl Reply {
 
     /// The command completes with 0 after the kernel wrote `bytes` to the
     /// payload.
-    pub(crate) fn writes(bytes: &[u8]) -> Self {
+    pub fn writes(bytes: &[u8]) -> Self {
         Self {
             kernel_writes: bytes.to_vec(),
             ..Self::completes(0)
@@ -121,7 +121,7 @@ impl Reply {
     }
 
     /// The command stays in flight until the test calls `complete`.
-    pub(crate) fn later(self) -> Self {
+    pub fn later(self) -> Self {
         Self {
             later: true,
             ..self
@@ -152,7 +152,7 @@ struct Slot {
     done: oneshot::Sender<io::Result<(i32, Owned)>>,
 }
 
-pub(crate) struct ScriptedCtrlPort {
+pub struct ScriptedCtrlPort {
     script: Mutex<VecDeque<Reply>>,
     sent: Mutex<Vec<Sent>>,
     in_flight: Mutex<VecDeque<Slot>>,
@@ -171,7 +171,7 @@ type SubmitHook = Box<dyn Fn(u32) + Send>;
 type Answerer = Box<dyn Fn(&Sent) -> Reply + Send>;
 
 impl ScriptedCtrlPort {
-    pub(crate) fn new(script: impl IntoIterator<Item = Reply>) -> Self {
+    pub fn new(script: impl IntoIterator<Item = Reply>) -> Self {
         Self {
             script: Mutex::new(script.into_iter().collect()),
             sent: Mutex::new(Vec::new()),
@@ -197,7 +197,7 @@ impl ScriptedCtrlPort {
     }
 
     /// Makes `hook` run inside each `submit` from now on.
-    pub(crate) fn on_submit(&self, hook: impl Fn(u32) + Send + 'static) {
+    pub fn on_submit(&self, hook: impl Fn(u32) + Send + 'static) {
         *self.on_submit.lock().unwrap() = Some(Box::new(hook));
     }
 
@@ -223,7 +223,7 @@ impl ScriptedCtrlPort {
     /// when that future is gone. A command that is not sent has its payload
     /// freed; a lost completion leaves it with the port. Returns the bytes of
     /// the payload after the write.
-    pub(crate) fn complete(&self) -> Vec<u8> {
+    pub fn complete(&self) -> Vec<u8> {
         let slot = self.in_flight.lock().unwrap().pop_front();
         self.finish(slot.expect("a command in flight"))
     }

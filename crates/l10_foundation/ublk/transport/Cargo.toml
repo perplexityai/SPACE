@@ -13,6 +13,11 @@ workspace = true
 [dependencies]
 pplx-space-ublk-uapi = { workspace = true }
 
+[features]
+# Stand-ins for the kernel and the queue workers, for tests of other crates.
+# Only a dev-dependency may turn it on: never a binary that is shipped.
+test-support = []
+
 [[test]]
 name = "capability"
 path = "tests/capability.rs"
