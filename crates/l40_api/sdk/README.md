@@ -5,6 +5,12 @@ not start a daemon or contact a SPACE cluster. A sandbox has private guest
 state but shares the application's process and failure domain. Use a separate
 process or VM when the workload requires crash or process-wide OOM isolation.
 
+Only code compiled into the component runs under its policy. The SDK cannot
+wrap a native process or intercept calls made by the embedding application.
+Keep credentials in the host. Give each session its own sandbox and keep
+the shared `Space` client private: anyone with the client can list and open
+every sandbox it owns.
+
 ## Run a session
 
 The application chooses a trusted component and a fixed endpoint. A sandbox
@@ -74,6 +80,11 @@ invocation. A pending send holds a read lease through response headers,
 bounded by a two-second HTTP timeout. A body already in flight may finish
 after revocation. Tracing records sandbox ID, revision, operation, decision
 and reason without the URL or payload.
+
+Revisions count local changes, not versions from an external policy source.
+Applying an older grant after revocation can restore access. If the host
+refreshes policy asynchronously, serialize updates per sandbox and reject
+stale source versions before calling `update_policy`.
 
 Run `cargo test --locked -p pplx-space-sdk` for the lifecycle, resource and
 policy tests. The revocation test uses a loopback TLS server with an
