@@ -115,6 +115,8 @@ pub(super) struct UpgradeState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) rollback_inferred_pool_ids: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) rollback_conflicted_pool_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) saved_warm_pool_policies: Vec<SavedWarmPoolPolicy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) saved_template_tags: Vec<SavedTemplateTag>,
@@ -150,6 +152,7 @@ impl UpgradeState {
             saved_warm_pools: Vec::new(),
             created_warm_pool_ids: Vec::new(),
             rollback_inferred_pool_ids: Vec::new(),
+            rollback_conflicted_pool_ids: Vec::new(),
             saved_warm_pool_policies: Vec::new(),
             saved_template_tags: Vec::new(),
             temporary_template_tags: Vec::new(),
