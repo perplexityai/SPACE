@@ -787,6 +787,7 @@ async fn pinned_devices_survive_replacement_and_encrypted_reopen() {
     std::fs::create_dir(&cow_dir).unwrap();
     let cow = cow_dir.join("cow.luks");
     let dek = zeroize::Zeroizing::new(vec![42; 32]);
+    let mut nodes = rootfs_dmcrypt::released_nodes::ReleasedNodes::default();
     // A refused fresh setup must leave no canonical COW: existence selects
     // reopen, not initialize, on every later prepare. Use a tiny task-owned
     // filesystem rather than filling the host cache to exercise real low-space
@@ -835,6 +836,7 @@ async fn pinned_devices_survive_replacement_and_encrypted_reopen() {
         })
         .await
         .unwrap();
+        nodes.record(&sandbox_id, &prepared.mapper_path);
         let composite = File::options()
             .read(true)
             .write(true)
@@ -905,6 +907,9 @@ async fn pinned_devices_survive_replacement_and_encrypted_reopen() {
             .await
             .unwrap();
     }
+    nodes
+        .remove(&[sandbox_id], &[&origin, &cow, &invalid, &volume_backing])
+        .await;
 }
 
 #[test]

@@ -74,6 +74,8 @@ pub(crate) use pplx_space_procfs::mountinfo::parse_device_numbers;
 use pplx_space_sandbox_model::SandboxId;
 
 pub(crate) mod fork;
+#[cfg(test)]
+pub(crate) mod released_nodes;
 
 /// Bytes of the *decrypted* COW mapper zeroed before a FRESH dm-snapshot is
 /// created over it, so the kernel sees a clean exception store rather than
