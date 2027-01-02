@@ -50,6 +50,7 @@ use crate::snapshot_upload::{SnapshotUploadConfig, build_artifact_uri};
 // (~9000s total). Three hours gives retry/backoff headroom while still
 // bounding jobs that never reach a pull lane.
 pub(crate) const RESTORE_TRANSFER_WAIT_MAX_TOTAL: Duration = Duration::from_secs(10_800);
+pub(crate) const MAX_SIDECAR_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 const CANONICAL_RESTORE_EXCHANGE_RECEIPT_FILENAME: &str = ".canonical-restore-exchange.json";
 
@@ -2016,8 +2017,11 @@ async fn restore_pull_metadata_from_source_for_identity(
     // key and turned a clear "sidecar broken" into a confusing
     // wrong-blob fetch.
     let meta_path = snapshot_dir.join("snapshot.json");
-    let meta_bytes = std::fs::read(&meta_path)
-        .map_err(|e| RestoreError::Other(format!("read {}: {e}", meta_path.display())))?;
+    let meta_bytes = crate::service::runtime_upgrade::node_effects::read_bounded_sidecar_in_dir(
+        &snapshot_dir,
+        "snapshot.json",
+    )
+    .map_err(RestoreError::Other)?;
     let mut meta: crate::snapshot_upload::SnapshotMeta = serde_json::from_slice(&meta_bytes)
         .map_err(|e| RestoreError::Other(format!("parse {}: {e}", meta_path.display())))?;
     // A retained source identity is node-local. Uploads no longer carry one,
