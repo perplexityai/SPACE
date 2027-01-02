@@ -5,8 +5,10 @@ space_rust_library(
     srcs = [
         "src/lib.rs",
         "src/process.rs",
+        "src/volume.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
@@ -17,6 +19,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/policy/decision:lib",
         "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/spaced/guest/protocol:lib",
@@ -38,8 +41,10 @@ space_rust_test(
         "src/lib.rs",
         "src/process.rs",
         "src/tests.rs",
+        "src/volume.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
@@ -50,6 +55,7 @@ space_rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/policy/decision:lib",
         "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/spaced/guest/protocol:lib",

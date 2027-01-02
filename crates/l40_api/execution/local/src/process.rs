@@ -1,6 +1,7 @@
 use super::*;
 use futures_util::StreamExt;
 use pplx_space_guest_process::{GuestUserName, ProcessId};
+use pplx_space_policy_decision::{Action, Decision};
 use pplx_space_spaced_guest_execution::{ExecutionService, ExecutionServiceConfig};
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     ConnectProcessRequest, SendSignalRequest, StartRequest, process_event::Event,
@@ -91,12 +92,12 @@ impl Record {
             .ok_or(Error::Unsupported)
     }
 
-    fn seatbelt(&self, argv: Vec<String>) -> Result<Vec<String>> {
-        if !self
-            .context
-            .programs
-            .iter()
-            .any(|p| p.to_str() == argv.first().map(String::as_str))
+    fn seatbelt(&self, argv: Vec<String>, helper: Option<&str>) -> Result<Vec<String>> {
+        if helper.is_none()
+            && self
+                .paths()?
+                .evaluate(Action::Execute, argv.first().ok_or(Error::Denied)?)
+                != Decision::Allow
         {
             return Err(Error::Denied);
         }
@@ -115,12 +116,18 @@ impl Record {
             "-D".into(),
             format!("WORK={}", self.path.display()),
         ];
-        for (i, program) in self.context.programs.iter().enumerate() {
+        let helpers = helper.map(PathBuf::from);
+        let programs = match &helpers {
+            Some(tool) => std::slice::from_ref(tool),
+            None => self.context.programs.as_slice(),
+        };
+        for (i, program) in programs.iter().enumerate() {
             command.extend(["-D".into(), format!("P{i}={}", program.display())]);
             profile.push_str(&format!(
                 "(allow process-exec file-read* file-map-executable (literal (param \"P{i}\")))\n"
             ));
         }
+        self.profile_paths(&mut command, &mut profile);
         command.extend(["-p".into(), profile]);
         command.extend(argv);
         Ok(command)
@@ -131,11 +138,86 @@ impl Sandbox {
     /// Spawn one command. Wait for the terminal result: a start only confirms wrapper spawn.
     pub async fn exec(&self, argv: impl IntoIterator<Item = impl Into<String>>) -> Result<Process> {
         let record = self.record.lock().await;
-        let service = record.service()?;
+        record
+            .spawn(argv.into_iter().map(Into::into).collect(), None, false)
+            .await
+    }
+
+    pub async fn read_file(&self, path: &std::path::Path) -> Result<Vec<u8>> {
+        self.file_operation(path, None).await
+    }
+
+    pub async fn write_file(&self, path: &std::path::Path, data: Vec<u8>) -> Result<()> {
+        if data.len() > 64 * 1024 {
+            return Err(Error::Unsupported);
+        }
+        self.file_operation(path, Some(data)).await.map(drop)
+    }
+
+    // Use a fixed, confined helper rather than the parent's unrestricted file
+    // API. Seatbelt checks the actual open, including symlinks and renames.
+    async fn file_operation(
+        &self,
+        path: &std::path::Path,
+        data: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
+            CloseStdinRequest, SendInputRequest,
+        };
+        let record = self.record.lock().await;
+        let (action, helper) = if data.is_some() {
+            (Action::Write, "/usr/bin/tee")
+        } else {
+            (Action::Read, "/bin/cat")
+        };
+        if record.paths()?.evaluate(action, path) != Decision::Allow {
+            return Err(Error::Denied);
+        }
+        let process = record
+            .spawn(
+                vec![helper.into(), path.to_str().ok_or(Error::Denied)?.into()],
+                Some(helper),
+                data.is_some(),
+            )
+            .await?;
+        drop(record);
+        if let Some(data) = data {
+            let process_id = process.id.as_str().to_owned();
+            if !data.is_empty() {
+                process
+                    .service
+                    .send_input(Request::new(SendInputRequest {
+                        process_id: process_id.clone(),
+                        data,
+                    }))
+                    .await
+                    .map_err(|_| Error::Execution)?;
+            }
+            process
+                .service
+                .close_stdin(Request::new(CloseStdinRequest { process_id }))
+                .await
+                .map_err(|_| Error::Execution)?;
+        }
+        let output = process.wait_with_output().await?;
+        if output.exit != Exit::Code(0) {
+            return Err(Error::Denied);
+        }
+        if output.truncated {
+            return Err(Error::Unsupported);
+        }
+        Ok(output.stdout)
+    }
+}
+
+impl Record {
+    async fn spawn(&self, argv: Vec<String>, helper: Option<&str>, stdin: bool) -> Result<Process> {
+        let service = self.service()?;
         let id = ProcessId::new();
         let request = StartRequest {
-            command: record.seatbelt(argv.into_iter().map(Into::into).collect())?,
-            cwd: Some(record.path.to_str().ok_or(Error::Denied)?.to_owned()),
+            command: self.seatbelt(argv, helper)?,
+            cwd: Some(self.path.to_str().ok_or(Error::Denied)?.to_owned()),
+            stdin,
             process_id: Some(id.as_str().to_owned()),
             idempotency_key: Some(Uuid::now_v7().to_string()),
             clean_env: true,
@@ -152,7 +234,9 @@ impl Sandbox {
             stream,
         })
     }
+}
 
+impl Sandbox {
     /// Resume at the original journal cursor; never substitute another launch.
     pub async fn reconnect(&self, id: ProcessId, cursor: u64) -> Result<Process> {
         let record = self.record.lock().await;
