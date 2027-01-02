@@ -1,6 +1,76 @@
 use super::*;
 
 #[test]
+fn numeric_peer_requires_both_policies_and_platform_admission() {
+    use TcpAdmissionError::{Denied, Unsupported};
+    let allow = NetworkPolicyV1::allow_all();
+    let deny = NetworkPolicyV1::deny_all();
+    let profiles =
+        EgressProfiles::from_config(r#"{"service":{"allow":[{"ip":"192.0.2.1","ports":"443"}]}}"#)
+            .unwrap();
+    let peer = "192.0.2.1:443".parse().unwrap();
+    let selected = profiles
+        .selected(&profiles.select(Some("+service"), true).unwrap())
+        .unwrap();
+    let project = |org, replacement: Option<NetworkPolicyV1>| {
+        selected.bounded(org, replacement.as_ref().unwrap_or(&deny))
+    };
+    let scoped = project(&allow, None);
+    assert_eq!(scoped.authorize_tcp(peer), Ok(()));
+    assert_eq!(
+        scoped.authorize_tcp("192.0.2.1:80".parse().unwrap()),
+        Err(Denied)
+    );
+    for replacement in [None, Some(allow.clone())] {
+        assert_eq!(project(&deny, replacement).authorize_tcp(peer), Err(Denied));
+    }
+    let wide = project(&allow, Some(allow.clone()));
+    for addr in [
+        "127.0.0.1:443",
+        "192.0.2.1:0",
+        "224.0.0.1:80",
+        "169.254.0.21:443",
+    ] {
+        assert_eq!(wide.authorize_tcp(addr.parse().unwrap()), Err(Denied));
+    }
+    let mut tls = allow.clone();
+    tls.tls_interception = pplx_space_net_common::TlsInterception::On;
+    assert_eq!(project(&tls, None).authorize_tcp(peer), Err(Unsupported));
+    assert_eq!(
+        project(&allow, Some(tls.clone())).authorize_tcp(peer),
+        Err(Unsupported)
+    );
+}
+
+#[test]
+fn service_projection_is_not_direct_admission() {
+    let profiles =
+        EgressProfiles::from_config(r#"{"service":{"allow":[{"ip":"192.0.2.1","ports":"443"}]}}"#)
+            .unwrap();
+    let org = NetworkPolicyV1::allow_all();
+    let base = NetworkPolicyV1::deny_all();
+    let peer = "192.0.2.53:8443".parse().unwrap();
+    let add_dns = |mut rules: Vec<EgressAllowV1>| {
+        rules.push(EgressDestinationV1::Cidr("192.0.2.53/32".parse().unwrap()).into());
+        rules
+    };
+    assert!(
+        profiles
+            .compose(&base, add_dns)
+            .egress_decision_for_socket(peer, false)
+            .is_allowed()
+    );
+    let direct = profiles
+        .selected(&profiles.select(Some("+service"), true).unwrap())
+        .unwrap()
+        .bounded(&org, &base);
+    assert_eq!(
+        direct.authorize_tcp("192.0.2.53:8443".parse().unwrap()),
+        Err(TcpAdmissionError::Denied)
+    );
+}
+
+#[test]
 fn projection_preserves_inheritance_replacement_and_exemption_order() {
     use pplx_space_net_common::TlsInterception;
     let empty = EgressProfiles::default();

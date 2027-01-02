@@ -157,7 +157,95 @@ pub struct UnconfiguredSavedProfile(pub String);
 #[error("cannot inherit network policy: sandbox has no template policy")]
 pub struct NoTemplatePolicy;
 
+/// Keep the organization limit independent. Concatenating allow lists would
+/// turn two necessary permissions into alternatives.
+pub struct BoundedEgress<'a> {
+    organization: &'a NetworkPolicyV1,
+    projected: NetworkPolicyV1,
+    direct: bool,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TcpAdmissionError {
+    #[error("destination denied")]
+    Denied,
+    #[error("policy requires a policy-aware gateway")]
+    Unsupported,
+}
+
+fn supports_direct(policy: &NetworkPolicyV1) -> bool {
+    let egress = &policy.egress;
+    policy.tls_interception.is_off()
+        && policy.network_credential_rules.is_empty()
+        && policy.tls_interception_exemptions.is_empty()
+        && !policy.has_egress_forward_rules()
+        && [egress.allow_counts(), egress.deny_counts()]
+            .iter()
+            .all(|c| c.domains == 0 && c.wildcard_domains == 0)
+}
+
+impl BoundedEgress<'_> {
+    /// Admission for a pinned numeric TCP peer without a DNS or TLS gateway.
+    pub fn authorize_tcp(
+        &self,
+        destination: std::net::SocketAddrV4,
+    ) -> Result<(), TcpAdmissionError> {
+        let ip = destination.ip();
+        if pplx_space_net_common::reserved_dns_upstream::RESERVED_DNS_PEERS.contains(ip) {
+            return Err(TcpAdmissionError::Unsupported);
+        }
+        if destination.port() == 0
+            || ip.octets()[0] == 0
+            || ip.is_multicast()
+            || ip.is_broadcast()
+            || ip.is_link_local()
+        {
+            return Err(TcpAdmissionError::Denied);
+        }
+        if !self.direct {
+            return Err(TcpAdmissionError::Unsupported);
+        }
+        for policy in [self.organization, &self.projected] {
+            if !policy
+                .egress_decision_for_socket(destination.into(), false)
+                .is_allowed()
+            {
+                return Err(TcpAdmissionError::Denied);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A resolved selection, never the entire configuration by accident.
+#[derive(Default)]
+pub struct SelectedEgressProfiles(EgressProfiles);
+
+impl SelectedEgressProfiles {
+    /// Supply the original tenant or inherited policy, never a gateway
+    /// projection. Direct connections receive no DNS service allowances.
+    pub fn bounded<'a>(
+        &self,
+        organization: &'a NetworkPolicyV1,
+        base: &NetworkPolicyV1,
+    ) -> BoundedEgress<'a> {
+        let projected = self.0.compose(base, std::convert::identity);
+        BoundedEgress {
+            organization,
+            direct: supports_direct(organization) && supports_direct(&projected),
+            projected,
+        }
+    }
+}
+
 impl EgressProfiles {
+    pub fn selected(
+        &self,
+        selection: &EgressProfileSelection,
+    ) -> Result<SelectedEgressProfiles, UnconfiguredSavedProfile> {
+        self.resolve(selection).map(SelectedEgressProfiles)
+    }
+
     /// Stable per-source fingerprints shared by refresh and activation.
     pub fn revisions(&self) -> Result<BTreeMap<String, String>, serde_json::Error> {
         use sha2::{Digest, Sha256};

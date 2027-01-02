@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(test)]
+use std::net::Ipv4Addr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,7 +25,9 @@ use hickory_resolver::proto::rr::rdata::CNAME;
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecodable, BinDecoder};
 use pplx_space_net_common::ReservedDnsUpstreams;
-use pplx_space_net_common::reserved_dns_upstream::RESERVED_DNS_UPSTREAM_PORT;
+use pplx_space_net_common::reserved_dns_upstream::{
+    CLOUDFLARE_DNS, GOOGLE_DNS, RESERVED_DNS_UPSTREAM_PORT,
+};
 use pplx_space_net_common::{DomainName, EgressAddressMatch, NetworkPolicyV1};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -81,9 +85,6 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 const TOTAL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CACHE_ENTRIES_PER_RESOLVER: u64 = 2_048;
-
-const CLOUDFLARE_DNS: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
-const GOOGLE_DNS: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildReservedDnsCoreError {

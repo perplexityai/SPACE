@@ -11,6 +11,12 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 
+/// Guest-visible peers route to the policy-aware DNS service on every port.
+/// Keep the stable ECW projection order separate from upstream selection.
+pub const GOOGLE_DNS: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
+pub const CLOUDFLARE_DNS: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+pub const RESERVED_DNS_PEERS: [Ipv4Addr; 2] = [GOOGLE_DNS, CLOUDFLARE_DNS];
+
 /// The port net-gateway dials on each server, over UDP with TCP fallback.
 pub const RESERVED_DNS_UPSTREAM_PORT: u16 = 53;
 /// More servers only lengthen the time a failed lookup takes to fail.

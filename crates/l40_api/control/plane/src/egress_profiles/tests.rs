@@ -44,6 +44,32 @@ fn fork_additions_header_is_ignored_while_additions_are_off() {
 }
 
 #[test]
+fn ecw_resolver_grants_never_authorize_direct_tcp() {
+    use pplx_space_net_egress_profiles::TcpAdmissionError;
+    let selected =
+        EgressProfiles::from_config(r#"{"service":{"allow":[{"ip":"192.0.2.1","ports":"443"}]}}"#)
+            .unwrap();
+    let org = NetworkPolicyV1::allow_all();
+    let base = NetworkPolicyV1::deny_all();
+    let gateway = selected.compose(&base, crate::e2b::with_ecw_dns_resolver_allows);
+    assert!(gateway.egress.allow.len() > base.egress.allow.len() + 1);
+    let policy = selected
+        .selected(&selected.select(Some("+service"), true).unwrap())
+        .unwrap()
+        .bounded(&org, &base);
+    assert_eq!(
+        policy.authorize_tcp("192.0.2.1:443".parse().unwrap()),
+        Ok(())
+    );
+    for peer in ["8.8.8.8:53", "1.1.1.1:443"] {
+        assert_eq!(
+            policy.authorize_tcp(peer.parse().unwrap()),
+            Err(TcpAdmissionError::Unsupported)
+        );
+    }
+}
+
+#[test]
 fn composition_adds_the_ecw_resolvers_and_keeps_error_responses() {
     let configured = EgressProfilesHandle::from(
         EgressProfiles::from_config(r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#)
