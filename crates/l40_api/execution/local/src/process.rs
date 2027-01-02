@@ -13,7 +13,7 @@ use tonic::Request;
 // Never hand the direct service, filesystem or attached command builder to callers.
 pub(super) struct Engine {
     service: ExecutionService,
-    shutdown: CancellationToken,
+    pub(super) shutdown: CancellationToken,
 }
 
 impl Engine {

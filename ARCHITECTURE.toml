@@ -708,6 +708,7 @@ pplx-space-template-store = [
   "pplx-space-template-builds",
 ]
 pplx-space-volmgr-store = ["pplx-space-volmgr"]
+pplx-space-volume-object-store = ["pplx-space-execution-local"]
 pplx-space-volume-store = [
   "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",

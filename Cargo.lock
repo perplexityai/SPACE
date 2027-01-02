@@ -7108,6 +7108,8 @@ dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-spaced-guest-execution",
  "pplx-space-spaced-guest-protocol",
+ "pplx-space-volmgr-client",
+ "pplx-space-volume-object-store",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -11799,6 +11801,14 @@ dependencies = [
  "tonic",
  "tower",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-volume-object-store"
+version = "0.8.4"
+dependencies = [
+ "pplx-space-object-store",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

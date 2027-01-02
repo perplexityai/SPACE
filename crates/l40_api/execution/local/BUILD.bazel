@@ -1,10 +1,11 @@
-load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library", "space_rust_test")
 
 space_rust_library(
     name = "lib",
     srcs = [
         "src/lib.rs",
         "src/process.rs",
+        "src/s3.rs",
         "src/volume.rs",
     ],
     aliases = {
@@ -12,7 +13,9 @@ space_rust_library(
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+        "//crates/l30_storage/volume/object/store:lib": "pplx_space_volume_object_store",
         "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
+        "//crates/l40_api/volmgr/client:lib": "pplx_space_volmgr_client",
     },
     crate_name = "pplx_space_execution_local",
     crate_root = "src/lib.rs",
@@ -23,7 +26,9 @@ space_rust_library(
         "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/spaced/guest/protocol:lib",
+        "//crates/l30_storage/volume/object/store:lib",
         "//crates/l40_api/spaced/guest/execution:lib",
+        "//crates/l40_api/volmgr/client:lib",
         "@crates//:futures-util-0.3.34",
         "@crates//:nix-0.31.3",
         "@crates//:tempfile-3.27.0",
@@ -40,6 +45,7 @@ space_rust_test(
     srcs = [
         "src/lib.rs",
         "src/process.rs",
+        "src/s3.rs",
         "src/tests.rs",
         "src/volume.rs",
     ],
@@ -48,7 +54,9 @@ space_rust_test(
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+        "//crates/l30_storage/volume/object/store:lib": "pplx_space_volume_object_store",
         "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
+        "//crates/l40_api/volmgr/client:lib": "pplx_space_volmgr_client",
     },
     crate_name = "pplx_space_execution_local",
     crate_root = "src/lib.rs",
@@ -59,7 +67,9 @@ space_rust_test(
         "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/spaced/guest/protocol:lib",
+        "//crates/l30_storage/volume/object/store:lib",
         "//crates/l40_api/spaced/guest/execution:lib",
+        "//crates/l40_api/volmgr/client:lib",
         "@crates//:futures-util-0.3.34",
         "@crates//:nix-0.31.3",
         "@crates//:tempfile-3.27.0",
@@ -67,6 +77,53 @@ space_rust_test(
         "@crates//:tokio-1.53.3",
         "@crates//:tokio-util-0.7.19",
         "@crates//:tonic-0.14.6",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+space_rust_binary(
+    name = "example_local_lifecycle",
+    srcs = ["examples/local_lifecycle.rs"],
+    aliases = {
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+        "//crates/l30_storage/volume/object/store:lib": "pplx_space_volume_object_store",
+        "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
+        "//crates/l40_api/volmgr/client:lib": "pplx_space_volmgr_client",
+    },
+    crate_name = "local_lifecycle",
+    crate_root = "examples/local_lifecycle.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "@crates//:tokio-1.53.3",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+space_rust_binary(
+    name = "example_local_policy",
+    srcs = ["examples/local_policy.rs"],
+    aliases = {
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+        "//crates/l30_storage/volume/object/store:lib": "pplx_space_volume_object_store",
+        "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
+        "//crates/l40_api/volmgr/client:lib": "pplx_space_volmgr_client",
+    },
+    crate_name = "local_policy",
+    crate_root = "examples/local_policy.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
         "@crates//:uuid-1.26.1",
     ],
 )
