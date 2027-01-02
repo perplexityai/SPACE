@@ -892,6 +892,27 @@ impl KubernetesSubstrate {
                 if create_wait_should_preserve_node_work(&err)
                     && let Ok(Some(node_id)) =
                         tokio::time::timeout(self.budgets.preserve_decision, async {
+                            // Verify the active execution row still belongs to this create
+                            // attempt before checking preserve so an owned create that lost
+                            // ownership to a replacement pod cannot preserve the successor.
+                            let current_row = self
+                                .store
+                                .active_execution_status(sandbox_uuid)
+                                .await
+                                .ok()
+                                .flatten()?;
+                            if current_row.generation != execution.generation
+                                || current_row.pod_name != pod_name
+                                || current_row.activation_attempt_id != Some(activation_attempt_id)
+                                || pod_uid.as_deref().is_some_and(|expected_uid| {
+                                    current_row
+                                        .pod_uid
+                                        .as_ref()
+                                        .is_some_and(|row_uid| row_uid.as_str() != expected_uid)
+                                })
+                            {
+                                return None;
+                            }
                             // Check the execution row first so an already-recorded
                             // pod IP preserves immediately without risking a stalled
                             // uncached apiserver GET consuming `preserve_decision`.
@@ -904,22 +925,6 @@ impl KubernetesSubstrate {
                                 return None;
                             }
                             let expected_uid = pod_uid.as_deref()?;
-                            // Capture the active execution row and its `updated_at`
-                            // fence before fetching the live pod so a concurrent
-                            // writer recording a newer pod IP advances the fence and
-                            // causes our older write to be rejected.
-                            let current_row = self
-                                .store
-                                .active_execution_status(sandbox_uuid)
-                                .await
-                                .ok()
-                                .flatten()?;
-                            if current_row.generation != execution.generation
-                                || current_row.pod_name != pod_name
-                                || current_row.activation_attempt_id != Some(activation_attempt_id)
-                            {
-                                return None;
-                            }
                             let recovery_fence =
                                 match current_row.pod_uid.as_ref().map(PodUid::as_str) {
                                     Some(uid) if uid == expected_uid => current_row.pod_fence(),

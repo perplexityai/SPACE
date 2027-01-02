@@ -434,6 +434,7 @@ where
 pub struct SimWorkerApiService {
     state: SimState,
     teardown_suspend_journal: Arc<Mutex<HashMap<String, SimTeardownSuspend>>>,
+    report_unregistered_sandboxes_present: bool,
 }
 
 #[derive(Clone)]
@@ -447,7 +448,13 @@ impl SimWorkerApiService {
         Self {
             state,
             teardown_suspend_journal: Arc::new(Mutex::new(HashMap::new())),
+            report_unregistered_sandboxes_present: false,
         }
+    }
+
+    pub fn with_unregistered_sandboxes_present(mut self) -> Self {
+        self.report_unregistered_sandboxes_present = true;
+        self
     }
 }
 
@@ -666,7 +673,7 @@ impl WorkerApi for SimWorkerApiService {
         let req = request.into_inner();
         let (found, missing) = self.state.state_of(&req.sandbox_ids).await;
         let pins = self.state.stalled_promotions.lock().await;
-        let sandboxes = found
+        let mut sandboxes: Vec<_> = found
             .iter()
             .map(|rec| {
                 let mut info = sandbox_info_from_record(rec);
@@ -681,9 +688,20 @@ impl WorkerApi for SimWorkerApiService {
                 info
             })
             .collect();
+        let missing_ids = if self.report_unregistered_sandboxes_present {
+            for sandbox_id in missing {
+                sandboxes.push(sbx::SandboxInfo {
+                    sandbox_id,
+                    ..Default::default()
+                });
+            }
+            Vec::new()
+        } else {
+            missing
+        };
         Ok(Response::new(sbx::StateResponse {
             sandboxes,
-            missing_ids: missing,
+            missing_ids,
         }))
     }
 

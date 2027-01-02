@@ -35,6 +35,7 @@ pub(crate) struct PreIpHandoff {
     live_rv: AtomicU64,
     checked_term: std::sync::Mutex<Option<TermKey>>,
     persisted: std::sync::Mutex<Option<ReadinessPersistedState>>,
+    deferred_metadata: std::sync::Mutex<Option<super::DeferredPodMetadata>>,
 }
 
 impl PreIpHandoff {
@@ -62,6 +63,18 @@ impl PreIpHandoff {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+    pub(crate) fn set_deferred_metadata(&self, deferred: Option<super::DeferredPodMetadata>) {
+        *self
+            .deferred_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = deferred;
+    }
+    pub(super) fn deferred_metadata(&self) -> Option<super::DeferredPodMetadata> {
+        self.deferred_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
     pub(crate) fn record_live_get(&self, rv: Option<u64>) {
         self.live_rv.store(rv.unwrap_or(0), Ordering::Relaxed);
         self.has_live_rv.store(rv.is_some(), Ordering::Relaxed);
@@ -81,9 +94,11 @@ pub(super) struct PostIpProxyState {
     pub(super) candidate: Option<(PodIp, PodIpSource)>,
     live_published: Option<(Option<PodIp>, Option<u64>)>,
     placed_node: Option<String>,
-    tracked_uid: Option<String>,
+    pub(super) tracked_uid: Option<String>,
+    pub(super) recorded_wake_ip: bool,
     known_updated_at: Option<time::OffsetDateTime>,
     allows_placement: bool,
+    deferred_metadata: Option<super::DeferredPodMetadata>,
     unconfirmed_cached_uid: Option<Option<String>>,
     seen_in_store: bool,
     execution_retired: bool,
@@ -95,6 +110,7 @@ pub(super) struct PostIpProxyState {
     had_unhealthy_watch: bool,
     fallback_since: Option<Instant>,
     next_degraded_check_at: Option<Instant>,
+    next_ownership_recheck_at: Option<Instant>,
 }
 
 impl PostIpProxyState {
@@ -125,12 +141,73 @@ impl PostIpProxyState {
             tracked_uid: target.pod_uid.map(str::to_owned).or(handoff_uid),
             known_updated_at,
             allows_placement,
+            deferred_metadata: handoff.deferred_metadata(),
             seen_in_store: cached.is_some(),
             checked_terminal: handoff.checked_term(),
             healthy_unseen_get_done: handoff.unseen_get_done(),
             had_unhealthy_watch: !healthy,
             ..Default::default()
         }
+    }
+
+    pub(super) fn mark_execution_retired(&mut self) {
+        self.execution_retired = true;
+        self.verified_terminal_or_absent = true;
+        self.candidate = None;
+        self.deferred_metadata = None;
+    }
+
+    pub(super) fn is_execution_retired(&self) -> bool {
+        self.execution_retired
+    }
+
+    pub(super) fn clear_candidate(&mut self) {
+        self.candidate = None;
+        self.known_updated_at = None;
+        self.deferred_metadata = None;
+    }
+
+    pub(super) fn deferred_pod_uid_for(&self, pod_ip: PodIp) -> Option<&str> {
+        self.deferred_metadata
+            .as_ref()
+            .filter(|d| d.pod_ip == pod_ip)
+            .and_then(|d| d.pod.uid())
+    }
+
+    pub(super) fn take_deferred_for(
+        &mut self,
+        pod_ip: PodIp,
+    ) -> Option<super::DeferredPodMetadata> {
+        if self
+            .deferred_metadata
+            .as_ref()
+            .is_some_and(|d| d.pod_ip == pod_ip)
+        {
+            self.deferred_metadata.take()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn restore_deferred(&mut self, deferred: super::DeferredPodMetadata) {
+        self.deferred_metadata = Some(deferred);
+    }
+
+    pub(super) fn tracked_uid(&self) -> Option<&str> {
+        self.tracked_uid.as_deref()
+    }
+
+    pub(super) fn apply_confirmed_row(
+        &mut self,
+        tracked_uid: Option<String>,
+        placed_node: Option<String>,
+        known_updated_at: Option<time::OffsetDateTime>,
+        allows_placement: bool,
+    ) {
+        self.tracked_uid = tracked_uid;
+        self.placed_node = placed_node;
+        self.known_updated_at = known_updated_at;
+        self.allows_placement = allows_placement;
     }
 
     fn clear_pending_reconfirm(&mut self) -> bool {
@@ -146,6 +223,7 @@ impl PostIpProxyState {
         self.known_updated_at = None;
         self.candidate = None;
         self.live_published = None;
+        self.deferred_metadata = None;
     }
 }
 
@@ -168,7 +246,7 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
         deadline: Instant,
-        pod: &SandboxPodView,
+        pod: &std::sync::Arc<SandboxPodView>,
         state: &mut PostIpProxyState,
         held_permit: Option<&super::ReadinessFallbackPermit>,
     ) -> Result<bool, SubstrateError> {
@@ -190,17 +268,6 @@ impl KubernetesSubstrate {
             return Ok(true);
         }
         let settled = self.pod_reflector_watch_healthy();
-        let node = assigned_pod_node_name(pod);
-        let need_place = settled
-            && state.allows_placement
-            && node.is_some()
-            && state.placed_node.as_deref() != node;
-        let uid_changed = target.pod_uid.is_none() && state.tracked_uid.as_deref() != pod.uid();
-        let need_ts_for_ip = settled
-            && state.known_updated_at.is_none()
-            && pub_ip.is_some_and(|ip| state.candidate.is_none_or(|(cur, _)| cur != ip));
-        let had_prior_uid = uid_changed && state.tracked_uid.is_some();
-        let mut unpersisted_updated_at = None;
         let generation = target.generation;
         let row_live = |r: &crate::store::ActiveExecutionStatusRow| {
             r.generation == generation
@@ -208,7 +275,91 @@ impl KubernetesSubstrate {
                 && !r.records_stopped_runtime_upgrade
                 && r.state != ActiveExecutionState::RecoveryFailed
         };
-        if need_place || uid_changed || need_ts_for_ip {
+        if target.pod_uid.is_none() {
+            if !settled {
+                return Ok(state.clear_pending_reconfirm());
+            }
+            let Some(ip) = pub_ip else {
+                if state
+                    .candidate
+                    .is_some_and(|(_, s)| s == PodIpSource::Published)
+                {
+                    state.candidate = None;
+                    state.deferred_metadata = None;
+                }
+                return Ok(state.clear_pending_reconfirm());
+            };
+            let node = assigned_pod_node_name(pod);
+            let need_place =
+                state.allows_placement && node.is_some() && state.placed_node.as_deref() != node;
+            let next = (ip, PodIpSource::Published);
+            let same_candidate = !need_place
+                && state.candidate == Some(next)
+                && state.deferred_metadata.as_ref().map_or_else(
+                    || state.tracked_uid.as_deref() == pod.uid(),
+                    |d| d.pod_ip == ip && d.pod.uid() == pod.uid(),
+                );
+            if same_candidate {
+                return Ok(state.clear_pending_reconfirm());
+            }
+            return match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await
+            {
+                Ok(Ok(Some(row))) if row_live(&row) => {
+                    state.allows_placement =
+                        crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
+                    if row.pod_uid.is_none() && row.state == ActiveExecutionState::Recovering {
+                        let staged_matches = state.candidate == Some(next)
+                            && state
+                                .deferred_metadata
+                                .as_ref()
+                                .is_some_and(|d| d.pod_ip == ip && d.pod.uid() == pod.uid());
+                        if !staged_matches {
+                            state.reset_for_replaced_pod(None, row.placed_worker_node());
+                        }
+                        return Ok(state.clear_pending_reconfirm());
+                    }
+                    let row_uid = row.pod_uid.as_ref().map(PodUid::as_str);
+                    let cand_ip = state
+                        .candidate
+                        .filter(|(_, s)| *s == PodIpSource::Published)
+                        .map(|(cip, _)| cip);
+                    let ip_agrees = row.pod_ip.as_deref().is_none_or(|rip| {
+                        rip == ip.to_string() || cand_ip.is_some_and(|cip| rip == cip.to_string())
+                    });
+                    if row_uid != pod.uid() || !ip_agrees {
+                        state.unconfirmed_cached_uid = Some(pod.uid().map(str::to_owned));
+                        return Ok(true);
+                    }
+                    state.candidate = Some(next);
+                    state.tracked_uid = pod.uid().map(str::to_owned);
+                    state.placed_node = row.placed_worker_node();
+                    state.known_updated_at = Some(row.updated_at);
+                    state.deferred_metadata = Some(super::DeferredPodMetadata {
+                        pod: std::sync::Arc::clone(pod),
+                        pod_ip: ip,
+                        observed_row_uid: row.pod_uid.map(|u| u.to_string()),
+                        observed_row_updated_at: row.updated_at,
+                        observed_row_recovering: row.state == ActiveExecutionState::Recovering,
+                    });
+                    Ok(state.clear_pending_reconfirm())
+                }
+                Ok(Ok(_)) => {
+                    state.mark_execution_retired();
+                    Ok(state.clear_pending_reconfirm())
+                }
+                Ok(Err(err)) if !is_transient_reresolve_error(&err) => Err(err),
+                Ok(Err(_)) | Err(_) => Ok(false),
+            };
+        }
+        let node = assigned_pod_node_name(pod);
+        let need_place = settled
+            && state.allows_placement
+            && node.is_some()
+            && state.placed_node.as_deref() != node;
+        let ip_changed = settled
+            && pub_ip.is_some_and(|ip| state.candidate != Some((ip, PodIpSource::Published)));
+        let mut unpersisted_updated_at = None;
+        if need_place || ip_changed || state.candidate.is_some() {
             let mut place_fence = None;
             match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
                 Ok(Ok(Some(row)))
@@ -219,23 +370,42 @@ impl KubernetesSubstrate {
                 {
                     state.allows_placement =
                         crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
-                    let (next_uid, placed) =
-                        (pod.uid().map(str::to_owned), row.placed_worker_node());
-                    if had_prior_uid {
-                        state.reset_for_replaced_pod(next_uid, placed);
-                    } else {
-                        state.tracked_uid = next_uid;
-                        state.placed_node = placed;
-                    }
-                    let cand_ip = (!had_prior_uid)
-                        .then_some(state.candidate)
-                        .flatten()
+                    state.tracked_uid = pod.uid().map(str::to_owned);
+                    state.placed_node = row.placed_worker_node();
+                    let cand_ip = state
+                        .candidate
                         .filter(|(_, s)| *s == PodIpSource::Published)
                         .map(|(ip, _)| ip);
                     let ip_agrees = row.pod_ip.as_deref().is_none_or(|rip| {
                         pub_ip.is_none_or(|ip| rip == ip.to_string())
                             || cand_ip.is_some_and(|ip| rip == ip.to_string())
                     });
+                    if row.state == ActiveExecutionState::Recovering {
+                        if !ip_agrees {
+                            state.unconfirmed_cached_uid = Some(pod.uid().map(str::to_owned));
+                            return Ok(true);
+                        }
+                        state.known_updated_at = Some(row.updated_at);
+                        if settled && let Some(ip) = pub_ip {
+                            state.candidate = Some((ip, PodIpSource::Published));
+                            state.deferred_metadata = Some(super::DeferredPodMetadata {
+                                pod: std::sync::Arc::clone(pod),
+                                pod_ip: ip,
+                                observed_row_uid: row.pod_uid.map(|u| u.to_string()),
+                                observed_row_updated_at: row.updated_at,
+                                observed_row_recovering: row.state
+                                    == ActiveExecutionState::Recovering,
+                            });
+                        } else if settled
+                            && state
+                                .candidate
+                                .is_some_and(|(_, s)| s == PodIpSource::Published)
+                        {
+                            state.candidate = None;
+                            state.deferred_metadata = None;
+                        }
+                        return Ok(state.clear_pending_reconfirm());
+                    }
                     if ip_agrees {
                         state.known_updated_at = Some(row.updated_at);
                         if state.allows_placement
@@ -265,7 +435,7 @@ impl KubernetesSubstrate {
                 Ok(Ok(Some(row))) if row_live(&row) && target.pod_uid.is_none() => {
                     state.allows_placement =
                         crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
-                    if had_prior_uid || (row.pod_uid.is_none() && state.tracked_uid.is_some()) {
+                    if row.pod_uid.is_none() && state.tracked_uid.is_some() {
                         state.reset_for_replaced_pod(None, row.placed_worker_node());
                     }
                     if row.pod_uid.is_none() && row.state == ActiveExecutionState::Recovering {
@@ -323,6 +493,7 @@ impl KubernetesSubstrate {
                     .is_some_and(|(_, s)| s == PodIpSource::Published)
             {
                 state.candidate = None;
+                state.deferred_metadata = None;
             }
             return Ok(state.clear_pending_reconfirm());
         };
@@ -403,6 +574,30 @@ impl KubernetesSubstrate {
                         same_uid
                     };
                     if can_retry {
+                        if super::should_defer_pre_probe_metadata(
+                            target,
+                            row.state == ActiveExecutionState::Recovering,
+                        ) {
+                            let deferred_pod = fresh_pod
+                                .as_ref()
+                                .map_or_else(|| std::sync::Arc::clone(pod), std::sync::Arc::clone);
+                            if let Some(fp) = fresh_pod.as_deref() {
+                                state.live_published = Some((Some(next.0), pod_rv(fp)));
+                            }
+                            state.candidate = Some(next);
+                            state.tracked_uid = deferred_pod.uid().map(str::to_owned);
+                            state.placed_node = row.placed_worker_node();
+                            state.known_updated_at = Some(row.updated_at);
+                            state.deferred_metadata = Some(super::DeferredPodMetadata {
+                                pod: deferred_pod,
+                                pod_ip: next.0,
+                                observed_row_uid: row.pod_uid.map(|u| u.to_string()),
+                                observed_row_updated_at: row.updated_at,
+                                observed_row_recovering: row.state
+                                    == ActiveExecutionState::Recovering,
+                            });
+                            return Ok(state.clear_pending_reconfirm());
+                        }
                         let p_ref = fresh_pod.as_deref().unwrap_or(pod);
                         let p_node = super::assigned_pod_node_name(p_ref);
                         let pw = state.allows_placement
@@ -518,7 +713,11 @@ impl KubernetesSubstrate {
                         unverified_term = Some(Some(key));
                     }
                 } else {
-                    if !degraded && target.pod_uid.is_some() {
+                    state.next_ownership_recheck_at = None;
+                    if !degraded
+                        && target.pod_uid.is_some()
+                        && state.unconfirmed_cached_uid.is_none()
+                    {
                         drop(held_permit.take());
                     }
                     let needs_reconfirm = self
@@ -547,7 +746,7 @@ impl KubernetesSubstrate {
                     }
                 }
             }
-            _ if state.seen_in_store
+            pod if (state.seen_in_store || (target.pod_uid.is_some() && pod.is_some()))
                 && !state.verified_terminal_or_absent
                 && !state.missing_checked_alive =>
             {
@@ -563,6 +762,26 @@ impl KubernetesSubstrate {
             && !state.healthy_unseen_get_done
             && now >= started_at + self.budgets.readiness_unseen_pod_fallback;
         let deg_due = degraded && state.next_degraded_check_at.is_none_or(|due| now >= due);
+        if target.pod_uid.is_some()
+            && state
+                .next_ownership_recheck_at
+                .is_some_and(|due| now >= due)
+        {
+            if let Ok(Ok(snap)) = timeout_at(
+                deadline,
+                self.live_execution_snapshot(sandbox_id, target.generation),
+            )
+            .await
+                && snapshot_matches_target(target, &snap).is_none()
+            {
+                drop(held_permit.take());
+                state.mark_execution_retired();
+                state.next_ownership_recheck_at = None;
+                return Ok(None);
+            }
+            state.next_ownership_recheck_at =
+                Some(deadline.min(Instant::now() + start_wait_poll_interval(started_at)));
+        }
         if !term_due
             && (state.verified_terminal_or_absent || !if degraded { deg_due } else { unseen_due })
         {
@@ -580,6 +799,22 @@ impl KubernetesSubstrate {
         state: &'a mut PostIpProxyState,
     ) -> BoxedReadinessFuture<'a, ()> {
         Box::pin(async move {
+            if state.recorded_wake_ip {
+                // Populated-IP wake stays read-only before activation reconciliation:
+                // verify the recorded owner still holds the probed IP without deleting pods
+                // or publishing live-pod metadata.
+                let expected_ip = state.candidate.map(|(ip, _)| ip.to_string());
+                match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
+                    Ok(Ok(Some(row)))
+                        if super::confirm::is_live_execution_row(&row, target.generation)
+                            && super::confirm::target_uid_matches_row(&row, target)
+                            && row.pod_ip == expected_ip => {}
+                    Ok(Ok(_)) => state.mark_execution_retired(),
+                    Ok(Err(err)) if !is_transient_reresolve_error(&err) => return Err(err),
+                    Ok(Err(_)) | Err(_) => {}
+                }
+                return Ok(());
+            }
             let ctx = (sandbox_id, target, deadline, started_at);
             let Some((_, pre_term, _)) = self.eval_post_ip_reflector(ctx, state, None).await?
             else {
@@ -632,7 +867,7 @@ impl KubernetesSubstrate {
             let retry_at = || deadline.min(Instant::now() + start_wait_poll_interval(started_at));
             let mut unseen_dispatched = false;
             let res = self
-                .fallback_resolve_pod_ip_for_readiness(
+                .fallback_resolve_pod_ip_for_readiness_owned(
                     sandbox_id,
                     target,
                     crate::pod_ops::ReadinessFallbackLookup {
@@ -642,23 +877,23 @@ impl KubernetesSubstrate {
                         skipped_cached: None,
                         refused_kueue_rvs: None,
                     },
-                    &permit,
+                    permit,
                     &observed,
                     (&mut state.fallback_since, &mut unseen_dispatched),
                 )
                 .await;
-            drop(permit);
             if !state.seen_in_store && unseen_dispatched {
                 state.healthy_unseen_get_done = true;
             }
             match res {
-                Ok((ReadinessFallback::DeferredInGrace, _)) => {
+                Ok((ReadinessFallback::DeferredInGrace, _, _)) => {
                     let _ = self.eval_post_ip_reflector(ctx, state, None).await?;
                     return Ok(());
                 }
                 Ok((
-                    fb @ (ReadinessFallback::Ip(..) | ReadinessFallback::PendingAlive(_)),
+                    fb @ (ReadinessFallback::Ip(..) | ReadinessFallback::PendingAlive { .. }),
                     persisted_state,
+                    deferred_metadata,
                 )) => {
                     let term_unconfirmed = unverified_term.is_some() && persisted_state.is_none();
                     match unverified_term {
@@ -668,6 +903,13 @@ impl KubernetesSubstrate {
                     }
                     state.unconfirmed_cached_uid = None;
                     state.verified_terminal_or_absent = false;
+                    state.next_ownership_recheck_at = match fb {
+                        ReadinessFallback::PendingAlive {
+                            observe_only_absent_or_terminal: true,
+                            ..
+                        } if target.pod_uid.is_some() => Some(retry_at()),
+                        _ => None,
+                    };
                     state.terminal_retry_at = None;
                     let prev_uid = state.tracked_uid.clone();
                     if let Some(ReadinessPersistedState(pn, tu, ku, ap)) = persisted_state {
@@ -676,11 +918,37 @@ impl KubernetesSubstrate {
                     }
                     match fb {
                         ReadinessFallback::Ip(resolved, rv) => {
-                            state.candidate = Some(resolved);
-                            state.live_published = (resolved.1 == PodIpSource::Published)
-                                .then_some((Some(resolved.0), rv));
+                            let fence_changed = state
+                                .deferred_metadata
+                                .as_ref()
+                                .zip(deferred_metadata.as_ref())
+                                .is_some_and(|(prev, next)| {
+                                    prev.pod.uid() == next.pod.uid()
+                                        && (prev.observed_row_uid != next.observed_row_uid
+                                            || prev.observed_row_updated_at
+                                                != next.observed_row_updated_at)
+                                });
+                            let unrecorded_rec = target.pod_uid.is_none()
+                                && deferred_metadata.as_ref().is_some_and(|d| {
+                                    d.observed_row_uid.is_none() && d.observed_row_recovering
+                                });
+                            let matches_staged = !fence_changed
+                                && state.candidate == Some(resolved)
+                                && state.deferred_metadata.as_ref().is_some_and(|prev| {
+                                    prev.pod.uid()
+                                        == deferred_metadata.as_ref().and_then(|d| d.pod.uid())
+                                });
+                            if fence_changed || (unrecorded_rec && !matches_staged) {
+                                state.clear_candidate();
+                                state.live_published = None;
+                            } else {
+                                state.candidate = Some(resolved);
+                                state.deferred_metadata = deferred_metadata;
+                                state.live_published = (resolved.1 == PodIpSource::Published)
+                                    .then_some((Some(resolved.0), rv));
+                            }
                         }
-                        ReadinessFallback::PendingAlive(_)
+                        ReadinessFallback::PendingAlive { .. }
                             if term_unconfirmed
                                 || (prev_uid.is_some() && state.tracked_uid != prev_uid)
                                 || state
@@ -688,12 +956,13 @@ impl KubernetesSubstrate {
                                     .is_some_and(|(_, s)| s == PodIpSource::Published) =>
                         {
                             state.candidate = None;
+                            state.deferred_metadata = None;
                             state.live_published = None;
                         }
                         _ => {}
                     }
                 }
-                Ok((ReadinessFallback::TerminalOrAbsent, _)) => {
+                Ok((ReadinessFallback::TerminalOrAbsent, _, _)) => {
                     if let Some(Some(key)) = unverified_term {
                         state.checked_terminal = Some(key);
                     }
@@ -702,9 +971,24 @@ impl KubernetesSubstrate {
                     state.verified_terminal_or_absent = true;
                     state.terminal_retry_at = None;
                     state.candidate = None;
+                    state.deferred_metadata = None;
+                    if target.pod_uid.is_some() {
+                        if let Ok(Ok(snap)) = timeout_at(
+                            deadline,
+                            self.live_execution_snapshot(sandbox_id, target.generation),
+                        )
+                        .await
+                            && snapshot_matches_target(target, &snap).is_none()
+                        {
+                            state.mark_execution_retired();
+                            state.next_ownership_recheck_at = None;
+                        } else {
+                            state.next_ownership_recheck_at = Some(retry_at());
+                        }
+                    }
                 }
                 Err((e, clean)) if clean || !is_transient_reresolve_error(&e) => return Err(e),
-                Ok((ReadinessFallback::TimedOut { .. }, _)) | Err(_) => {
+                Ok((ReadinessFallback::TimedOut { .. }, _, _)) | Err(_) => {
                     state.terminal_retry_at = unverified_term.is_some().then(retry_at);
                 }
             }

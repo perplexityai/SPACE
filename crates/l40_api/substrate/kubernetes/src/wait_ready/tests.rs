@@ -1,4 +1,5 @@
 mod fallback_and_proxy;
+pub(crate) mod pre_probe_deferral;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -527,25 +528,54 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
     // pod applied after the relist, never by running this out. The wait makes
     // Postgres round trips, and the Postgres the tests share has stalled for
     // longer than the 2 s this used to allow.
-    let (ip, source) = wait_create_ip(&substrate, sandbox_id, &target, Duration::from_secs(30))
+    let handoff = PreIpHandoff::default();
+    let PodIpWaitOutcome::Assigned(ip, source) = substrate
+        .wait_for_pod_ip_assignment(
+            SandboxApiMetricIdentity::native("create"),
+            sandbox_id,
+            &target,
+            Instant::now() + Duration::from_secs(30),
+            None,
+            PreIpWaitOptions {
+                handoff: Some(&handoff),
+                ..Default::default()
+            },
+        )
         .await?
-        .expect("pod IP resolved");
+    else {
+        panic!("pod IP resolved");
+    };
     driver.await?;
 
     assert_eq!(
         (ip, source),
         (PodIp::parse("192.0.2.99")?, PodIpSource::Published)
     );
-    let execution = pplx_space_sandbox_store::debug_reads::executions(&db.pool, sandbox_id)
-        .await?
-        .into_iter()
-        .find(|execution| execution.generation == 1 && execution.active)
-        .ok_or("no active generation-1 execution")?;
-    let (stored_uid, stored_ip, stored_state) = (
-        execution.pod_uid.map(|uid| uid.as_str().to_owned()),
-        execution.pod_ip,
-        execution.state,
-    );
+    let read_exec = || async {
+        let execution = pplx_space_sandbox_store::debug_reads::executions(&db.pool, sandbox_id)
+            .await?
+            .into_iter()
+            .find(|execution| execution.generation == 1 && execution.active)
+            .ok_or("no active generation-1 execution")?;
+        Ok::<_, BoxError>((
+            execution.pod_uid.map(|uid| uid.as_str().to_owned()),
+            execution.pod_ip,
+            execution.state,
+        ))
+    };
+    if case == DegradedWatchCase::RecoveringExecution {
+        let (pre_uid, pre_ip, pre_state) = read_exec().await?;
+        assert_eq!(pre_uid.as_deref(), Some(pod_uid));
+        assert_eq!(pre_ip.as_deref(), None);
+        assert_eq!(pre_state, "recovering");
+        let mut post = PostIpProxyState::new(&substrate, &target, (ip, source), &handoff);
+        assert!(
+            substrate
+                .record_confirmed(sandbox_id, ip, source, &target, &mut post)
+                .await?
+        );
+    }
+    let (stored_uid, stored_ip, stored_state) = read_exec().await?;
     assert_eq!(stored_uid.as_deref(), Some(pod_uid));
     assert_eq!(stored_ip.as_deref(), Some("192.0.2.99"));
     assert_eq!(
@@ -856,13 +886,30 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     };
     let exp_row = |u: &str, i: Option<&str>| (Some(u.into()), i.map(str::to_owned));
     let g0 = (resolved_ip.0, gets(), row_uid_ip().await?);
-    assert_eq!(g0, (ip("10.0.8.8"), 1, exp_row(new_uid, Some("10.0.8.8"))));
+    assert_eq!(g0, (ip("10.0.8.8"), 1, exp_row(old_uid, Some("10.0.1.1"))));
     let mut post = proxy_reresolve::PostIpProxyState::new(&sub, &target, resolved_ip, &handoff);
+    assert!(
+        sub.record_confirmed(sbx, resolved_ip.0, resolved_ip.1, &target, &mut post)
+            .await?
+    );
+    assert_eq!(row_uid_ip().await?, exp_row(new_uid, Some("10.0.8.8")));
     let (far, store) = (Instant::now() + Duration::from_secs(5), &sub.store);
     macro_rules! step_post {
-        () => {{
+        () => {
+            step_post!(None)
+        };
+        ($pre:expr) => {{
             sub.reresolve_post_ip_proxy_candidate(sbx, &target, far, Instant::now(), &mut post)
                 .await?;
+            if let Some(expected_pre) = $pre {
+                assert_eq!(row_uid_ip().await?, expected_pre);
+            }
+            if let Some((cand_ip, cand_src)) = post.candidate {
+                assert!(
+                    sub.record_confirmed(sbx, cand_ip, cand_src, &target, &mut post)
+                        .await?
+                );
+            }
             (post.candidate, gets(), row_uid_ip().await?)
         }};
     }
@@ -872,7 +919,7 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     };
     let p20 = running_pod(new_uid, "10.0.8.9", Some("20"));
     apply_pod(&writer, &events_tx, pod_name, p20);
-    let s9 = step_post!();
+    let s9 = step_post!(Some(exp_row(new_uid, Some("10.0.8.8"))));
     assert_eq!(s9.0, pub_ip("10.0.8.9"));
     assert_eq!(s9.2, exp_row(new_uid, Some("10.0.8.9")));
     let r9 = store.active_execution_status(sbx).await?.unwrap();
@@ -980,21 +1027,27 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     del31.metadata.deletion_timestamp =
         Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(del_ts));
     *reply_pod.lock().unwrap() = del31;
+    // Deferring pre-probe metadata writes on unpinned waits avoids two
+    // redundant pre-probe revalidation GETs (dropping cumulative counts from
+    // 7 -> 5 here, 8 -> 6 at the creating reset, and 9 -> 7 at deletion).
     let s102 = step_post!();
-    assert_eq!(s102, (None, 7, exp_row(new_uid, Some("10.0.8.102"))));
-    let c3 = ("new-uid-3", "10.0.8.10", "32", false);
-    let c4 = ("new-uid-4", "10.0.8.11", "40", true);
-    for (u, ip_s, rv, pre) in [c3, c4] {
+    assert_eq!(s102, (None, 5, exp_row(new_uid, Some("10.0.8.102"))));
+    let c3 = ("new-uid-3", "10.0.8.10", "32", false, 5, 6);
+    let c4 = ("new-uid-4", "10.0.8.11", "40", true, 6, 6);
+    for (u, ip_s, rv, pre, pend_gets, run_gets) in [c3, c4] {
         if pre {
             let f = store.persist_pod_metadata(sbx, 1, Some(u), None, None);
             f.await?;
         }
+        let pre_row = row_uid_ip().await?;
         let mut pend_u = sandbox_pod(pod_name, u, sbx, 1, "Pending", None);
         pend_u.metadata.resource_version = Some(rv.into());
         feed_pod(pend_u);
-        assert_eq!(step_post!(), (None, 8, exp_row(u, None)));
+        assert_eq!(step_post!(), (None, pend_gets, pre_row.clone()));
+        assert_eq!(row_uid_ip().await?, pre_row);
         feed_pod(running_pod(u, ip_s, Some(rv)));
-        assert_eq!(step_post!(), (pub_ip(ip_s), 8, exp_row(u, Some(ip_s))));
+        let s_u = step_post!(Some(pre_row.clone()));
+        assert_eq!(s_u, (pub_ip(ip_s), run_gets, exp_row(u, Some(ip_s))));
     }
     let cq = pplx_space_sql_locator::sql!(
         "UPDATE sandbox_k8s_executions SET state = 'creating', pod_uid = NULL, pod_ip = NULL, updated_at = updated_at + INTERVAL '1 ms' WHERE sandbox_id = $1"
@@ -1004,7 +1057,7 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     stale_c.spec.get_or_insert_with(Default::default).node_name = Some("worker-b".into());
     apply_pod(&writer, &events_tx, pod_name, stale_c);
     *reply_pod.lock().unwrap() = sandbox_pod(pod_name, "new-uid-5", sbx, 1, "Pending", None);
-    assert_eq!(step_post!(), (None, 8, (None, None)));
+    assert_eq!(step_post!(), (None, 6, (None, None)));
     store
         .persist_pod_metadata(sbx, 1, Some("new-uid-4"), Some("10.0.8.11"), None)
         .await?;
@@ -1014,17 +1067,39 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     let mut del_p = running_pod("new-uid-4", "10.0.8.12", Some("50"));
     del_p.spec.get_or_insert_with(Default::default).node_name = Some("worker-del".into());
     feed_pod(del_p);
-    let sd = step_post!();
+    sub.reresolve_post_ip_proxy_candidate(sbx, &target, far, Instant::now(), &mut post)
+        .await?;
+    assert_eq!(post.candidate, pub_ip("10.0.8.12"));
+    assert!(
+        !sub.record_confirmed(
+            sbx,
+            ip("10.0.8.12"),
+            PodIpSource::Published,
+            &target,
+            &mut post
+        )
+        .await?
+    );
+    assert!(post.is_execution_retired());
     let del_r = store.active_execution_status(sbx).await?.unwrap();
-    assert_eq!(sd.0, pub_ip("10.0.8.12"));
     assert_eq!(del_r.k8s_node_name.as_deref(), Some("node-a"));
+    // Fresh state to exercise terminal-pod verification after the deleting rejection retired `post`.
+    post = proxy_reresolve::PostIpProxyState::new(
+        &sub,
+        &target,
+        (ip("10.0.8.12"), PodIpSource::Published),
+        &PreIpHandoff::default(),
+    );
     let mut term_p = running_pod("new-uid-4", "10.0.8.12", Some("55"));
     let ts_now = k8s_openapi::jiff::Timestamp::now();
     term_p.metadata.deletion_timestamp =
         Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(ts_now));
     feed_pod(term_p);
     let st_t = step_post!();
-    assert_eq!((st_t.0, st_t.1), (None, 9));
+    assert_eq!((st_t.0, st_t.1), (None, 7));
+    store
+        .persist_pod_metadata(sbx, 1, Some("new-uid-4"), Some("10.0.8.12"), None)
+        .await?;
     let (mut snap, mut skip) = (sub.live_execution_snapshot(sbx, 1).await?, None);
     store
         .persist_pod_metadata(sbx, 1, Some("new-uid-4"), Some("10.0.8.13"), None)
