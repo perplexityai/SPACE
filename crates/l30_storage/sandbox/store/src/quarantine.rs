@@ -34,6 +34,10 @@ use pplx_space_sql_locator::sql;
 /// selection holds the row `FOR UPDATE` in the same transaction. The caller
 /// treats `false` as lost ownership and rolls back. The caller must pass its
 /// open transaction.
+///
+/// Receipt ingest doesn't call it for a failed create, which
+/// [`fail_rolled_back_create`] handles. Older releases did, so rows they left
+/// at `created` can still exist.
 pub async fn converge_activation_rollback<C>(
     tx: &mut C,
     node_id: NodeId,
@@ -125,6 +129,54 @@ where
     .execute(tx.into_sqlx())
     .await?;
     Ok(converged.rows_affected() == 1)
+}
+
+/// Fail a sandbox whose node gave up its create: nothing would move the row on
+/// from `created`. Moves the row to `failed`, unplaced, keeping the node as its
+/// `target_node_id` when it has none. Returns `true` when the row
+/// failed. **Observed projection**: the node reported it gave up the
+/// activation.
+///
+/// It guards the row as [`converge_activation_rollback`] does: still on
+/// `node_id`, outside the `quarantined`, `deleted` and `deleting` lifecycles,
+/// with no unsettled runtime-upgrade dispatch. Fencing the receipt's exact
+/// execution belongs to the caller, whose
+/// [`crate::k8s_executions::quarantine_rollback::lock_activation_rollback_candidates`]
+/// selection holds the row and its active execution `FOR UPDATE` in the same
+/// transaction. That execution must stay active: cleanup of a `failed` row
+/// finds the pod through it. `false` when the row no longer matches, and
+/// nothing changes. The caller must pass its open transaction.
+pub async fn fail_rolled_back_create<C>(
+    tx: &mut C,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let failed = sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET lifecycle = 'failed',
+                placement = 'unplaced',
+                target_node_id = COALESCE(target_node_id, active_node_id),
+                active_node_id = NULL,
+                command_ready_pending = FALSE,
+                lifecycle_changed_at = NOW()
+          WHERE id = $1
+            AND active_node_id = $2
+            AND lifecycle NOT IN ('quarantined', 'deleted', 'deleting')
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
+    ))
+    .bind(sandbox_id)
+    .bind(node_id)
+    .execute(tx.into_sqlx())
+    .await?;
+    Ok(failed.rows_affected() == 1)
 }
 
 /// Whether a rollback of a `restoring` row to `suspended` may retire

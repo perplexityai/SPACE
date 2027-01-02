@@ -394,6 +394,107 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
     Ok(())
 }
 
+/// A create its node gave up is `failed` and unplaced with its execution still
+/// active, so its rollback never loses the pod: while the API server rejects
+/// the pod's delete the row goes back to `failed`, a rollback that dies right
+/// after claiming the row leaves the execution that names the pod active, and
+/// once the delete is accepted the row goes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_create_its_node_failed_keeps_its_pod_findable_until_it_is_deleted() -> TestResult {
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
+        KubeReply, KubeRequest, kube_status, scripted_kube_client, substrate_with_store_and_client,
+    };
+    use hyper::http::{Method, StatusCode};
+    use pplx_space_db_test_fixtures::pg_test_db;
+    use pplx_space_sandbox_store::create::{CreateRollbackFence, claim_failed_create_for_delete};
+    use pplx_space_sandbox_store::k8s_executions::{
+        active_execution_status, claim::insert_creating_claim,
+    };
+
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let dbh = Db::from(pool.clone());
+    let id = SandboxId::new();
+    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, "failed").await?;
+    insert_creating_claim(pool, id, 1, "sbx-given-up", "space").await?;
+    let created_at = pplx_space_sandbox_store::get(&dbh, id)
+        .await?
+        .ok_or("no row")?
+        .created_at;
+    let fence = CreateRollbackFence {
+        created_at,
+        active_node_id: None,
+        restore_lease_token: None,
+        execution_generation: None,
+        activation_attempt_id: None,
+        only_failed: true,
+    };
+    let lifecycle = async || -> TestResult<Option<String>> {
+        Ok(pplx_space_sandbox_store::get(&dbh, id)
+            .await?
+            .map(|row| row.lifecycle))
+    };
+    let active_pod = async || -> TestResult<Option<String>> {
+        Ok(active_execution_status(pool, id, 0)
+            .await?
+            .map(|row| row.pod_name))
+    };
+    let controller = |status| {
+        let (client, log) = scripted_kube_client(move |request| {
+            if request.method != Method::GET {
+                return kube_status(status, "Scripted");
+            }
+            KubeReply::Json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {"name": "sbx-given-up", "namespace": "space", "uid": "uid-given-up"},
+                    "status": {"phase": "Pending"},
+                }),
+            )
+        });
+        let substrate = substrate_with_store_and_client(pool.clone(), client);
+        (SandboxController::new(kubernetes(substrate)), log)
+    };
+    let deletes_pod =
+        |r: &KubeRequest| r.method == Method::DELETE && r.path.ends_with("/sbx-given-up");
+
+    let (rejecting, rejected) = controller(StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        !rejecting
+            .rollback_created_sandbox_fenced(&dbh, id, fence)
+            .await
+    );
+    assert!(rejected.lock().unwrap().iter().any(deletes_pod));
+    assert_eq!(lifecycle().await?.as_deref(), Some("failed"));
+    assert_eq!(active_pod().await?.as_deref(), Some("sbx-given-up"));
+
+    // The claim commits before the pod's delete is sent.
+    let mut tx = dbh.begin().await?;
+    let claim = claim_failed_create_for_delete(&mut tx, id, fence, None).await?;
+    tx.commit().await?;
+    assert!(claim.is_some());
+    assert_eq!(lifecycle().await?.as_deref(), Some("deleting"));
+    assert_eq!(active_pod().await?.as_deref(), Some("sbx-given-up"));
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'failed' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+
+    let (accepting, accepted) = controller(StatusCode::OK);
+    assert!(
+        accepting
+            .rollback_created_sandbox_fenced(&dbh, id, fence)
+            .await
+    );
+    assert!(accepted.lock().unwrap().iter().any(deletes_pod));
+    assert_eq!(lifecycle().await?, None);
+    Ok(())
+}
+
 /// Direct twin lives in `crates/l40_api/substrate/direct/src/tests.rs`
 /// (`delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activation`).
 #[tokio::test(flavor = "current_thread")]

@@ -286,6 +286,7 @@ async fn r1b_all_paths_enforce_three_state_and_ordinary_behavior() -> TestResult
         let fin_id = seed_k8s(p, "suspending", Some(n), n, st).await?;
         let (_, fin_art) = seed_snap(p, fin_id, n, "full", "suspend", -1).await?;
         let crb_id = seed_k8s(p, "started", Some(n), n, st).await?;
+        let frb_id = seed_k8s(p, "creating", Some(n), n, st).await?;
         let sp_id = seed_k8s(p, "started", Some(n), n, st).await?;
         let (sp_snap, _) = seed_snap(p, sp_id, n, "full", "suspend", -1).await?;
 
@@ -300,6 +301,7 @@ async fn r1b_all_paths_enforce_three_state_and_ordinary_behavior() -> TestResult
             qrb::lock_activation_rollback_candidates(&mut *itx, n, rb_p, RKR, "stopped").await?;
         let crb = qr::converge_activation_rollback(&mut *itx, n, crb_id, RecTarget::Stopped, false)
             .await?;
+        let frb = qr::fail_rolled_back_create(&mut *itx, n, frb_id).await?;
         let sp = qpub::lock_suspended_projection_candidates(&mut *itx, n, sp_p, BINDS).await?;
         let rdy = rsp::lock_candidates(&mut *itx, sp_snap).await?;
         itx.commit().await?;
@@ -322,10 +324,11 @@ async fn r1b_all_paths_enforce_three_state_and_ordinary_behavior() -> TestResult
             h_rb,
             ret,
             crb,
+            frb,
             h_sp,
             h_rdy,
         ];
-        assert_eq!(hits, [ok; 10], "ingest {st:?}");
+        assert_eq!(hits, [ok; 11], "ingest {st:?}");
     }
 
     let q_id = seed_sbx(p, Sub::Kubernetes, "quarantined", Some(n)).await?;

@@ -185,6 +185,7 @@ async fn lock_activation_rollback_candidates_locks_the_sandbox_and_its_fenced_ex
             prior_lifecycle: "starting".to_string(),
             failure_message: Some("boot failed".to_string()),
             stay_stopped_upgrade: false,
+            command_ready_pending: false,
         }]
     );
     // `FOR UPDATE OF s, execution`: both rows, so that even a key-share lock
@@ -321,5 +322,77 @@ async fn retire_rolled_back_execution_fences_on_the_generation_and_attempt() -> 
     let retired = execution_version(pool, execution.id).await?;
     assert!(!retire_rolled_back_execution(pool, sandbox_id, 4, "suspended", attempt).await?);
     assert_eq!(execution_version(pool, execution.id).await?, retired);
+    Ok(())
+}
+
+/// Failing a rolled-back create moves only a row still on the reporting node
+/// and outside the hold and delete lifecycles, and ends the create: its own
+/// finalize, which matches a `creating` row with no node, can no longer
+/// publish the sandbox as `started`.
+#[tokio::test(flavor = "current_thread")]
+async fn fail_rolled_back_create_moves_only_a_row_on_its_node_and_ends_the_create() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = insert_node(pool).await?;
+    let other_node = insert_node(pool).await?;
+    let read = async |sandbox_id| -> TestResult<(String, Option<NodeId>, Option<NodeId>)> {
+        let row = crate::get(pool, sandbox_id).await?.ok_or("no row")?;
+        Ok((row.lifecycle, row.active_node_id, row.target_node_id))
+    };
+    for (lifecycle, reporting_node, fails) in [
+        ("creating", node_id, true),
+        ("created", node_id, true),
+        ("creating", other_node, false),
+        ("quarantined", node_id, false),
+        ("deleting", node_id, false),
+    ] {
+        let (sandbox_id, _, attempt) = seed(pool, node_id, lifecycle).await?;
+        let before = read(sandbox_id).await?;
+        let mut tx = pool.begin().await?;
+        let failed =
+            crate::quarantine::fail_rolled_back_create(&mut *tx, reporting_node, sandbox_id)
+                .await?;
+        if failed {
+            super::reopen_failed_create_activation(&mut *tx, sandbox_id, 4, attempt).await?;
+        }
+        tx.commit().await?;
+        assert_eq!(failed, fails, "{lifecycle}");
+        // A first activation that never finished: the sweep then removes the
+        // pod even if kubelet boots it again.
+        let swept = crate::k8s_executions::first_activation(
+            pool,
+            sandbox_id,
+            pplx_space_node_model::SubstrateKind::Kubernetes,
+        )
+        .await?;
+        assert_eq!(
+            swept.is_some_and(|first| first.first_activation_unfinished),
+            fails,
+            "{lifecycle}"
+        );
+        let expected = if fails {
+            ("failed".to_owned(), None, Some(node_id))
+        } else {
+            before
+        };
+        assert_eq!(read(sandbox_id).await?, expected, "{lifecycle}");
+        if fails {
+            assert!(
+                !crate::create::finalize_created(
+                    pool,
+                    sandbox_id,
+                    "started",
+                    "on_node",
+                    Some(node_id),
+                    false,
+                    None,
+                )
+                .await?,
+                "{lifecycle}"
+            );
+        }
+    }
     Ok(())
 }

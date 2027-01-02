@@ -873,12 +873,16 @@ async fn port_exposures(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Vec<
 }
 
 /// An activation-rollback receipt that matches the active execution's
-/// generation and attempt moves the row to the receipt's `created`,
-/// `stopped` or `suspended` target out of every lifecycle but `quarantined`,
-/// `deleting` and the stored non-variants. The move unplaces the row, clears
+/// generation and attempt moves the row to the receipt's `stopped` or
+/// `suspended` target out of every lifecycle but `quarantined`, `deleting`
+/// and the stored non-variants. A `created` target does the same, except that
+/// it moves a create to `failed`: a `creating` row, or a `started` one whose
+/// guest nobody has reached. The other rows here have one execution too, so an
+/// execution count can't stand in for that. The move unplaces the row, clears
 /// `active_node_id`, backfills an empty `target_node_id` from it, retires the
 /// execution (`replaced`, or `suspended` for a suspended target, since this
-/// publishes with abandoned-restore retirement disabled), and
+/// publishes with abandoned-restore retirement disabled) unless it failed a
+/// create, whose cleanup needs it active and not `running`, and
 /// resets the observation of open port exposures only. The candidate query
 /// compares the lifecycle trimmed and lower-cased, so a padded `quarantined`
 /// is refused like the canonical one. It also reads the normalized lifecycle
@@ -898,9 +902,20 @@ async fn activation_rollback_receipt_converges_its_target_out_of_every_live_life
     let node_id = ready_node(pool).await?;
 
     let mut mismatches = Vec::new();
-    for stored in StoredSandboxLifecycle::all_as_str().chain([" Quarantined ", "bogus"]) {
+    for (stored, command_ready_pending) in StoredSandboxLifecycle::all_as_str()
+        .chain([" Quarantined ", "bogus"])
+        .map(|stored| (stored, false))
+        .chain([("started", true)])
+    {
         let (sandbox_id, _) = insert_running(pool, node_id, stored).await?;
         clear_target_node(pool, sandbox_id).await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET command_ready_pending = $2 WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(command_ready_pending)
+        .execute(pool)
+        .await?;
         insert_port_exposures(pool, sandbox_id, node_id).await?;
         let attempt = Uuid::now_v7();
         // The rollback matches the attempt, not a route, so the claim alone
@@ -926,16 +941,20 @@ async fn activation_rollback_receipt_converges_its_target_out_of_every_live_life
         let mut expected = before.clone();
         let mut expected_exposures = exposures_before.clone();
         if converges {
-            expected.lifecycle = target.to_owned();
+            let fails_create =
+                target == "created" && (stored == "creating" || command_ready_pending);
+            expected.lifecycle = if fails_create { "failed" } else { target }.to_owned();
             expected.placement = "unplaced".to_owned();
             expected.active_node_id = None;
             expected.target_node_id = Some(node_id);
-            expected.execution_active = Some(false);
+            // A failed create's cleanup finds the pod through its execution,
+            // which goes back to an unfinished first activation.
+            expected.execution_active = Some(fails_create);
             expected.execution_state = Some(
-                if target == "suspended" {
-                    "suspended"
-                } else {
-                    "replaced"
+                match target {
+                    _ if fails_create => "created",
+                    "suspended" => "suspended",
+                    _ => "replaced",
                 }
                 .to_owned(),
             );

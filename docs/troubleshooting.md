@@ -90,6 +90,59 @@ This prints sandbox listings and the saved creation/deletion operations, sandbox
 
 Inspect a running process with `GET /v1/sandboxes/{sandbox_id}/processes/{process_id}`. An empty process list is expected after a command exits; use the saved event transcript to check its result. Keep a failed transcript for diagnosis, but review it for secrets before sharing it.
 
+## A sandbox that stays `creating` after its create failed
+
+When a worker gives up a Kubernetes sandbox's first start, the control plane
+marks the sandbox `failed`. A create that is still running then deletes the pod
+and the sandbox. If the create has already returned, or can't delete the pod,
+the cluster controller's failed-sandbox cleanup, which is on by default, removes
+the pod later, and the sandbox stays `failed`: delete it like any other failed
+sandbox.
+
+Older releases stored `created` instead. Nothing retries or ages out such a row,
+and the API reports it as `creating`. Upgrading doesn't change existing rows,
+and an internal API replica still on an older release can add more, so finish
+the rollout first. A few rows can still reach `created` after that: a restart
+the worker gave up, or a create that a drain or a timeout had already failed
+when the worker's report arrived. List the rows, 100 at a time. To read the next
+page, replace the zero UUID with the last `id` you got:
+
+```sql
+SELECT s.id, 'sbx_' || s.id AS sandbox_id, s.org_id, s.lifecycle_changed_at,
+       (SELECT COUNT(*) FROM sandbox_k8s_executions e
+         WHERE e.sandbox_id = s.id) AS executions,
+       EXISTS (SELECT 1 FROM snapshots sn
+                WHERE sn.sandbox_id = s.id) AS has_snapshot
+  FROM sandboxes s
+ WHERE s.id > '00000000-0000-0000-0000-000000000000'
+   AND s.managed_by = 'k8s'
+   AND s.lifecycle = 'created'
+   AND s.active_node_id IS NULL
+   AND s.lifecycle_changed_at < NOW() - INTERVAL '1 hour'
+   AND NOT EXISTS (
+       SELECT 1 FROM sandbox_k8s_executions e
+        WHERE e.sandbox_id = s.id AND e.active
+   )
+ ORDER BY s.id
+ LIMIT 100;
+```
+
+`executions` and `has_snapshot` help the owner recognize a sandbox, but no value
+of them proves that a create never ran. Any row may be a sandbox whose restart
+failed, with data its owner still wants. Get the owner's agreement before you
+delete any of them.
+
+A `created` sandbox can still be started, and a delete doesn't check that it is
+still the one you listed. Have the owner stop using it first, then run the query
+again for that `id` alone, and delete it only if the row still comes back with
+the same `lifecycle_changed_at` and `executions`. Then send `DELETE
+/v1/sandboxes/{sandbox_id}` with an `Idempotency-Key`. The delete tries to
+remove a pod that remains, but it can succeed without doing so, and it drops the
+only record of the pod's name. Note `pod_name` from the row's
+`sandbox_k8s_executions` first, wait for the delete operation to finish, and
+check that the pod is gone. Don't delete the rows in SQL. On a shared
+deployment, get a cluster administrator's approval of the list first.
+
 ## A sandbox quarantined after an interrupted suspend
 
 A suspend the node loses before its own capture is saved, to a host restart or

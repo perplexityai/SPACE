@@ -63,7 +63,7 @@ fn secs(secs: u64) -> TestResult<PositiveDuration> {
 /// [`redrive_stranded_suspending_evacuations`]); no single production write
 /// leaves it, so it is seeded directly. `created`, for the gone-node
 /// give-up tests, is the row a node's rollback of the create's activation
-/// leaves (`pplx_space_sandbox_store::quarantine::converge_activation_rollback`
+/// left before receipt ingest failed such a row instead (`pplx_space_sandbox_store::quarantine::converge_activation_rollback`
 /// on a row whose pod was scheduled on `node`): unplaced, no active node,
 /// `node` kept as its target node.
 async fn insert_sandbox(

@@ -544,8 +544,8 @@ async fn non_evacuable_lifecycles_occupy_the_node_without_blocking_a_drain() -> 
     let node = insert_node(pool, Heartbeat::Fresh).await?;
 
     // The stop stamp leaves a Direct `stopped` row on its node. No writer
-    // leaves `created` on a node: an activation rollback writes it
-    // unplaced, with no active node. The row stays for the occupancy and
+    // leaves `created` on a node: an older release's activation rollback
+    // wrote it unplaced, with no active node. The row stays for the occupancy and
     // residency arms that count a `created` row on the node it names.
     for lifecycle in ["stopped", "created"] {
         let sandbox =

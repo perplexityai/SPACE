@@ -999,7 +999,7 @@ pub struct PostCommitSandboxEvent {
     sandbox_id: SandboxId,
     event_type: SandboxEventType,
     prior_lifecycle: SandboxLifecycle,
-    target_lifecycle: SandboxTransitionTargetState,
+    target_lifecycle: SandboxLifecycle,
     reason_code: SandboxQuarantineReasonCode,
     error: Option<String>,
 }
@@ -1792,7 +1792,7 @@ pub(super) async fn publish_sandbox_states_with_census(
             sandbox_id: *sandbox_id,
             event_type: SandboxEventType::QuarantineRecovered,
             prior_lifecycle: *prior_lifecycle,
-            target_lifecycle: SandboxTransitionTargetState::Suspended,
+            target_lifecycle: SandboxLifecycle::Suspended,
             reason_code: *reason_code,
             error: None,
         },
@@ -2446,7 +2446,7 @@ async fn apply_activation_receipts(
             sandbox_id: rollback.sandbox_id,
             event_type: SandboxEventType::ActivationRollbackCompleted,
             prior_lifecycle: rollback.prior_lifecycle,
-            target_lifecycle: rollback.target_state,
+            target_lifecycle: rollback.target_lifecycle(),
             reason_code: rollback.reason_code,
             error: rollback.failure_message,
         })
@@ -2486,7 +2486,7 @@ async fn recover_pause_failed_sandboxes(
             sandbox_id: recovery.sandbox_id,
             event_type: SandboxEventType::QuarantineRecovered,
             prior_lifecycle: SandboxLifecycle::Quarantined,
-            target_lifecycle: recovery.target_state,
+            target_lifecycle: recovery.target_state.lifecycle(),
             reason_code: SandboxQuarantineReasonCode::PauseFailed,
             error: None,
         })

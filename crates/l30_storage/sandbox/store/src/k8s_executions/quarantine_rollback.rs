@@ -37,6 +37,9 @@ pub struct ActivationRollbackCandidateRow {
     /// targets the `stay_stopped_target_state` the caller passed: a
     /// stay-stopped runtime upgrade's execution.
     pub stay_stopped_upgrade: bool,
+    /// The stored `sandboxes.command_ready_pending`: a create the caller
+    /// stopped waiting for, whose guest nobody has reached yet.
+    pub command_ready_pending: bool,
 }
 
 /// [`lock_activation_rollback_candidates`]'s statement.
@@ -53,7 +56,8 @@ const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
                 execution.runtime_upgrade_operation_id IS NOT NULL
                     AND execution.activation_attempt_target_state = $4,
                 FALSE
-            )
+            ),
+            s.command_ready_pending
        FROM sandboxes s
        JOIN jsonb_to_recordset($2::jsonb) AS input(
             sandbox_id UUID,
@@ -127,6 +131,7 @@ where
         String,
         Option<String>,
         bool,
+        bool,
     );
     // Acquire `FOR UPDATE OF s, execution` in a separate statement before checking
     // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
@@ -184,6 +189,7 @@ where
                 prior_lifecycle,
                 failure_message,
                 stay_stopped_upgrade,
+                command_ready_pending,
             )| ActivationRollbackCandidateRow {
                 sandbox_id,
                 receipt_id,
@@ -194,6 +200,7 @@ where
                 prior_lifecycle,
                 failure_message,
                 stay_stopped_upgrade,
+                command_ready_pending,
             },
         )
         .collect())
@@ -259,6 +266,46 @@ pub async fn retire_rolled_back_execution(
         > 0;
     tx.finish().await?;
     Ok(retired)
+}
+
+/// Record that a failed create's active execution, at `generation` holding
+/// `activation_attempt_id`, never finished its first activation: `running`
+/// goes back to `created`. **Observed projection**: the node reported it gave
+/// the activation up.
+///
+/// The execution stays active so cleanup can find its pod, and kubelet can
+/// boot that pod again. The transient lifecycle sweeper removes a live VM only
+/// from a first activation that never finished
+/// ([`super::list_failed_active_executions`]); one still marked `running` it
+/// would try to repair, which an unplaced row refuses. Changes nothing when
+/// the execution never reached `running`. The caller must pass the open
+/// transaction that holds [`lock_activation_rollback_candidates`]'s locks.
+pub async fn reopen_failed_create_activation<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    generation: i64,
+    activation_attempt_id: SandboxActivationAttemptId,
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET state = 'created',
+                activation_attempt_expires_at = COALESCE(activation_attempt_expires_at, NOW()),
+                updated_at = NOW()
+          WHERE sandbox_id = $1
+            AND generation = $2
+            AND activation_attempt_id = $3
+            AND active
+            AND state = 'running'"
+    ))
+    .bind(sandbox_id)
+    .bind(generation)
+    .bind(activation_attempt_id)
+    .execute(tx.into_sqlx())
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

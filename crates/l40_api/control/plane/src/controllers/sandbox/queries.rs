@@ -2115,7 +2115,25 @@ impl SandboxController {
                     restore_operation_id.map(|id| id.as_uuid()),
                     "failed to delete sandbox row after substrate create failure",
                 )
-                .await;
+                .await
+                    // The node can give the create up, which fails its row,
+                    // while this waits. The rollback claims a row this create
+                    // inserted only once it is `failed`.
+                    || (restore_operation_id.is_none()
+                        && self
+                            .rollback_created_sandbox_fenced(
+                                db,
+                                sandbox_uuid,
+                                sandbox_store::create::CreateRollbackFence {
+                                    created_at: inserted_at,
+                                    active_node_id: None,
+                                    restore_lease_token: None,
+                                    execution_generation: None,
+                                    activation_attempt_id: None,
+                                    only_failed: true,
+                                },
+                            )
+                            .await);
                 // With the row gone, this create did NOT leave node work
                 // converging (a timeout here failed the substrate's preserve
                 // check, e.g. the pod never scheduled), so strip any retry
@@ -2416,6 +2434,38 @@ impl SandboxController {
             .and_then(|opt| opt.ok_or(CreatedSandboxFetchError::Missing))
             // Not classified: post-side-effect, as above.
             .map_err(|err| internal_error("Sandbox started but DB fetch failed", err))?;
+
+        // The node can still give up a create preserved before its guest was
+        // ready. Report that as a failure, whether or not it can be removed. A
+        // create whose guest was ready may already hold data, so it is left as
+        // it is.
+        if restore_operation_id.is_none()
+            && !outcome.command_ready
+            && sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Failed.as_str()
+        {
+            // This create's lease is complete, which can clear the attempt the
+            // fence would compare. The generation is enough: starts and
+            // restores refuse a `failed` row.
+            let removed = self
+                .rollback_created_sandbox_fenced(
+                    db,
+                    outcome_sandbox_uuid,
+                    mk_rollback_fence(execution_generation, None, true),
+                )
+                .await;
+            let message = "the sandbox failed before its guest was ready; retry";
+            emit_create_sandbox_event(
+                outcome.sandbox_id,
+                SandboxEventType::CreateFailed,
+                create_event_details().error(message),
+            );
+            return Err(on_demand_create_terminal_error(
+                crate::controllers::substrate::SubstrateError::Unavailable {
+                    message: message.into(),
+                },
+                removed,
+            ));
+        }
 
         // When the readiness wait exhausted its ALB-aware budget the substrate
         // returns `command_ready: false`: the pod is running and the row is now
