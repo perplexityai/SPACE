@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use pplx_space_net_common::tls_interception_exemptions::{self, TlsInterceptionExemptions};
 use pplx_space_net_common::{
     EgressAllowV1, EgressDefaultAction, EgressDestinationV1, NetworkPolicyV1,
 };
@@ -344,6 +345,23 @@ impl EgressProfiles {
             policy.egress.allow = dns_resolver_allows(policy.egress.allow);
         }
         policy
+    }
+
+    /// Project the selected profiles and deployment exemptions in enforcement
+    /// order. A tenant policy replaces the template. Preserve `None` for pure
+    /// inheritance so a future template edit still reaches this sandbox.
+    /// Keep the original inputs, not this projection, for the next refresh.
+    pub fn project_override(
+        &self,
+        tenant: Option<NetworkPolicyV1>,
+        template: Option<&NetworkPolicyV1>,
+        exemptions: Option<&TlsInterceptionExemptions>,
+        dns_resolver_allows: fn(Vec<EgressAllowV1>) -> Vec<EgressAllowV1>,
+    ) -> Result<Option<NetworkPolicyV1>, NoTemplatePolicy> {
+        let composed = self.compose_override(tenant, template, dns_resolver_allows)?;
+        Ok(tls_interception_exemptions::compose(
+            exemptions, composed, template,
+        ))
     }
 
     pub fn compose_override(

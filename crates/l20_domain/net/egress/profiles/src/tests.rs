@@ -1,5 +1,48 @@
 use super::*;
 
+#[test]
+fn projection_preserves_inheritance_replacement_and_exemption_order() {
+    use pplx_space_net_common::TlsInterception;
+    let empty = EgressProfiles::default();
+    let profiles = EgressProfiles::from_config(
+        r#"{"audit":{"allow":[{"domain":"audit.example.test"}],"tls_interception_exemptions":[{"domain":"audit.example.test"}]}}"#,
+    ).unwrap();
+    let exemptions =
+        TlsInterceptionExemptions::from_config(r#"[{"domain":"relay.example.test"}]"#).unwrap();
+    let mut template = NetworkPolicyV1::deny_all();
+    template.tls_interception = TlsInterception::On;
+    let project = |selected: &EgressProfiles, tenant, configured: bool| {
+        selected
+            .project_override(
+                tenant,
+                Some(&template),
+                configured.then_some(&exemptions),
+                dns_resolver_allows,
+            )
+            .unwrap()
+    };
+    assert_eq!(project(&empty, None, false), None);
+    let replacement = NetworkPolicyV1::allow_all();
+    assert_eq!(
+        project(&empty, Some(replacement.clone()), true),
+        Some(replacement)
+    );
+    let projected = project(&profiles, None, true).unwrap();
+    assert_eq!(
+        serde_json::to_value(&projected.tls_interception_exemptions).unwrap(),
+        serde_json::json!([{"domain":"audit.example.test"},{"domain":"relay.example.test"}])
+    );
+    assert!(projected.allows_domain("audit.example.test"));
+    assert!(!projected.allows_domain("relay.example.test"));
+    assert_eq!(
+        project(&profiles, Some(projected.clone()), true),
+        Some(projected)
+    );
+    profiles
+        .project_override(None, None, Some(&exemptions), dns_resolver_allows)
+        .unwrap_err();
+}
+
 /// Stands in for the caller's resolver step: the ECW resolvers, as
 /// `/32` CIDRs, when no destination already covers them. api's
 /// `composition_with_the_ecw_resolvers_is_idempotent` repeats the resolver and
