@@ -2372,6 +2372,7 @@ pub enum SandboxQuarantineReasonCode {
     NodePublishedQuarantined,
     OrphanedExecutionMissingArtifact,
     OrphanedExecutionLegacyDeletingState,
+    OrphanNodeHoldsLocalCopy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2470,6 +2471,7 @@ impl SandboxQuarantineReasonCode {
             Self::OrphanedExecutionLegacyDeletingState => {
                 "orphaned_execution_legacy_deleting_state"
             }
+            Self::OrphanNodeHoldsLocalCopy => "orphan_node_holds_local_copy",
         }
     }
 
@@ -2509,7 +2511,8 @@ impl SandboxQuarantineReasonCode {
             | Self::SnapshotRollbackCleanupFailed
             | Self::NodePublishedQuarantined
             | Self::OrphanedExecutionMissingArtifact
-            | Self::OrphanedExecutionLegacyDeletingState => None,
+            | Self::OrphanedExecutionLegacyDeletingState
+            | Self::OrphanNodeHoldsLocalCopy => None,
         }
     }
 }
@@ -2561,6 +2564,7 @@ impl FromStr for SandboxQuarantineReasonCode {
             "orphaned_execution_legacy_deleting_state" => {
                 Ok(Self::OrphanedExecutionLegacyDeletingState)
             }
+            "orphan_node_holds_local_copy" => Ok(Self::OrphanNodeHoldsLocalCopy),
             other => Err(SandboxQuarantineVocabularyParseError {
                 kind: "quarantine reason code",
                 value: other.to_string(),
