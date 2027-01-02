@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pplx-space-net-common = { workspace = true }
+pplx-space-net-egress-profiles = { workspace = true }
 pplx-space-volume-object-store = { workspace = true }
 pplx-space-volmgr-client = { workspace = true }
 pplx-space-policy-decision = { workspace = true }
@@ -24,7 +26,7 @@ tonic = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]

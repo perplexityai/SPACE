@@ -1,6 +1,8 @@
 //! Session-bound local sandboxes. Only the trusted application holds these handles.
 //! Dropping a client connection does not discard a registered sandbox.
 #![cfg(unix)]
+mod network;
+pub use network::{EgressProfiles, NetworkPolicy, NetworkPolicyV1, TcpRoute};
 mod process;
 mod s3;
 pub use s3::{ObjectCredentials, S3Grant, VolumeSpec};
@@ -32,8 +34,8 @@ pub struct Session {
 #[derive(Clone)]
 pub struct Context {
     pub volumes: Vec<S3Grant>,
-    /// Dedicated, host-owned policy gateway. Keep the listener bound until stop.
-    pub gateway: Option<std::num::NonZeroU16>,
+    /// No route means no network, even when the template allows egress.
+    pub network: Option<TcpRoute>,
     /// The trusted resolver supplies the effective policy, not a caller overlay.
     pub revision: u64,
     pub directories: Vec<Directory>,

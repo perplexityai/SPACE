@@ -12,6 +12,7 @@ use tonic::Request;
 
 // Never hand the direct service, filesystem or attached command builder to callers.
 pub(super) struct Engine {
+    gateway: Option<network::Gateway>,
     service: ExecutionService,
     pub(super) shutdown: CancellationToken,
 }
@@ -43,6 +44,12 @@ impl Engine {
         .ok_or(Error::Denied)?;
         record.context.check()?;
         let shutdown = CancellationToken::new();
+        let cancel_on_error = shutdown.clone().drop_guard();
+        let gateway = match &record.context.network {
+            None => None,
+            Some(route) => Some(network::Gateway::open(route, shutdown.clone()).await?),
+        };
+        record.context.check()?;
         let service = ExecutionService::with_config(
             shutdown.clone(),
             ExecutionServiceConfig {
@@ -53,6 +60,7 @@ impl Engine {
             },
         )
         .map_err(|_| Error::Execution)?;
+        cancel_on_error.disarm();
         let timer = shutdown.clone();
         let expires = record.context.expires;
         tokio::spawn(async move {
@@ -67,11 +75,18 @@ impl Engine {
                 }
             }
         });
-        Ok(Self { service, shutdown })
+        Ok(Self {
+            service,
+            shutdown,
+            gateway,
+        })
     }
 
     pub(super) async fn shutdown(&self) -> Result<()> {
         self.shutdown.cancel();
+        if let Some(gateway) = &self.gateway {
+            gateway.drain().await;
+        }
         self.service.drain().await.map_err(|_| Error::Cleanup)
     }
 }
@@ -132,11 +147,10 @@ impl Record {
         }
         self.profile_paths(&mut command, &mut profile);
         if helper.is_none()
-            && let Some(port) = self.context.gateway
+            && let Some(socket) = self.gateway_socket()
         {
-            profile.push_str(&format!(
-                "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
-            ));
+            command.extend(["-D".into(), format!("GATEWAY={socket}")]);
+            profile.push_str("(allow network-outbound (literal (param \"GATEWAY\")))\n");
         }
         command.extend(["-p".into(), profile]);
         command.extend(argv);
@@ -248,6 +262,14 @@ impl Sandbox {
 }
 
 impl Record {
+    fn gateway_socket(&self) -> Option<&str> {
+        self.engine
+            .as_ref()?
+            .gateway
+            .as_ref()
+            .map(|gateway| gateway.socket.as_str())
+    }
+
     async fn spawn(
         &self,
         argv: Vec<String>,
@@ -270,7 +292,7 @@ impl Record {
             .map_err(|_| Error::Denied)?;
         let service = self.service()?;
         let id = ProcessId::new();
-        let request = StartRequest {
+        let mut request = StartRequest {
             command: self.seatbelt(argv, helper)?,
             cwd: Some(cwd.to_str().ok_or(Error::Denied)?.to_owned()),
             env: [
@@ -291,6 +313,13 @@ impl Record {
             clean_env: true,
             ..Default::default()
         };
+        if helper.is_none()
+            && let Some(socket) = self.gateway_socket()
+        {
+            request
+                .env
+                .insert("SPACE_EGRESS_SOCKET".into(), socket.into());
+        }
         let stream = service
             .start(Request::new(request))
             .await
