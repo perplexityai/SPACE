@@ -384,6 +384,7 @@ const EDGE_SOURCES: &[(&str, &[Node], Node)] = &[
     ("ORPHAN_QUARANTINE_INSERT", &[], Quarantined),
     ("PAUSE_FAILED_QUARANTINE_RECOVERY_STARTED", &[Quarantined], Started),
     ("PAUSE_FAILED_QUARANTINE_RECOVERY_PAUSED", &[Quarantined], Paused),
+    ("RESIDENT_RESUME_FAILED_QUARANTINE_RECOVERY_STARTED", &[Quarantined], Started),
     ("ORPHAN_RESTORE_ADOPTION", &[Quarantined], Restoring),
     ("INTERRUPTED_CREATE_RECOVERY", &[Creating], Created),
     ("UNLAUNCHED_START_RECOVERY_STOPPED", &[Starting], Stopped),

@@ -453,6 +453,12 @@ impl QuarantineFacet<'_> {
     pub fn claim_is_current(self, claimed: &ClaimedQuarantineRecoveryCandidate) -> Result<bool> {
         crate::db::quarantine_recovery_claim_is_current(self.0.conn, claimed)
     }
+
+    /// Whether the sandbox currently holds an sbx-manager
+    /// `resident_resume_failed` quarantine row.
+    pub fn is_resident_resume_failed(self) -> Result<bool> {
+        crate::db::is_resident_resume_failed_quarantine(self.0.conn, self.0.id)
+    }
 }
 
 #[derive(Clone, Copy)]

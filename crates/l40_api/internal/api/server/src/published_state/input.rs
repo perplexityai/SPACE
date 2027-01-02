@@ -111,6 +111,17 @@ pub(super) struct PublishedLifecycleRow {
     published_lifecycle: Option<StoredSandboxLifecycle>,
 }
 
+/// A narrow SQL projection for generation-, pod-UID-, and freshness-fenced
+/// recovery of a `resident_resume_failed` quarantine from a node-published
+/// `started` row.
+#[derive(serde::Serialize)]
+pub(super) struct PublishedResidentResumeRecoveryRow<'a> {
+    sandbox_id: SandboxId,
+    execution_generation: Option<i64>,
+    pod_uid: Option<&'a str>,
+    state_changed_at: Option<&'a str>,
+}
+
 impl PublishedSandboxRow {
     pub(super) fn reports_lifecycle(&self, expected: SandboxLifecycle) -> bool {
         self.published_lifecycle == Some(StoredSandboxLifecycle::Live(expected))
@@ -120,6 +131,17 @@ impl PublishedSandboxRow {
         PublishedLifecycleRow {
             sandbox_id: self.sandbox_id,
             published_lifecycle: self.published_lifecycle,
+        }
+    }
+
+    pub(super) fn resident_resume_recovery_projection(
+        &self,
+    ) -> PublishedResidentResumeRecoveryRow<'_> {
+        PublishedResidentResumeRecoveryRow {
+            sandbox_id: self.sandbox_id,
+            execution_generation: self.execution_generation,
+            pod_uid: self.pod_uid.as_deref(),
+            state_changed_at: self.state_changed_at.as_deref(),
         }
     }
 }

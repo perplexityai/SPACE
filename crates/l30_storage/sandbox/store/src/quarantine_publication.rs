@@ -10,6 +10,7 @@
 //! [`crate::ingest::finalize_suspended`].
 
 use pplx_space_accounts::NodeId;
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::{
     SandboxCleanupEpisodeId, SandboxId, SandboxLifecycle, SandboxQuarantineReasonCode,
     SandboxQuarantineRecoveryPolicy, SandboxQuarantineSource, SandboxTransitionReceiptKind,
@@ -77,6 +78,93 @@ where
     .bind(Json(rows_json))
     .bind(quarantine_source.as_str())
     .bind(quarantine_reason.as_str())
+    .fetch_all(tx.into_sqlx())
+    .await?)
+}
+
+/// One locked resident-resume-failed recovery candidate.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ResidentResumeFailedRecoveryCandidate {
+    pub id: SandboxId,
+    pub quarantine_id: Uuid,
+    /// The sandbox's substrate (`k8s` or `space`).
+    pub managed_by: SubstrateKind,
+    /// The published execution generation that matched the active execution or Direct route.
+    pub execution_generation: i64,
+    /// The published pod UID that matched the active Kubernetes execution (when Kubernetes).
+    pub pod_uid: Option<String>,
+    /// The node-published `state_changed_at` timestamp proven newer than `qs.entered_at`.
+    pub state_changed_at: String,
+}
+
+/// Lock, `FOR UPDATE OF s, qs`, each sandbox placed on `node_id` that the node
+/// published in `rows_json` (`sandbox_id`, `execution_generation`, `pod_uid`,
+/// `state_changed_at`) as `started` with a `state_changed_at` strictly newer
+/// than `qs.entered_at` while it sits `quarantined` under an episode of
+/// `quarantine_source` and `quarantine_reason`, with no conflicting evacuation
+/// restore target and a matching active Kubernetes execution (`running` or
+/// `recovery_failed` with non-null `pod_ip`) or Direct route identity. The
+/// locks last until the caller's transaction ends. The caller must pass its
+/// open transaction.
+pub async fn lock_resident_resume_failed_recovery_candidates<C>(
+    tx: &mut C,
+    node_id: NodeId,
+    rows_json: JsonValue,
+    quarantine_source: SandboxQuarantineSource,
+    quarantine_reason: SandboxQuarantineReasonCode,
+) -> Result<Vec<ResidentResumeFailedRecoveryCandidate>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_as(sql!(
+        "SELECT s.id,
+                qs.quarantine_id,
+                s.managed_by,
+                input.execution_generation,
+                NULLIF(BTRIM(input.pod_uid), '') AS pod_uid,
+                input.state_changed_at
+           FROM sandboxes s
+           JOIN jsonb_to_recordset($2::jsonb) AS input(
+               sandbox_id UUID,
+               execution_generation BIGINT,
+               pod_uid TEXT,
+               state_changed_at TEXT
+           ) ON input.sandbox_id = s.id
+           JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
+          WHERE s.active_node_id = $1
+            AND s.evacuation_restore_target IS NULL
+            AND s.lifecycle = 'quarantined'
+            AND qs.source = $3
+            AND qs.reason_code = $4
+            AND input.execution_generation IS NOT NULL
+            AND input.state_changed_at IS NOT NULL
+            AND input.state_changed_at::TIMESTAMPTZ > qs.entered_at
+            AND (
+                (
+                    s.managed_by = $5
+                    AND NULLIF(BTRIM(input.pod_uid), '') IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1
+                          FROM sandbox_k8s_executions e
+                         WHERE e.sandbox_id = s.id
+                           AND e.active
+                           AND e.generation = input.execution_generation
+                           AND NULLIF(BTRIM(e.pod_uid), '') = NULLIF(BTRIM(input.pod_uid), '')
+                           AND e.pod_ip IS NOT NULL
+                           AND e.state IN ('running', 'recovery_failed')
+                    )
+                )
+                OR s.managed_by = $6
+            )
+          ORDER BY s.id
+          FOR UPDATE OF s, qs"
+    ))
+    .bind(node_id)
+    .bind(Json(rows_json))
+    .bind(quarantine_source.as_str())
+    .bind(quarantine_reason.as_str())
+    .bind(SubstrateKind::Kubernetes)
+    .bind(SubstrateKind::Space)
     .fetch_all(tx.into_sqlx())
     .await?)
 }

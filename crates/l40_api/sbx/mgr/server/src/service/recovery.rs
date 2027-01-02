@@ -199,6 +199,8 @@ pub enum StartupRecoveryError {
     SuspendSnapshot(#[from] suspend_snapshot_publication::SuspendSnapshotPublicationError),
     #[error("failed to quarantine sandbox during startup recovery: {0}")]
     MarkQuarantined(#[from] crate::db::MarkQuarantinedError),
+    #[error("failed to recover resident-resume-failed quarantine: {0}")]
+    ResidentResumeFailedRecovery(#[from] crate::db::ResidentResumeFailedRecoveryError),
     #[error("startup recovery found an invalid sandbox ID: {0}")]
     InvalidSandboxId(#[from] SandboxIdParseError),
 }
