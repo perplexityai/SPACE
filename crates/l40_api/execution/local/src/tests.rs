@@ -179,9 +179,10 @@ async fn expired_session_cannot_reopen_or_widen_authority() {
     sb.delete().await.unwrap();
 }
 
-fn context() -> Context {
+pub(super) fn context() -> Context {
     Context {
         gateway: None,
+        volumes: vec![],
         revision: 1,
         directories: vec![],
         protected: vec![],

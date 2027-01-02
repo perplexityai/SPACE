@@ -121,6 +121,7 @@ impl Sandbox {
         record.context.check()?;
         if !matches!(record.state, State::Stopped | State::Running)
             || name.is_empty()
+            || record.objects.values().any(|a| a.name == name)
             || name.len() > 128
             || !name
                 .bytes()
@@ -149,6 +150,10 @@ impl Sandbox {
     /// before accepting new work; never replay an interrupted command.
     pub async fn detach_volume(&self, id: Uuid) -> Result<()> {
         let mut record = self.record.lock().await;
+        if let Some(object) = record.objects.remove(&id) {
+            object.revoked.cancel();
+            return Ok(());
+        }
         if !record.attached.contains_key(&id) {
             return Err(Error::Denied);
         }
@@ -171,6 +176,7 @@ impl Sandbox {
         let running = record.state == State::Running;
         record.stop().await?;
         record.attached.clear();
+        record.objects.clear();
         record.context = next;
         record.context.check()?;
         if running {

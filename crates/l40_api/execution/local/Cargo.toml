@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pplx-space-volume-object-store = { workspace = true }
+pplx-space-volmgr-client = { workspace = true }
 pplx-space-policy-decision = { workspace = true }
 futures-util = "0.3"
 nix = { workspace = true, features = ["user"] }
@@ -26,4 +28,4 @@ tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
 uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }

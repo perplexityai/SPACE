@@ -2,6 +2,8 @@
 //! Dropping a client connection does not discard a registered sandbox.
 #![cfg(unix)]
 mod process;
+mod s3;
+pub use s3::{ObjectCredentials, S3Grant, VolumeSpec};
 mod volume;
 use process::Engine;
 pub use process::{ExecOptions, Exit, Output, Process};
@@ -29,6 +31,7 @@ pub struct Session {
 
 #[derive(Clone)]
 pub struct Context {
+    pub volumes: Vec<S3Grant>,
     /// Dedicated, host-owned policy gateway. Keep the listener bound until stop.
     pub gateway: Option<std::num::NonZeroU16>,
     /// The trusted resolver supplies the effective policy, not a caller overlay.
@@ -84,6 +87,8 @@ pub enum Error {
     Interrupted,
     #[error("execution service unavailable")]
     Execution,
+    #[error("object read failed")]
+    ObjectRead,
     #[error("cleanup incomplete; retry stop")]
     Cleanup,
 }
@@ -164,6 +169,7 @@ impl Create {
                 workspace: Some(workspace),
                 engine: None,
                 attached: HashMap::new(),
+                objects: HashMap::new(),
                 path,
             })),
         };
@@ -187,6 +193,7 @@ pub struct Sandbox {
 }
 
 struct Record {
+    objects: HashMap<Uuid, s3::AttachedObject>,
     attached: HashMap<Uuid, Attachment>,
     engine: Option<Engine>,
     context: Context,
@@ -238,6 +245,8 @@ impl Sandbox {
                 let _ = dir.keep();
             }
             record.attached.clear();
+            record.objects.clear();
+            record.context.volumes.clear();
             record.state = State::Deleted;
         }
         drop(record);

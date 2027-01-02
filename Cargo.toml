@@ -226,6 +226,7 @@ members = [
     "crates/l30_storage/node/runtime/manager/store",
     "crates/l30_storage/build/mgr/store",
     "crates/l30_storage/volmgr/store",
+    "crates/l30_storage/volume/object/store",
     "crates/l30_storage/volume/store",
     "crates/l30_storage/node/mgr/store",
     "crates/l40_api/ingress/admission",
@@ -555,7 +556,6 @@ pplx-space-disk-engine = { path = "crates/l10_foundation/disk/engine" }
 pplx-space-disk-pieces = { path = "crates/l10_foundation/disk/pieces" }
 pplx-space-disk-merge = { path = "crates/l10_foundation/disk/merge" }
 pplx-space-disk-record = { path = "crates/l10_foundation/disk/record" }
-pplx-space-disk-handover = { path = "crates/l10_foundation/disk/handover" }
 pplx-space-common-jobs = { path = "crates/l10_foundation/common/jobs" }
 pplx-space-lru-reaper = { path = "crates/l10_foundation/lru/reaper" }
 pplx-space-common-proto-build = { path = "crates/l10_foundation/common/proto/build" }
@@ -613,6 +613,7 @@ pplx-space-volmgr = { path = "crates/l40_api/volmgr/server" }
 pplx-space-volmgr-client = { path = "crates/l40_api/volmgr/client" }
 pplx-space-volume-settings = { path = "crates/l40_api/volume/settings" }
 pplx-space-volmgr-store = { path = "crates/l30_storage/volmgr/store" }
+pplx-space-volume-object-store = { path = "crates/l30_storage/volume/object/store" }
 pplx-space-volume-store = { path = "crates/l30_storage/volume/store" }
 pplx-space-net-gateway = { path = "crates/l40_api/net/gateway/server" }
 pplx-space-net-gateway-reserved-dns = { path = "crates/l40_api/net/gateway/reserved/dns" }
