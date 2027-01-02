@@ -115,6 +115,14 @@ impl SandboxView<'_> {
         crate::db::current_status_or_text(self.conn, self.id)
     }
 
+    /// The decoded status and `failure_reason` without reading unrelated
+    /// metadata columns; fails closed if either column cannot be decoded.
+    pub fn status_and_failure_reason(
+        &self,
+    ) -> Result<Option<(crate::state::SandboxStatus, Option<String>)>> {
+        crate::db::status_and_failure_reason(self.conn, self.id)
+    }
+
     /// The route's execution generation, `None` without a row or without a
     /// generation; a stored generation that is not positive fails the read.
     pub fn runtime_execution_generation(&self) -> Result<Option<ExecutionGeneration>> {
@@ -147,6 +155,12 @@ impl SandboxView<'_> {
     /// does not decode fails the read.
     pub fn cleanup_intent_current(&self, completion: CleanupCompletion) -> Result<bool> {
         crate::db::cleanup_intent_current(self.conn, self.id, completion)
+    }
+
+    /// Whether `completion` owns the row's cleanup intent and may dispatch
+    /// without violating a retained-filesystem hold.
+    pub fn cleanup_intent_dispatchable(&self, completion: CleanupCompletion) -> Result<bool> {
+        crate::db::cleanup_intent_dispatchable(self.conn, self.id, completion)
     }
 
     /// The current and last-observed route provenance. A missing row is an
@@ -278,8 +292,9 @@ impl CleanupEpisodeFacet<'_> {
         }
     }
 
-    /// Whether `cleanup_id` is the requested episode and the row's cleanup
-    /// intent still matches it. Joins the row; `false` without one.
+    /// Whether `cleanup_id` is the requested episode, the row's cleanup intent
+    /// still matches it, and destructive/filesystem-erasing episodes carry no
+    /// retention marker. Joins the row; `false` without one.
     pub fn current(self, cleanup_id: SandboxCleanupEpisodeId) -> Result<bool> {
         crate::db::cleanup_episode_current(self.0.conn, self.0.id, cleanup_id)
     }

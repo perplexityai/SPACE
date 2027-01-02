@@ -6,6 +6,7 @@ use crate::db::{Connection, OptionalExtension, Result};
 use pplx_space_sqlite::SqliteU64;
 use rusqlite::params;
 
+use super::WITHOUT_S_RETENTION_MARKER_SQL;
 use super::runtime_upgrades::UNRETIRED_UPGRADE_PHASES_SQL;
 
 use crate::db::timestamps::EpochSeconds;
@@ -77,6 +78,7 @@ db_private_outside_tests! {
         let sql = format!(
             "SELECT s.id, {IDLE_WITNESS_SQL} FROM sandboxes s
          WHERE s.state = 'suspended'
+           AND {WITHOUT_S_RETENTION_MARKER_SQL}
            AND {VALID_SUSPENDED_UPDATED_AT_SQL}
            AND {IDLE_WITNESS_SQL} <= ?1
            AND (
@@ -138,6 +140,7 @@ db_private_outside_tests! {
         let sql = format!(
             "SELECT s.id FROM sandboxes s
          WHERE s.state = 'suspended'
+           AND {WITHOUT_S_RETENTION_MARKER_SQL}
            AND {VALID_SUSPENDED_UPDATED_AT_SQL}
            AND {IDLE_WITNESS_SQL} <= ?1
            AND s.current_local_artifact_id IS NULL

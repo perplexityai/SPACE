@@ -397,3 +397,65 @@ async fn unpersisted_stop_of_a_sandbox_deleted_during_cleanup_reports_not_found(
         assert_eq!(error.code(), want, "{context}: {error}");
     }
 }
+
+#[tokio::test]
+async fn unpersisted_delete_refusal_keeps_monitoring_and_unmarked_disarms_it() {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
+        return;
+    }
+    let marker = pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP;
+    for marked in [true, false] {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Started);
+        if marked {
+            conn.execute(
+                "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
+                [marker, id.as_str()],
+            )
+            .unwrap();
+        }
+        refuse_lifecycle_claims(&conn);
+        let nm = FakeNodeManager::default()
+            .unary("CleanupSandbox", |_: CleanupSandboxRequest| {
+                Ok(CleanupSandboxResponse::default())
+            })
+            .serve();
+        let run_dir = tempfile::tempdir().unwrap();
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                node_manager: nm.connector(),
+                ..SandboxManagerServiceOptions::for_test_in(run_dir.path())
+            },
+        );
+        service.watchdog.rearm_sandbox_from_db(&id).await;
+        service
+            .snapshot_scheduler
+            .add_sandbox(id.clone(), "seed".to_owned())
+            .await;
+        assert!(service.watchdog.sidecar_info_for_test(&id).await.is_some());
+        assert!(service.snapshot_scheduler.is_active(&id).await);
+        let err = Rpc::Delete.call(&service, &id, false).await;
+        assert_eq!(
+            err.code(),
+            if marked {
+                tonic::Code::FailedPrecondition
+            } else {
+                tonic::Code::Internal
+            },
+            "marked={marked}: {err}"
+        );
+        let cleanup_calls = nm
+            .calls()
+            .into_iter()
+            .filter(|call| call == "CleanupSandbox")
+            .count();
+        assert_eq!(cleanup_calls, usize::from(!marked));
+        assert_eq!(
+            service.watchdog.sidecar_info_for_test(&id).await.is_some(),
+            marked
+        );
+        assert_eq!(service.snapshot_scheduler.is_active(&id).await, marked);
+    }
+}
