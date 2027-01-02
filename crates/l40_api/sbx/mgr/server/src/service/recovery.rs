@@ -1106,9 +1106,13 @@ impl SandboxManagerService {
                 let db = self.startup_recovery_db()?;
                 if crate::db::rollback_suspending_to_paused(&db, &row.id)? {
                     drop(db);
-                    crate::metrics::sandbox::worker::suspend_left_paused(
-                        crate::metrics::sandbox::worker::SuspendLeftPausedReason::RolledBack,
-                    );
+                    // A refused capture is a failed snapshot, whether the live
+                    // path or a later recovery pass is the one to find it.
+                    crate::metrics::sandbox::worker::suspend_left_paused(if refused {
+                        crate::metrics::sandbox::worker::SuspendLeftPausedReason::SnapshotFailed
+                    } else {
+                        crate::metrics::sandbox::worker::SuspendLeftPausedReason::RolledBack
+                    });
                     if refused {
                         let service = self.clone();
                         let id = row.id.clone();

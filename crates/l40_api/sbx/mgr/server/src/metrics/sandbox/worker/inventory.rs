@@ -89,10 +89,11 @@ pub fn lifecycle_paused_oldest_age_seconds(
 pub enum SuspendLeftPausedReason {
     /// The published capture's backup handoff ran out of time.
     BackupHandoffTimeout,
-    /// Capturing or publishing the snapshot failed.
+    /// Capturing or publishing the snapshot failed, or the capture was refused.
     SnapshotFailed,
-    /// A published suspend was undone for another reason: a refused or failed
-    /// backup handoff, or startup recovery of an interrupted suspend.
+    /// The suspend was undone for another reason: a refused or failed backup
+    /// handoff, or recovery (startup, periodic or teardown retry) finding an
+    /// interrupted suspend with no usable capture.
     RolledBack,
     /// The suspend stopped after pausing, before it started the capture.
     Other,

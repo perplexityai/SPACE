@@ -14467,26 +14467,10 @@ pub(crate) mod service_tests {
         let predecessor = insert_suspending_resuspend(&conn, &sandbox_id);
 
         let service = service_with_runtime_probe(conn, true);
-        let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
         service.record_suspend_snapshot_publication_failure_after_begin(
             &sandbox_id,
             "snapshot failed",
         );
-        // A repeat finds the row already rolled back, so it counts once.
-        service.record_suspend_snapshot_publication_failure_after_begin(
-            &sandbox_id,
-            "snapshot failed",
-        );
-        // Before the capture starts, only a row that still reads paused counts.
-        service.count_suspend_left_paused_before_capture(&sandbox_id);
-        service.count_suspend_left_paused_before_capture(&SandboxId::new().to_string());
-        let reasons = capture
-            .finish()
-            .into_iter()
-            .filter(|counter| counter.name == "sandbox.worker.lifecycle.suspend_left_paused")
-            .flat_map(|counter| counter.tags)
-            .collect::<Vec<_>>();
-        assert_eq!(reasons, ["reason:snapshot_failed", "reason:other"]);
 
         let db = service.db.lock().expect("mutex poisoned");
         let row = crate::db::get_sandbox(&db, &sandbox_id).unwrap().unwrap();

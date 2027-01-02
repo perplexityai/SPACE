@@ -692,7 +692,7 @@ impl SandboxManagerService {
 
     /// A refused admission can mean another operation took the row, so count
     /// only a row that still reads `paused`.
-    pub(in crate::service) fn count_suspend_left_paused_before_capture(&self, sandbox_id: &str) {
+    fn count_suspend_left_paused_before_capture(&self, sandbox_id: &str) {
         if self
             .lookup_sandbox(sandbox_id)
             .is_ok_and(|row| row.state.is_unowned(SandboxState::Paused))

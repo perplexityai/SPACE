@@ -1665,9 +1665,10 @@ From the same 60-second sample, sandbox-manager emits two gauges over its
 buckets gives `status_count{state:paused}`. Each runtime with paused rows
 reports every bucket, and zeroes once after its last paused row leaves.
 
-Age counts from the row's last entry into `paused`, so a resume and pause, or a
-suspend that fails and returns to `paused`, starts it again. A sandbox whose
-suspends keep failing can therefore look young.
+Age restarts on every entry into `paused`, including after a resume and after a
+suspend that fails and returns to `paused`. A count of VMs paused for 24 hours
+or more is therefore a floor, and a VM whose suspends keep failing can look
+young.
 
 ```text
 sum:space.sandbox.worker.lifecycle.paused_age_count{age_bucket IN (24_48h,48_72h,gte_72h)}
@@ -1682,11 +1683,13 @@ that ends this way counts again. Its only metric-specific tag is `reason`:
 | `reason` | Meaning |
 |---|---|
 | `backup_handoff_timeout` | The backup handoff of a published capture ran out of time |
-| `snapshot_failed` | Capturing or publishing the snapshot failed |
-| `rolled_back` | A backup handoff was refused or failed otherwise, or startup recovery undid an interrupted suspend |
+| `snapshot_failed` | Capturing or publishing the snapshot failed, or the capture was refused |
+| `rolled_back` | A backup handoff was refused or failed otherwise, or startup, periodic or teardown-retry recovery undid an interrupted suspend that had no usable capture |
 | `other` | The suspend stopped after pausing, before it started the capture |
 
 A suspend that fails to pause the VM, or quarantines the sandbox, isn't counted.
+Nor is a VM left `paused` by a sandbox-manager restart during the auto-pause, or
+between the pause and the start of the capture (`begin_suspend`).
 
 ## Auto-lifecycle delete completions
 
