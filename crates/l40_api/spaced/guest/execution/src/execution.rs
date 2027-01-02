@@ -109,6 +109,20 @@ pub enum CreateExecutionServiceError {
 #[derive(Clone)]
 pub struct ExecutionService {
     pub(super) inner: Arc<ExecutionServiceInner>,
+    #[cfg(target_os = "macos")]
+    pub(super) launcher: Option<Arc<dyn MacProcessLauncher>>,
+}
+
+/// Trusted, process-only confinement for an embedded macOS service.
+#[cfg(target_os = "macos")]
+pub trait MacProcessLauncher: Send + Sync {
+    /// Validate the request and return a wrapper without spawning or blocking.
+    /// The service appends the original argv and sets credentials, cwd and stdio.
+    /// This may run on retries. Do not consume grants or perform side effects.
+    ///
+    /// # Errors
+    /// Reject unsupported requests before spawn. There is no direct fallback.
+    fn prepare(&self, request: &StartRequest) -> Result<Command, Status>;
 }
 
 /// Account defaults, not a grant to use the paths or launch a command.
@@ -145,6 +159,23 @@ pub(super) struct ExecutionServiceInner {
 }
 
 impl ExecutionService {
+    /// Bind a launcher before sharing any service handles. Only foreground
+    /// starts with explicit cwd and a clean login environment are supported.
+    /// File operations still run with the embedding process's authority.
+    ///
+    /// # Errors
+    /// Returns the same configuration errors as [Self::with_config].
+    #[cfg(target_os = "macos")]
+    pub fn with_mac_launcher(
+        shutdown: CancellationToken,
+        config: ExecutionServiceConfig,
+        launcher: Arc<dyn MacProcessLauncher>,
+    ) -> Result<Self, CreateExecutionServiceError> {
+        let mut service = Self::with_config(shutdown, config)?;
+        service.launcher = Some(launcher);
+        Ok(service)
+    }
+
     /// Return launch facts without executing a probe. The server supplies its
     /// negotiated platform descriptor.
     pub async fn discover(
@@ -334,6 +365,8 @@ impl ExecutionService {
             }
         };
         Ok(Self {
+            #[cfg(target_os = "macos")]
+            launcher: None,
             inner: Arc::new(ExecutionServiceInner {
                 account_lookups: Arc::new(Semaphore::new(4)),
                 lifecycle: filesystem.lifecycle.clone(),

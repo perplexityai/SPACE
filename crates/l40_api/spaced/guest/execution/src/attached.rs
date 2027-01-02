@@ -110,6 +110,10 @@ impl ExecutionService {
         env: &[(String, String)],
     ) -> Result<AttachedCommand, Status> {
         crate::execution::require_running(&self.inner.shutdown)?;
+        #[cfg(target_os = "macos")]
+        if self.launcher.is_some() {
+            return Err(Status::permission_denied("attached launch is not confined"));
+        }
         let operation = self.inner.lifecycle.admit()?;
         #[cfg(target_os = "linux")]
         let rules = self.active_rules()?;

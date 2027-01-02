@@ -2958,6 +2958,26 @@ impl Process for ExecutionService {
             .extensions_mut()
             .remove::<pplx_space_common_grpc::RequestPermit>();
         let request = request.into_inner();
+        #[cfg(target_os = "macos")]
+        let wrapper = if let Some(launcher) = &self.launcher {
+            if request.user.is_some()
+                || !request.clean_env
+                || !request.env.is_empty()
+                || request.background
+                || request.pty.is_some()
+                || !request
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| std::path::Path::new(cwd).is_absolute())
+            {
+                return Err(Status::permission_denied(
+                    "unsupported confined start options",
+                ));
+            }
+            Some(launcher.prepare(&request)?)
+        } else {
+            None
+        };
         let process_command =
             ProcessCommand::new(request.command).map_err(invalid_argument_status)?;
         let requested_cwd = request.cwd;
@@ -3063,7 +3083,15 @@ impl Process for ExecutionService {
             }
             _ => Command::new(program),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let mut command = match wrapper {
+            Some(mut wrapper) => {
+                wrapper.arg(program);
+                wrapper
+            }
+            None => Command::new(program),
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let mut command = Command::new(program);
         command.args(args);
         if deadline.is_some() {
