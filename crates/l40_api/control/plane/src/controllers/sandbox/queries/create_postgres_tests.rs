@@ -3975,7 +3975,7 @@ async fn check_pooled_override(shared: bool) -> TestResult {
     let req = pooled_create_request(
         "pooled-sandbox-policy",
         if shared {
-            crate::egress_profiles::compose_override(&original, Some(tenant), None)?
+            crate::egress_profiles::compose_override(&original, Some(tenant), None, None)?
         } else {
             Some(NetworkPolicyV1::default())
         },
