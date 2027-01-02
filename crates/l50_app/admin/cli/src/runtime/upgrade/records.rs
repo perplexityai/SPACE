@@ -59,6 +59,16 @@ pub(super) struct SavedWarmPoolConfig {
     pub(super) enabled: bool,
     #[serde(default)]
     pub(super) encryptable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) retired: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) pending_retirement: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) retirement_attempted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) replacement_twin_pool_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retired_shape: Option<FencedPoolShape>,
 }
 
 impl TryFrom<WarmPoolConfigResponse> for SavedWarmPoolConfig {
@@ -85,6 +95,11 @@ impl TryFrom<WarmPoolConfigResponse> for SavedWarmPoolConfig {
             namespace: (!row.namespace.is_empty()).then_some(row.namespace),
             enabled: row.enabled,
             encryptable: row.encryptable,
+            retired: false,
+            pending_retirement: false,
+            retirement_attempted: false,
+            replacement_twin_pool_id: None,
+            retired_shape: None,
         })
     }
 }
@@ -240,6 +255,8 @@ pub(super) struct FencedPoolShape {
     pub(super) disk_mib: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) encryptable: Option<bool>,
 }
 
 /// Persisted system-template build reservation and recovery state.
