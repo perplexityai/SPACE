@@ -1,5 +1,9 @@
 //! Session-bound local sandboxes. Only the trusted application holds these handles.
 //! Dropping a client connection does not discard a registered sandbox.
+#![cfg(unix)]
+mod process;
+use process::Engine;
+pub use process::{Exit, Output, Process};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -23,6 +27,8 @@ pub struct Session {
 
 #[derive(Clone)]
 pub struct Context {
+    /// Canonical program paths authorized by the trusted session.
+    pub programs: Vec<PathBuf>,
     pub principal: Session,
     pub expires: SystemTime,
 }
@@ -67,6 +73,10 @@ pub enum Error {
     Workspace(#[from] std::io::Error),
     #[error("local worker interrupted")]
     Interrupted,
+    #[error("execution service unavailable")]
+    Execution,
+    #[error("cleanup incomplete; retry stop")]
+    Cleanup,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -143,6 +153,7 @@ impl Create {
                 runtime: self.runtime,
                 state: State::Stopped,
                 workspace: Some(workspace),
+                engine: None,
                 path,
             })),
         };
@@ -166,6 +177,7 @@ pub struct Sandbox {
 }
 
 struct Record {
+    engine: Option<Engine>,
     context: Context,
     runtime: Runtime,
     state: State,
@@ -200,7 +212,7 @@ impl Sandbox {
             state => return Err(Error::State(state)),
         }
         if record.runtime == Runtime::Seatbelt {
-            return Err(Error::Unsupported);
+            record.engine = Some(Engine::open(&record).await?);
         }
         record.state = State::Running;
         Ok(())
@@ -240,6 +252,11 @@ impl Record {
         if self.state == State::Deleted {
             return Err(Error::State(self.state));
         }
+        self.state = State::Stopping;
+        if let Some(engine) = &self.engine {
+            engine.shutdown().await?;
+        }
+        self.engine = None;
         self.state = State::Stopped;
         Ok(())
     }
