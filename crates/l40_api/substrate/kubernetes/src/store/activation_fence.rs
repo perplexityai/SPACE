@@ -725,6 +725,7 @@ impl K8sStore {
         let Some(activation_fence::AttemptOwner {
             activation_attempt_id: current_attempt_id,
             activation_attempt_target_state: current_target,
+            activation_attempt_has_expiry,
             lease_remaining_secs,
             route_activation_id: route_owner,
             runtime_upgrade_operation_id: recorded_upgrade,
@@ -736,7 +737,8 @@ impl K8sStore {
             });
         };
         if let Some(owner_attempt_id) = current_attempt_id
-            && lease_remaining_secs > 0.0
+            && (lease_remaining_secs > 0.0
+                || (activation_attempt_has_expiry && current_target.is_none()))
         {
             return Err(SubstrateError::ActivationInFlight {
                 message: format!(

@@ -487,3 +487,178 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     assert_claim_rejected(cid, cf, taken, Superseded).await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_deleting_fallback_fences_successor_and_blocks_late_receipt() -> TestResult {
+    use create::CleanupDeletingMarkOutcome::{
+        AttemptNoLongerEligible, MarkedDeleting, SandboxMissing,
+    };
+
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (_, sid) = seed_sbx(pool, "creating").await?;
+    let node_id = NodeId::new();
+    create::record_created_placement(pool, sid, node_id).await?;
+    let (att_a, att_b) = (
+        pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+        pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+    );
+    crate::k8s_executions::claim::insert_creating_claim(pool, sid, 1, "sbx-a", "space").await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET active = FALSE, state = 'forgotten'
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sid.as_uuid())
+    .execute(pool)
+    .await?;
+    crate::k8s_executions::claim::insert_creating_claim(pool, sid, 2, "sbx-b", "space").await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_id = $2,
+                activation_attempt_target_state = 'started',
+                activation_attempt_expires_at = NOW() + INTERVAL '60 seconds',
+                route_activation_id = gen_random_uuid()
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sid.as_uuid())
+    .bind(att_b.as_uuid())
+    .execute(pool)
+    .await?;
+
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        create::mark_failed_create_sandbox_deleting_for_cleanup(
+            &mut *tx,
+            SandboxId::new(),
+            1,
+            att_a,
+            None,
+        )
+        .await?,
+        SandboxMissing
+    );
+    for (g, att, tok) in [
+        (1, att_a, None),
+        (2, att_a, None),
+        (2, att_b, Some(Uuid::now_v7())),
+    ] {
+        assert_eq!(
+            create::mark_failed_create_sandbox_deleting_for_cleanup(&mut *tx, sid, g, att, tok)
+                .await?,
+            AttemptNoLongerEligible
+        );
+    }
+    tx.commit().await?;
+    assert_eq!(
+        crate::get(pool, sid).await?.expect("row").lifecycle,
+        "creating"
+    );
+
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        create::mark_failed_create_sandbox_deleting_for_cleanup(&mut *tx, sid, 2, att_b, None)
+            .await?,
+        MarkedDeleting
+    );
+    tx.commit().await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET state = 'running', pod_ip = '10.0.0.42'::INET
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sid.as_uuid())
+    .execute(pool)
+    .await?;
+    let rows = serde_json::json!([{
+        "sandbox_id": sid.as_uuid(),
+        "published_lifecycle": "started",
+        "transition_receipt_kind": "activation_completed",
+        "transition_receipt_execution_generation": 2i64,
+        "transition_receipt_activation_attempt_id": att_b.as_uuid(),
+        "transition_receipt_target_state": "started"
+    }]);
+    let released = crate::ingest::release_completed_activations(pool, node_id, rows).await?;
+    assert!(released.is_empty());
+    let remaining_att: Option<Uuid> = sqlx::query_scalar(sql!(
+        "SELECT activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sid.as_uuid())
+    .fetch_one(pool)
+    .await?;
+    assert!(remaining_att.is_none());
+    assert_eq!(
+        crate::get(pool, sid).await?.expect("row").lifecycle,
+        "deleting"
+    );
+
+    // Failed disk fork in `restoring` requires the matching restore_lease_token and blocks late receipts.
+    let (fork_uuid, fork_sid) = seed_sbx(pool, "restoring").await?;
+    let (fork_tok, wrong_tok) = (Uuid::now_v7(), Uuid::now_v7());
+    set_restore_lease(pool, fork_uuid, fork_tok, None).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+    ))
+    .bind(fork_uuid)
+    .bind(node_id.as_uuid())
+    .execute(pool)
+    .await?;
+    let att_fork = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
+    crate::k8s_executions::claim::insert_creating_claim(pool, fork_sid, 1, "sbx-fork", "space")
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_id = $2,
+                activation_attempt_target_state = 'started',
+                activation_attempt_expires_at = NOW() + INTERVAL '60 seconds',
+                route_activation_id = gen_random_uuid(),
+                state = 'running',
+                pod_ip = '10.0.0.43'::INET
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(fork_uuid)
+    .bind(att_fork.as_uuid())
+    .execute(pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    for tok in [None, Some(wrong_tok)] {
+        assert_eq!(
+            create::mark_failed_create_sandbox_deleting_for_cleanup(
+                &mut *tx, fork_sid, 1, att_fork, tok,
+            )
+            .await?,
+            AttemptNoLongerEligible
+        );
+    }
+    assert_eq!(
+        create::mark_failed_create_sandbox_deleting_for_cleanup(
+            &mut *tx,
+            fork_sid,
+            1,
+            att_fork,
+            Some(fork_tok),
+        )
+        .await?,
+        MarkedDeleting
+    );
+    tx.commit().await?;
+    let fork_rows = serde_json::json!([{
+        "sandbox_id": fork_uuid,
+        "published_lifecycle": "started",
+        "transition_receipt_kind": "activation_completed",
+        "transition_receipt_execution_generation": 1i64,
+        "transition_receipt_activation_attempt_id": att_fork.as_uuid(),
+        "transition_receipt_target_state": "started"
+    }]);
+    assert!(
+        crate::ingest::release_completed_activations(pool, node_id, fork_rows)
+            .await?
+            .is_empty()
+    );
+    let fork_row = crate::get(pool, fork_sid).await?.expect("fork row");
+    assert_eq!(fork_row.lifecycle, "deleting");
+    assert!(fork_row.restore_lease_token.is_none());
+    Ok(())
+}

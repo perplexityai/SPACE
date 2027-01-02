@@ -1300,6 +1300,7 @@ impl Drop for CancelGuard {
                         activation_attempt_id,
                         &pod_uid,
                         claim_updated_at,
+                        None,
                     )
                     .await
                 {
@@ -1415,6 +1416,7 @@ async fn release_claimed_execution(
             sandbox_id,
             generation,
             activation_attempt_id,
+            None,
         )
         .await
     {

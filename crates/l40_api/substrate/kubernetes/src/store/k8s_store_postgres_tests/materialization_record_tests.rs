@@ -796,3 +796,147 @@ async fn restoring_pod_materialization_requires_matching_lease_and_attempt() -> 
     assert!(persist_m(own_b, "owner-pod", "10.0.0.11").await?.is_some());
     Ok(())
 }
+
+#[tokio::test]
+async fn assign_activation_attempt_rejects_disarmed_row_before_and_after_lease_expiry() -> TestResult
+{
+    use pplx_space_sql_locator::sql;
+    let fx = postgres_store().await?;
+    let (pl, st) = (&fx.pool, &fx.store);
+    let sid = SandboxId::new();
+    let su = sid.as_uuid();
+    insert_sandbox(pl, sid, "creating").await?;
+    let g = st.ensure_active_execution_claim(sid).await?.row.generation;
+    let owner = SandboxActivationAttemptId::new();
+    let contender = SandboxActivationAttemptId::new();
+
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET state = 'running',
+                pod_uid = 'uid-disarm',
+                pod_ip = '10.0.0.5'::INET,
+                route_activation_id = $1,
+                activation_attempt_id = $1,
+                activation_attempt_target_state = 'started',
+                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes'
+          WHERE sandbox_id = $2 AND generation = $3"
+    ))
+    .bind(owner.as_uuid())
+    .bind(su)
+    .bind(g)
+    .execute(pl)
+    .await?;
+
+    assert_eq!(
+        pplx_space_sandbox_store::k8s_executions::activation_fence::disarm_attempt_completion(
+            pl, sid, g, owner
+        )
+        .await?,
+        1
+    );
+
+    // (a) Live lease on disarmed row -> ActivationInFlight.
+    {
+        let mut tx = st.pool.begin().await?;
+        let err = K8sStore::assign_activation_attempt_in(
+            &mut tx,
+            sid,
+            g,
+            contender,
+            SandboxTransitionTargetState::Started,
+            ActivationRoutePublication::PreserveExisting,
+            None,
+        )
+        .await
+        .expect_err("live disarmed lease must reject contender");
+        assert!(
+            matches!(err, SubstrateError::ActivationInFlight { owner_attempt_id, .. } if owner_attempt_id == owner),
+            "unexpected error: {err:?}"
+        );
+        tx.rollback().await?;
+    }
+
+    // (b) Expired lease on disarmed row -> still ActivationInFlight.
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(su)
+    .bind(g)
+    .execute(pl)
+    .await?;
+    {
+        let mut tx = st.pool.begin().await?;
+        let err = K8sStore::assign_activation_attempt_in(
+            &mut tx,
+            sid,
+            g,
+            contender,
+            SandboxTransitionTargetState::Started,
+            ActivationRoutePublication::PreserveExisting,
+            None,
+        )
+        .await
+        .expect_err("expired disarmed lease must still reject contender");
+        assert!(
+            matches!(err, SubstrateError::ActivationInFlight { owner_attempt_id, .. } if owner_attempt_id == owner),
+            "unexpected error: {err:?}"
+        );
+        tx.rollback().await?;
+    }
+
+    // Legacy unleased attempt (target_state IS NULL, expires_at IS NULL) -> takeover succeeds.
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_expires_at = NULL
+          WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(su)
+    .bind(g)
+    .execute(pl)
+    .await?;
+    {
+        let mut tx = st.pool.begin().await?;
+        let assigned = K8sStore::assign_activation_attempt_in(
+            &mut tx,
+            sid,
+            g,
+            contender,
+            SandboxTransitionTargetState::Started,
+            ActivationRoutePublication::PreserveExisting,
+            None,
+        )
+        .await?;
+        assert_eq!(assigned, contender);
+        tx.rollback().await?;
+    }
+
+    // Normal expired attempt (target_state IS NOT NULL, expires_at in past) -> succeeds.
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second',
+                activation_attempt_target_state = 'started'
+          WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(su)
+    .bind(g)
+    .execute(pl)
+    .await?;
+    {
+        let mut tx = st.pool.begin().await?;
+        let assigned = K8sStore::assign_activation_attempt_in(
+            &mut tx,
+            sid,
+            g,
+            contender,
+            SandboxTransitionTargetState::Started,
+            ActivationRoutePublication::PreserveExisting,
+            None,
+        )
+        .await?;
+        assert_eq!(assigned, contender);
+        tx.rollback().await?;
+    }
+    Ok(())
+}
