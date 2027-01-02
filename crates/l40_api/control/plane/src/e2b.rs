@@ -16,6 +16,7 @@ use axum::{
     response::IntoResponse,
 };
 use pplx_space_ecw_credential::{EcwCredentialKeyring, EcwCredentialKind};
+use pplx_space_net_common::reserved_dns_upstream::RESERVED_DNS_PEERS;
 use pplx_space_net_common::{EgressAllowV1, EgressDestinationV1, IpCidr};
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::{EcwCredentialEpoch, SandboxId};
@@ -33,18 +34,15 @@ pub(crate) use pplx_space_sandbox_lifecycle::timeout_policy::{
 };
 
 pub(crate) const ECW_RESPONSE_DEFAULT_ENVD_VERSION: &str = "0.5.7";
-const ECW_STATIC_RESOLVER_ALLOW_IPS: &[&str] = &["8.8.8.8", "1.1.1.1"];
 
 /// Adds each resolver, all ports, unless an allow already admits it on port 53.
 pub(crate) fn with_ecw_dns_resolver_allows(
     allow_destinations: Vec<EgressAllowV1>,
 ) -> Vec<EgressAllowV1> {
-    let missing_resolvers = ECW_STATIC_RESOLVER_ALLOW_IPS
-        .iter()
+    let missing_resolvers = RESERVED_DNS_PEERS
+        .into_iter()
         .filter(|raw_ip| {
-            let ip = raw_ip
-                .parse::<IpAddr>()
-                .expect("static ECW resolver IP must be valid");
+            let ip = IpAddr::V4(*raw_ip);
             !allow_destinations
                 .iter()
                 .any(|allow| allow.destination().matches_ip(ip) && allow.admits_port(53))
