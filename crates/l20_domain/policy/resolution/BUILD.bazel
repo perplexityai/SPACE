@@ -1,0 +1,52 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
+        "//crates/l20_domain/guest/config:lib": "pplx_space_guest_config",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/net/egress/profiles:lib": "pplx_space_net_egress_profiles",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_policy_resolution",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/policy/decision:lib",
+        "//crates/l20_domain/guest/config:lib",
+        "//crates/l20_domain/net/common:lib",
+        "//crates/l20_domain/net/egress/profiles:lib",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:time-0.3.55",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
+        "//crates/l20_domain/guest/config:lib": "pplx_space_guest_config",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/net/egress/profiles:lib": "pplx_space_net_egress_profiles",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_policy_resolution",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/policy/decision:lib",
+        "//crates/l20_domain/guest/config:lib",
+        "//crates/l20_domain/net/common:lib",
+        "//crates/l20_domain/net/egress/profiles:lib",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:time-0.3.55",
+    ],
+)

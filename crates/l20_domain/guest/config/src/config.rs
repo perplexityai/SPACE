@@ -582,6 +582,20 @@ impl GuestConfigV1 {
     #[cfg(feature = "serde")]
     pub const UNREADABLE_CONFINEMENT: &'static str = "unreadable_confinement";
 
+    /// A node may receive access revocations without an installable profile.
+    pub fn unreadable_confinement(&self) -> bool {
+        #[cfg(feature = "serde")]
+        {
+            self.extra.contains_key(Self::UNREADABLE_CONFINEMENT)
+                || self.extra.contains_key("confinement")
+                || self.extra.contains_key("maximum_confinement")
+        }
+        #[cfg(not(feature = "serde"))]
+        {
+            false
+        }
+    }
+
     /// An unreadable stored ceiling still excludes access changes and forks.
     pub fn has_confinement(&self) -> bool {
         #[cfg(feature = "serde")]
