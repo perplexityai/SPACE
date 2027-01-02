@@ -3,6 +3,7 @@ use std::time::Duration;
 
 fn context() -> Context {
     Context {
+        programs: vec!["/bin/bash".into(), "/bin/cat".into(), "/bin/sleep".into()],
         principal: Session {
             organization: Uuid::now_v7(),
             user: Uuid::now_v7(),
@@ -10,6 +11,49 @@ fn context() -> Context {
         },
         expires: SystemTime::now() + Duration::from_secs(120),
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn commands_share_files_and_cancel_independently() {
+    let space = Space::local();
+    let sandbox = space.create(context()).build().await.unwrap();
+    let sleeper = sandbox.exec(["/bin/sleep", "30"]).await.unwrap();
+    let writer = sandbox
+        .exec(["/bin/bash", "-c", "printf shared > result"])
+        .await
+        .unwrap();
+    assert_ne!(sleeper.id(), writer.id());
+    assert_eq!(writer.wait_with_output().await.unwrap().exit, Exit::Code(0));
+    sleeper.kill().await.unwrap();
+    assert_eq!(
+        sleeper.wait_with_output().await.unwrap().exit,
+        Exit::Signaled
+    );
+    let reader = sandbox.exec(["/bin/cat", "result"]).await.unwrap();
+    let id = reader.id().clone();
+    drop(reader);
+    let result = sandbox
+        .reconnect(id, 0)
+        .await
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert_eq!(result.stdout, b"shared");
+    assert!(sandbox.exec(["/bin/echo"]).await.is_err());
+    sandbox.stop().await.unwrap();
+    assert!(sandbox.exec(["/bin/cat", "result"]).await.is_err());
+    sandbox.start().await.unwrap();
+    let result = sandbox
+        .exec(["/bin/cat", "result"])
+        .await
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert_eq!(result.stdout, b"shared");
+    sandbox.delete().await.unwrap();
 }
 
 #[tokio::test]

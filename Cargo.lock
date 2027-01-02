@@ -7101,10 +7101,17 @@ dependencies = [
 name = "pplx-space-execution-local"
 version = "0.8.4"
 dependencies = [
+ "futures-util",
+ "nix 0.31.3",
+ "pplx-space-guest-process",
  "pplx-space-sandbox-model",
+ "pplx-space-spaced-guest-execution",
+ "pplx-space-spaced-guest-protocol",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-util",
+ "tonic",
  "uuid",
 ]
 
