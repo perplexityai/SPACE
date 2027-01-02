@@ -1653,15 +1653,11 @@ impl SandboxController {
         let template_network_policy = resolved_template.default_network_policy;
         // Never subtract a guessed profile from an unresolved source.
         let mut sources = None;
-        let network_policy_override = if let Some(added) = fork_added_egress_profiles {
+        let selected = if let Some(added) = fork_added_egress_profiles {
             if added.is_empty() {
-                req.network_policy.clone()
+                crate::egress_profiles::EgressProfiles::default()
             } else {
-                crate::egress_profiles::compose_override(
-                    &self.egress_profiles.resolve(added)?,
-                    req.network_policy.clone(),
-                    Some(&template_network_policy),
-                )?
+                self.egress_profiles.resolve(added)?
             }
         } else {
             let selected = self.egress_profiles.resolve(&egress_profiles)?;
@@ -1672,17 +1668,14 @@ impl SandboxController {
                     &selected,
                 )?);
             }
-            crate::egress_profiles::compose_override(
-                &selected,
-                req.network_policy.clone(),
-                Some(&template_network_policy),
-            )?
+            selected
         };
-        let network_policy_override = crate::tls_interception_exemptions::compose(
-            self.tls_interception_exemptions.as_ref(),
-            network_policy_override,
+        let network_policy_override = crate::egress_profiles::compose_override(
+            &selected,
+            req.network_policy.clone(),
             Some(&template_network_policy),
-        );
+            self.tls_interception_exemptions.as_ref(),
+        )?;
         if let Some(policy) = network_policy_override.as_ref() {
             crate::controllers::ensure_no_egress_forward_rules(
                 policy,
