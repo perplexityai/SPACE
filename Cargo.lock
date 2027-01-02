@@ -7098,6 +7098,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-execution-local"
+version = "0.8.4"
+dependencies = [
+ "pplx-space-sandbox-model",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-execution-spec"
 version = "0.8.4"
 dependencies = [
