@@ -21,6 +21,7 @@ use super::sweeper::{EvacuationRestoreTarget, EvacuationRestoreTargetParseError}
 mod activity_tests;
 mod create_finish_tests;
 mod direct_tests;
+mod failed_delete_tests;
 mod insert_unplaced_tests;
 mod read_modules_tests;
 mod row_locks_tests;

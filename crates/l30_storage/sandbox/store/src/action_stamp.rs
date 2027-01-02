@@ -33,7 +33,7 @@
 //!   flight, the stamp must not resurrect it as live.
 //! * `deleting`: the api's delete owns the row. It finalizes the delete or,
 //!   if it fails, puts back the lifecycle it read when it began
-//!   ([`crate::delete::restore_lifecycle_from_deleting`]). That value
+//!   ([`crate::delete::restore_after_failed_delete`]). That value
 //!   predates this action's result, so after a failed delete the row can
 //!   describe the sandbox as it was before the action, for example `stopped`
 //!   while the sandbox a refused start booted runs.
