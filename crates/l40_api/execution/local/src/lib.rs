@@ -2,12 +2,14 @@
 //! Dropping a client connection does not discard a registered sandbox.
 #![cfg(unix)]
 mod process;
+mod volume;
 use process::Engine;
 pub use process::{Exit, Output, Process};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::SystemTime;
+pub use volume::{Access, Attachment, Directory};
 
 pub use pplx_space_sandbox_model::SandboxId;
 use tempfile::TempDir;
@@ -27,6 +29,10 @@ pub struct Session {
 
 #[derive(Clone)]
 pub struct Context {
+    /// The trusted resolver supplies the effective policy, not a caller overlay.
+    pub revision: u64,
+    pub directories: Vec<Directory>,
+    pub protected: Vec<PathBuf>,
     /// Canonical program paths authorized by the trusted session.
     pub programs: Vec<PathBuf>,
     pub principal: Session,
@@ -35,7 +41,8 @@ pub struct Context {
 
 impl Context {
     fn check(&self) -> Result<()> {
-        if self.expires <= SystemTime::now()
+        if self.revision == 0
+            || self.expires <= SystemTime::now()
             || self.principal.organization.is_nil()
             || self.principal.user.is_nil()
             || self.principal.session.is_nil()
@@ -154,6 +161,7 @@ impl Create {
                 state: State::Stopped,
                 workspace: Some(workspace),
                 engine: None,
+                attached: HashMap::new(),
                 path,
             })),
         };
@@ -177,6 +185,7 @@ pub struct Sandbox {
 }
 
 struct Record {
+    attached: HashMap<Uuid, Attachment>,
     engine: Option<Engine>,
     context: Context,
     runtime: Runtime,
@@ -204,18 +213,7 @@ impl Sandbox {
     }
 
     pub async fn start(&self) -> Result<()> {
-        let mut record = self.record.lock().await;
-        record.context.check()?;
-        match record.state {
-            State::Running => return Ok(()),
-            State::Stopped => (),
-            state => return Err(Error::State(state)),
-        }
-        if record.runtime == Runtime::Seatbelt {
-            record.engine = Some(Engine::open(&record).await?);
-        }
-        record.state = State::Running;
-        Ok(())
+        self.record.lock().await.start().await
     }
 
     pub async fn stop(&self) -> Result<()> {
@@ -237,6 +235,7 @@ impl Sandbox {
             if let Some(dir) = record.workspace.take() {
                 let _ = dir.keep();
             }
+            record.attached.clear();
             record.state = State::Deleted;
         }
         drop(record);
@@ -248,6 +247,21 @@ impl Sandbox {
 }
 
 impl Record {
+    async fn start(&mut self) -> Result<()> {
+        self.context.check()?;
+        match self.state {
+            State::Running => return Ok(()),
+            State::Stopped => (),
+            state => return Err(Error::State(state)),
+        }
+        self.validate_roots().await?;
+        if self.runtime == Runtime::Seatbelt {
+            self.engine = Some(Engine::open(self).await?);
+        }
+        self.state = State::Running;
+        Ok(())
+    }
+
     async fn stop(&mut self) -> Result<()> {
         if self.state == State::Deleted {
             return Err(Error::State(self.state));

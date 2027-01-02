@@ -1,8 +1,94 @@
 use super::*;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn directory_grants_apply_to_commands_and_file_operations() {
+    let source = tempfile::tempdir().unwrap();
+    let root = source.path().canonicalize().unwrap();
+    let protected = root.join("private");
+    std::fs::write(&protected, b"private").unwrap();
+    std::os::unix::fs::symlink(&protected, root.join("alias")).unwrap();
+    let input = root.join("data");
+    std::fs::write(&input, b"input").unwrap();
+    let mut ctx = context();
+    let dir = Directory {
+        root: root.clone(),
+        access: Access::ReadOnly,
+    };
+    ctx.directories.push(dir.clone());
+    ctx.protected.push(protected.clone());
+    let client = Space::local();
+    let sb = client.create(ctx.clone()).build().await.unwrap();
+    sb.read_file(&input).await.unwrap_err();
+    assert!(
+        sb.attach_volume(
+            "bad",
+            Directory {
+                root: root.clone(),
+                access: Access::ReadWrite
+            }
+        )
+        .await
+        .is_err()
+    );
+    let mount = sb.attach_volume("input", dir).await.unwrap();
+    assert_eq!(sb.read_file(&input).await.unwrap(), b"input");
+    sb.read_file(&protected).await.unwrap_err();
+    sb.read_file(&root.join("alias")).await.unwrap_err();
+    assert!(sb.write_file(&input, b"no".to_vec()).await.is_err());
+    let output = sb.workspace().await.unwrap().join("output");
+    sb.write_file(&output, b"output".to_vec()).await.unwrap();
+    assert_eq!(sb.read_file(&output).await.unwrap(), b"output");
+    let denied = sb
+        .exec(["/bin/cat", protected.to_str().unwrap()])
+        .await
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert_ne!(denied.exit, Exit::Code(0));
+    let active = sb.exec(["/bin/sleep", "30"]).await.unwrap();
+    sb.detach_volume(mount.id).await.unwrap();
+    sb.read_file(&input).await.unwrap_err();
+    assert_ne!(active.wait_with_output().await.unwrap().exit, Exit::Code(0));
+    assert!(sb.update_policy(ctx.clone()).await.is_err());
+    ctx.revision += 1;
+    ctx.programs.clear();
+    sb.update_policy(ctx).await.unwrap();
+    assert_eq!(sb.revision().await, 2);
+    assert!(sb.exec(["/bin/bash"]).await.is_err());
+    sb.delete().await.unwrap();
+    assert_eq!(std::fs::read(input).unwrap(), b"input");
+}
+
+#[tokio::test]
+async fn expired_session_cannot_reopen_or_widen_authority() {
+    let mut ctx = context();
+    let client = Space::local();
+    let sb = client
+        .create(ctx.clone())
+        .runtime(Runtime::Fixture)
+        .build()
+        .await
+        .unwrap();
+    let mut replacement = ctx.clone();
+    replacement.revision = 2;
+    replacement.principal.user = Uuid::now_v7();
+    assert!(sb.update_policy(replacement).await.is_err());
+    ctx.expires = SystemTime::UNIX_EPOCH;
+    ctx.revision = 2;
+    assert!(sb.update_policy(ctx).await.is_err());
+    assert_eq!(sb.state().await, State::Stopped);
+    assert!(sb.start().await.is_err());
+    sb.delete().await.unwrap();
+}
+
 fn context() -> Context {
     Context {
+        revision: 1,
+        directories: vec![],
+        protected: vec![],
         programs: vec!["/bin/bash".into(), "/bin/cat".into(), "/bin/sleep".into()],
         principal: Session {
             organization: Uuid::now_v7(),

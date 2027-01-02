@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pplx-space-policy-decision = { workspace = true }
 futures-util = "0.3"
 nix = { workspace = true, features = ["user"] }
 pplx-space-guest-process = { workspace = true }
