@@ -33,6 +33,10 @@ const SOCKET_GROUP: &str = group_names::SPACE_SBXCLIENTS;
 // Hard-coded so two instances on the same host cannot be configured to use
 // different mutex files and both acquire concurrently.
 pub const SERVICE_MUTEX_PATH: &str = "/space/run/volume-manager/service.mutex";
+/// How long the drain waits for page-cache writeback waits once the transfer,
+/// admission and server drains are done. They only issue cache advice, so a
+/// longer wait would only delay the successor.
+const WRITEBACK_ADVICE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const UNEXPECTED_SERVER_EXIT_CODE: i32 = 1;
 
 // Static S3 credential escape hatch, resolved here at the deployment boundary
@@ -601,6 +605,7 @@ pub async fn run(
 
     let worker = service.worker();
     let shadow_comparisons = service.shadow_comparison_controller();
+    let writeback_advice = service.writeback_advice_controller();
     let transfer_admission = service.transfer_admission();
     let stream_receive_scopes = service.stream_receive_scopes();
     worker.recover_and_log("vol-mgr.transfer");
@@ -688,6 +693,10 @@ pub async fn run(
     let transfer_drain_timeout = config.transfer_drain_timeout;
     let transfer_drain_deadline = tokio::time::Instant::now() + transfer_drain_timeout;
     tracing::info!("finishing running transfers; new submissions are persisted for the successor");
+    // Cache advice is a hint: stop starting it now, and join what is running
+    // only after the transfer and admission drains below have had their full
+    // budget.
+    writeback_advice.close();
     let (executors_quiescent, shadow_comparisons_drained, stream_receives_drained) = tokio::join!(
         worker.wait_for_executors(transfer_drain_timeout),
         shadow_comparisons.shutdown(transfer_drain_timeout),
@@ -768,6 +777,22 @@ pub async fn run(
         &mut service_mutex,
     )
     .await;
+    if !writeback_advice.wait(WRITEBACK_ADVICE_DRAIN_TIMEOUT).await {
+        // A blocking writeback wait cannot be cancelled, and the runtime
+        // would wait for it without a deadline after `run` returns. Exit
+        // here instead; the kernel releases flock at the process boundary.
+        tracing::error!(
+            timeout_secs = WRITEBACK_ADVICE_DRAIN_TIMEOUT.as_secs(),
+            "page-cache writeback waits exceeded their drain deadline; exiting while holding ownership"
+        );
+        service_mutex
+            .take()
+            .expect("service mutex held until writeback waits stop")
+            .hard_exit(
+                1,
+                "page-cache writeback waits exceeded their drain deadline",
+            );
+    }
     if !executors_quiescent {
         // Do not drop the mutex while old executor tasks still exist. A hard
         // process boundary stops those tasks before the kernel releases flock;

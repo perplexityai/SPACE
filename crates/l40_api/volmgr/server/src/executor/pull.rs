@@ -515,7 +515,7 @@ impl TransferExecutor {
                     Some(TransferPhase::DecompressWait),
                     local_path,
                     |gate| {
-                        decompress_in_place(
+                        decompress_in_place_pinned(
                             local_path,
                             snapshot_artifact,
                             execution_materialization_mode,
@@ -524,8 +524,13 @@ impl TransferExecutor {
                     },
                 )
                 .await?;
-            let report = report?;
+            let (report, output) = report?;
             apply_file_mode(local_path, p.file_mode, FileModeApplyPolicy::Required).await?;
+            self.writeback_advice.submit_opened(
+                output,
+                local_path,
+                "decompressed volume download output",
+            );
             let decompressed = tokio::fs::metadata(local_path)
                 .await
                 .map(|m| m.len())
@@ -625,7 +630,16 @@ impl TransferExecutor {
             }
         }
         apply_file_mode(local_path, p.file_mode, FileModeApplyPolicy::Required).await?;
-        page_cache::advise_path_dontneed(local_path, "download volume output");
+        if streamed {
+            // The stream writeback coordinator already owns this output's
+            // writeback and its advice, and retired it when the stream
+            // finished, so only the immediate advice runs here.
+            open_and_advise(local_path, "download volume output").await;
+        } else {
+            self.writeback_advice
+                .submit(local_path, "download volume output")
+                .await;
+        }
         // For any encrypted pull — chained decrypt+decompress *or*
         // straight decrypt — the on-disk file is the decrypted plaintext
         // payload, not the downloaded ciphertext: AEAD stripped the

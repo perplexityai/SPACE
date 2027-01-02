@@ -25,7 +25,7 @@ use tonic::{Request, Response, Status};
 use crate::db;
 use crate::executor::{
     ArtifactPayload, ShadowComparisonController, StreamPullContext, TransferExecutor,
-    TransferExecutorConfig, TransferPayload,
+    TransferExecutorConfig, TransferPayload, WritebackAdviceController,
 };
 use crate::staging::{StagingDir, StagingError};
 
@@ -88,6 +88,7 @@ pub struct VolumeManagerService {
     pub(crate) stream_receive_scopes: crate::btrfs_receive::StreamReceiveScopeRegistry,
     pub(crate) stream_teardown_timeout: Duration,
     shadow_comparisons: ShadowComparisonController,
+    writeback_advice: WritebackAdviceController,
     staging: StagingDir,
     transfer_admission: TransferAdmission,
     peer_authorizer: UdsPeerAuthorizer,
@@ -125,12 +126,14 @@ impl VolumeManagerService {
             && config.executor.snapshot_upload_mode.buffer_budget_bytes() > 0;
         let executor = TransferExecutor::new(config.executor, staging.root().to_path_buf());
         let shadow_comparisons = executor.shadow_comparison_controller();
+        let writeback_advice = executor.writeback_advice_controller();
         let stream_pull = executor.stream_pull_context();
         let worker = db.background_worker(executor, worker_config);
         Ok(Self {
             db,
             worker,
             shadow_comparisons,
+            writeback_advice,
             btrfs_submission: Default::default(),
             btrfs_push_enabled,
             node_manager: None,
@@ -192,6 +195,10 @@ impl VolumeManagerService {
 
     pub fn shadow_comparison_controller(&self) -> ShadowComparisonController {
         self.shadow_comparisons.clone()
+    }
+
+    pub fn writeback_advice_controller(&self) -> WritebackAdviceController {
+        self.writeback_advice.clone()
     }
 
     pub fn transfer_admission(&self) -> TransferAdmission {

@@ -64,6 +64,7 @@ mod sparse_shadow;
 mod stream_pull_timing;
 mod stream_writeback;
 mod transfer_metrics;
+mod writeback_advice;
 mod writeback_coordinator;
 
 pub(crate) use artifact_role::*;
@@ -75,6 +76,8 @@ pub use sparse_shadow::*;
 use stream_pull_timing::*;
 use stream_writeback::*;
 use transfer_metrics::*;
+pub use writeback_advice::WritebackAdviceController;
+use writeback_advice::open_and_advise;
 pub use writeback_coordinator::*;
 
 // zstd compression level: 3 gives a good balance of speed vs. ratio for large
@@ -615,12 +618,30 @@ struct DecompressionReport {
     candidate_hole_bytes: u64,
 }
 
+#[cfg(test)]
 async fn decompress_in_place(
     path: &Path,
     snapshot_artifact: Option<SnapshotArtifact>,
     requested_mode: MaterializationMode,
     gate: DecodeGate,
 ) -> Result<CappedDecode<DecompressionReport>, JobError> {
+    Ok(
+        match decompress_in_place_pinned(path, snapshot_artifact, requested_mode, gate).await? {
+            CappedDecode::Complete((report, _output)) => CappedDecode::Complete(report),
+            CappedDecode::OverCap => CappedDecode::OverCap,
+        },
+    )
+}
+
+/// [`decompress_in_place`], also returning the descriptor of the decompressed
+/// output, already advised on the blocking thread, for the advice that
+/// follows its writeback.
+async fn decompress_in_place_pinned(
+    path: &Path,
+    snapshot_artifact: Option<SnapshotArtifact>,
+    requested_mode: MaterializationMode,
+    gate: DecodeGate,
+) -> Result<CappedDecode<(DecompressionReport, std::fs::File)>, JobError> {
     let (codec_permit, max_decoded_bytes) = gate.into_parts();
     let snapshot_artifact = snapshot_artifact.or_else(|| snapshot_artifact_from_local_path(path));
     let mode = effective_materialization_mode(snapshot_artifact, requested_mode);
@@ -639,55 +660,62 @@ async fn decompress_in_place(
 
     tokio::task::spawn_blocking(move || {
         let _codec_permit = codec_permit;
-        let result = (|| -> Result<CappedDecode<DecompressionReport>, JobError> {
-            let mut reader = std::fs::File::open(&src)
-                .map_err(|e| JobError::Permanent(format!("open for decompression: {e}")))?;
-            let writer = std::fs::File::create(&tmp)
-                .map_err(|e| JobError::Permanent(format!("create decompression temp: {e}")))?;
-            let (writer, candidate_hole_bytes) = match mode {
-                MaterializationMode::Enabled => {
-                    let mut writer =
-                        SparseFileWriter::new(writer, block_bytes).map_err(|error| {
-                            JobError::Permanent(format!(
-                                "create sparse decompression writer: {error}"
-                            ))
+        let result =
+            (|| -> Result<CappedDecode<(DecompressionReport, std::fs::File)>, JobError> {
+                let mut reader = std::fs::File::open(&src)
+                    .map_err(|e| JobError::Permanent(format!("open for decompression: {e}")))?;
+                let writer = std::fs::File::create(&tmp)
+                    .map_err(|e| JobError::Permanent(format!("create decompression temp: {e}")))?;
+                let (writer, candidate_hole_bytes) = match mode {
+                    MaterializationMode::Enabled => {
+                        let mut writer =
+                            SparseFileWriter::new(writer, block_bytes).map_err(|error| {
+                                JobError::Permanent(format!(
+                                    "create sparse decompression writer: {error}"
+                                ))
+                            })?;
+                        if let CappedDecode::OverCap =
+                            copy_decode_capped(&mut reader, &mut writer, max_decoded_bytes)?
+                        {
+                            return Ok(CappedDecode::OverCap);
+                        }
+                        writer.finish_with_stats().map_err(|e| {
+                            JobError::Permanent(format!("finalize decompression temp: {e}"))
+                        })?
+                    }
+                    MaterializationMode::Disabled | MaterializationMode::Shadow => {
+                        let mut writer = writer;
+                        if let CappedDecode::OverCap =
+                            copy_decode_capped(&mut reader, &mut writer, max_decoded_bytes)?
+                        {
+                            return Ok(CappedDecode::OverCap);
+                        }
+                        writer.flush().map_err(|e| {
+                            JobError::Permanent(format!("flush decompression temp: {e}"))
                         })?;
-                    if let CappedDecode::OverCap =
-                        copy_decode_capped(&mut reader, &mut writer, max_decoded_bytes)?
-                    {
-                        return Ok(CappedDecode::OverCap);
+                        (writer, 0)
                     }
-                    writer.finish_with_stats().map_err(|e| {
-                        JobError::Permanent(format!("finalize decompression temp: {e}"))
-                    })?
-                }
-                MaterializationMode::Disabled | MaterializationMode::Shadow => {
-                    let mut writer = writer;
-                    if let CappedDecode::OverCap =
-                        copy_decode_capped(&mut reader, &mut writer, max_decoded_bytes)?
-                    {
-                        return Ok(CappedDecode::OverCap);
-                    }
-                    writer.flush().map_err(|e| {
-                        JobError::Permanent(format!("flush decompression temp: {e}"))
-                    })?;
-                    (writer, 0)
-                }
-            };
-            page_cache::advise_dontneed(&reader, &src, "decompress volume download input");
-            page_cache::advise_dontneed(&writer, &tmp, "write decompressed volume download temp");
-            // Drop the reader before rename so Windows (and any strict POSIX
-            // implementations) can close the source fd.
-            drop(reader);
-            drop(writer);
-            std::fs::rename(&tmp, &dst)
-                .map_err(|e| JobError::Permanent(format!("rename decompressed file: {e}")))?;
-            page_cache::advise_path_dontneed(&dst, "decompressed volume download output");
-            Ok(CappedDecode::Complete(DecompressionReport {
-                mode,
-                candidate_hole_bytes,
-            }))
-        })();
+                };
+                page_cache::advise_dontneed(&reader, &src, "decompress volume download input");
+                page_cache::advise_dontneed(
+                    &writer,
+                    &tmp,
+                    "write decompressed volume download temp",
+                );
+                // Drop the reader before rename so Windows (and any strict POSIX
+                // implementations) can close the source fd.
+                drop(reader);
+                std::fs::rename(&tmp, &dst)
+                    .map_err(|e| JobError::Permanent(format!("rename decompressed file: {e}")))?;
+                page_cache::advise_dontneed(&writer, &dst, "decompressed volume download output");
+                Ok(CappedDecode::Complete((
+                    DecompressionReport {
+                        mode,
+                        candidate_hole_bytes,
+                    },
+                    writer,
+                )))
+            })();
         if !matches!(result, Ok(CappedDecode::Complete(_))) {
             // The unique scratch name has no successor to truncate-and-
             // reuse it, and non-restore destinations have no sweeper —
@@ -1053,6 +1081,7 @@ pub struct TransferExecutor {
     shadow_staging_dir: PathBuf,
     shadow_comparison_permits: Arc<tokio::sync::Semaphore>,
     shadow_comparisons: ShadowComparisonController,
+    writeback_advice: WritebackAdviceController,
 }
 
 fn codec_admission_closed(closed: CodecAdmissionClosed) -> JobError {
@@ -1188,6 +1217,7 @@ impl TransferExecutor {
                 SHADOW_COMPARISON_CONCURRENCY,
             )),
             shadow_comparisons,
+            writeback_advice: WritebackAdviceController::new(),
         }
     }
 
@@ -1203,6 +1233,10 @@ impl TransferExecutor {
 
     pub fn shadow_comparison_controller(&self) -> ShadowComparisonController {
         self.shadow_comparisons.clone()
+    }
+
+    pub fn writeback_advice_controller(&self) -> WritebackAdviceController {
+        self.writeback_advice.clone()
     }
 
     pub(crate) fn stream_pull_context(&self) -> StreamPullContext {

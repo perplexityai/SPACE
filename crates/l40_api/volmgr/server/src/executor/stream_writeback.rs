@@ -203,6 +203,17 @@ impl StreamWriteback {
         Ok(())
     }
 
+    /// Submit the tail, then retire every range of this stream's output, so
+    /// the coordinator alone writes it back and drops its cache.
+    pub(super) fn finish(&mut self, file: &std::fs::File) -> std::io::Result<()> {
+        self.flush_pending(file)?;
+        if let (Some(coordinator), Some(writeback_file)) = (&self.coordinator, &self.writeback_file)
+        {
+            coordinator.retire_file(Arc::clone(writeback_file));
+        }
+        Ok(())
+    }
+
     pub(super) fn accumulate_dirty_range(
         &mut self,
         file: &std::fs::File,

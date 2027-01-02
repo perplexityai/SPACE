@@ -2307,6 +2307,7 @@ fn dense_stream_charges_and_queues_every_written_byte() {
     // assert
     let mut queued_debt = 0;
     let mut queued_ranges = 0;
+    let mut retired_files = 0;
     while let Ok(command) = receiver.try_recv() {
         match command {
             StreamWritebackCommand::Range(range) => {
@@ -2317,8 +2318,13 @@ fn dense_stream_charges_and_queues_every_written_byte() {
             StreamWritebackCommand::ReapToLowWatermark => {
                 panic!("completion must not request a global reap")
             }
+            StreamWritebackCommand::RetireFile(_) => {
+                assert_eq!(queued_ranges, 1, "the file is retired after its last range");
+                retired_files += 1;
+            }
         }
     }
+    assert_eq!(retired_files, 1, "completion must retire the output once");
     assert_eq!(queued_debt, OUTPUT_BYTES);
     assert_eq!(
         queued_ranges, 1,
@@ -2381,7 +2387,9 @@ fn scattered_sparse_runs_are_batched_before_coordinator_submission() {
         .try_iter()
         .filter_map(|command| match command {
             StreamWritebackCommand::Range(range) => Some(range),
-            StreamWritebackCommand::ReapToLowWatermark => None,
+            StreamWritebackCommand::ReapToLowWatermark | StreamWritebackCommand::RetireFile(_) => {
+                None
+            }
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -2492,13 +2500,17 @@ fn mixed_sparse_stream_charges_only_written_data_and_preserves_holes() {
     // assert
     let range = match receiver.recv().expect("receive data writeback range") {
         StreamWritebackCommand::Range(range) => range,
-        StreamWritebackCommand::ReapToLowWatermark => {
-            panic!("completion must not request a global reap")
+        StreamWritebackCommand::ReapToLowWatermark | StreamWritebackCommand::RetireFile(_) => {
+            panic!("completion must queue the data range before retiring the file")
         }
     };
     assert_eq!(range.offset, REGION_BYTES as u64);
     assert_eq!(range.length, REGION_BYTES as u64);
     assert_eq!(range.debt_bytes, REGION_BYTES as u64);
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(StreamWritebackCommand::RetireFile(file)) if Arc::ptr_eq(&file, &range.file)
+    ));
     assert!(matches!(
         receiver.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
@@ -2556,6 +2568,75 @@ fn dirty_debt_below_low_watermark_does_not_start_writeback() {
         stream_writeback_outstanding_bytes(&coordinator.budget),
         3 * MIB
     );
+}
+
+#[test]
+fn retired_file_is_not_advised_again_under_later_budget_pressure() {
+    // arrange
+    const W: u64 = STREAM_WRITEBACK_WINDOW_BYTES;
+    const OTHER: u64 = 100 * W;
+    let operations = Arc::new(RecordingPageCacheOperations::default());
+    let coordinator =
+        StreamWritebackCoordinator::new_with_page_cache_operations(8 * W, None, operations.clone());
+    let retired = Arc::new(tempfile::tempfile().unwrap());
+    let other = Arc::new(tempfile::tempfile().unwrap());
+    let priority = JobPriority::default();
+    coordinator.reserve(W + W / 2, priority).unwrap();
+    coordinator.submit(Arc::clone(&retired), 0, W, W, Arc::default());
+    coordinator.submit(Arc::clone(&retired), W, W / 2, W / 2, Arc::default());
+
+    // act
+    coordinator.retire_file(Arc::clone(&retired));
+    wait_until(|| stream_writeback_outstanding_bytes(&coordinator.budget) == 0);
+    let advised_at_retire = operations.advice.lock().unwrap().clone();
+    coordinator.reserve(5 * W, priority).unwrap();
+    for window in 0..5 {
+        coordinator.submit(Arc::clone(&other), OTHER + window * W, W, W, Arc::default());
+    }
+    coordinator
+        .sender
+        .send(StreamWritebackCommand::ReapToLowWatermark)
+        .unwrap();
+    wait_until(|| stream_writeback_outstanding_bytes(&coordinator.budget) <= 4 * W);
+
+    // assert
+    assert_eq!(
+        advised_at_retire,
+        vec![(0, W), (W, W / 2)],
+        "retiring must advise every queued range, including the tail below the low watermark"
+    );
+    let advice = operations.advice.lock().unwrap().clone();
+    assert!(
+        advice[advised_at_retire.len()..]
+            .iter()
+            .all(|(offset, _)| *offset >= OTHER),
+        "budget pressure advised a retired file again: {advice:?}"
+    );
+}
+
+#[test]
+fn failed_retirement_of_a_finished_stream_keeps_admission_open() {
+    // arrange
+    const W: u64 = STREAM_WRITEBACK_WINDOW_BYTES;
+    let operations = Arc::new(RecordingPageCacheOperations::default());
+    let coordinator =
+        StreamWritebackCoordinator::new_with_page_cache_operations(8 * W, None, operations.clone());
+    let retired = Arc::new(tempfile::tempfile().unwrap());
+    let priority = JobPriority::default();
+    coordinator.reserve(W / 2, priority).unwrap();
+    coordinator.submit(Arc::clone(&retired), 0, W / 2, W / 2, Arc::default());
+    operations.fail_start.store(true, Ordering::SeqCst);
+
+    // act
+    coordinator.retire_file(retired);
+    wait_until(|| stream_writeback_outstanding_bytes(&coordinator.budget) == 0);
+
+    // assert
+    assert!(
+        !coordinator.budget.failed.load(Ordering::Acquire),
+        "cache work on a finished output must not close admission for other pulls"
+    );
+    assert!(coordinator.try_reserve(W, priority).unwrap());
 }
 
 #[test]
