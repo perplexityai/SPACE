@@ -4,6 +4,32 @@ use Decision::{Allow, AskUser, Deny};
 use Target::{Exact, Tree};
 
 #[test]
+fn every_limit_must_authorize_the_same_operation() {
+    let path = if cfg!(windows) {
+        r"C:\data\tool"
+    } else {
+        "/data/tool"
+    };
+    let mut base = PathPolicy::default();
+    let mut org = PathPolicy::default();
+    let mut command = PathPolicy::default();
+    for (action, ceiling, requested, expected) in [
+        (Read, Allow, Allow, Allow),
+        (Write, AskUser, Allow, AskUser),
+        (Execute, Deny, AskUser, Deny),
+        (Action::CheckDirectory, Allow, Deny, Deny),
+    ] {
+        base.add(action, Exact, path, Allow).unwrap();
+        org.add(action, Exact, path, ceiling).unwrap();
+        command.add(action, Exact, path, requested).unwrap();
+        assert_eq!(base.evaluate_with_limits(action, path, []), Allow);
+        for limits in [[&org, &command], [&command, &org]] {
+            assert_eq!(base.evaluate_with_limits(action, path, limits), expected);
+        }
+    }
+}
+
+#[test]
 fn independent_limits_never_expand_permissions() {
     let root = if cfg!(windows) { r"C:\data" } else { "/data" };
     let dir = Path::new(root);

@@ -1016,13 +1016,11 @@ impl Ruleset {
     ) -> Result<(), Status> {
         // Admission never searches a workload-controlled PATH.
         let program = command.as_std().get_program();
-        let decision = match limits {
-            Some(extra) => self
-                .policy
-                .restrict(&extra.policy)
-                .evaluate(Action::Execute, program),
-            None => self.policy.evaluate(Action::Execute, program),
-        };
+        let decision = self.policy.evaluate_with_limits(
+            Action::Execute,
+            program,
+            limits.map(|extra| &extra.policy),
+        );
         if decision != Decision::Allow {
             return Err(Status::permission_denied("executable not granted"));
         }

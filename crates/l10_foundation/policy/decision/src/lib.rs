@@ -153,6 +153,24 @@ impl PathPolicy {
         self.evidence(action, path).decision()
     }
 
+    /// Omitted limits inherit. An explicit empty limit grants nothing.
+    pub fn evaluate_with_limits<'a>(
+        &self,
+        action: Action,
+        path: impl AsRef<Path>,
+        limits: impl IntoIterator<Item = &'a Self>,
+    ) -> Decision {
+        let path = path.as_ref();
+        let mut decision = self.evaluate(action, path);
+        for limit in limits {
+            if decision == Decision::Deny {
+                break;
+            }
+            decision = decision.intersect(limit.evaluate(action, path));
+        }
+        decision
+    }
+
     pub fn evidence(
         &self,
         action: Action,
@@ -214,10 +232,7 @@ pub struct Restricted<'a> {
 
 impl Restricted<'_> {
     pub fn evaluate(&self, action: Action, path: impl AsRef<Path>) -> Decision {
-        let path = path.as_ref();
-        self.base
-            .evaluate(action, path)
-            .intersect(self.limits.evaluate(action, path))
+        self.base.evaluate_with_limits(action, path, [self.limits])
     }
 }
 
