@@ -1,0 +1,77 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+# The example builds a separate wasm32 guest, not a host workspace crate.
+# gazelle:exclude examples/sessions/rust
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/policy.rs",
+        "src/runtime.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+    },
+    crate_name = "pplx_space_sdk",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/byte/size:lib",
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "@crates//:lru-0.18.4",
+        "@crates//:parking_lot-0.12.5",
+        "@crates//:reqwest-0.13.5",
+        "@crates//:sha2-0.11.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tracing-0.1.44",
+        "@crates//:wasmtime-52.0.1",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/policy.rs",
+        "src/runtime.rs",
+        "src/tests.rs",
+        "src/tests/measure.rs",
+        "src/tests/sessions.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+    },
+    crate_name = "pplx_space_sdk",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/byte/size:lib",
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:lru-0.18.4",
+        "@crates//:parking_lot-0.12.5",
+        "@crates//:rcgen-0.14.10",
+        "@crates//:reqwest-0.13.5",
+        "@crates//:rustls-0.23.46",
+        "@crates//:sha2-0.11.0",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-rustls-0.26.5",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tracing-0.1.44",
+        "@crates//:wasmtime-52.0.1",
+        "@crates//:wat-1.264.0",
+    ],
+)

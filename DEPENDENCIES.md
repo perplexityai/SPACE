@@ -57,7 +57,7 @@ imported peer audits, then exact-version exemptions for what remains.
 
 ### Trusted publishers
 
-The following entries in `supply-chain/audits.toml` meet `safe-to-deploy` only
+The recurring entries in `supply-chain/audits.toml` meet `safe-to-deploy` only
 for the listed crates released by the specified crates.io user ID. Each entry
 starts on the publication date of its earliest locked version and ends on
 2027-09-24. The list does not trust other crates from these publishers.
@@ -72,6 +72,12 @@ starts on the publication date of its earliest locked version and ends on
 | `hds` | 172786 | `tracing`, `tracing-attributes`, `tracing-core`, `tracing-subscriber` |
 | `seanmonstar` | 359 | `h2`, `http`, `http-body`, `http-body-util`, `httparse`, `hyper`, `hyper-util`, `reqwest`, `tower`, `tower-http` |
 | `taiki-e` | 33035 | `futures`, `futures-channel`, `futures-core`, `futures-executor`, `futures-io`, `futures-macro`, `futures-sink`, `futures-task`, `futures-util` |
+
+For the embedded SDK, ten other entries cover only the publication day of
+the reviewed release: `addr2line`, `cpp_demangle`, `id-arena`, `libc`, `libm`,
+`mach2`, `postcard`, `rustc-demangle`, `target-lexicon`, and `termcolor`.
+Each records the release commit and the crates.io account or GitHub release
+workflow. A later release needs a fresh decision.
 
 Review the publisher and release process before adding or renewing an entry.
 The listed AWS and HTTP crates handle credentials or network traffic, so their
@@ -97,7 +103,7 @@ Imports are not transitive: adding one peer does not adopt its other peers.
 The `[[exemptions.*]]` entries in
 [supply-chain/config.toml](supply-chain/config.toml) are the complete list of
 exact locked versions still lacking sufficient publisher or imported audit
-evidence: 566 version entries across 528 crate names in this baseline.
+evidence: 550 version entries across 513 crate names in this baseline.
 **An exemption is not an audit.** A new or updated crate version
 must have an applicable audit, a deliberately trusted imported audit, a
 crate-specific trusted-publisher entry, or an explicit exemption for CI to pass.
@@ -121,6 +127,11 @@ against RustSec advisories, permits only the listed dependency licenses, and
 rejects packages from unapproved registries or Git sources. New source types
 and license terms need explicit review before changing the policy. The two
 CDLA license exceptions are limited to CA certificate data crates.
+
+Wasmtime, Cranelift, and related crates use `Apache-2.0 WITH LLVM-exception`.
+The exception grants additional permissions for code embedded by compilation
+and for GPLv2 combinations. Keep the Apache license and applicable notices
+when redistributing the runtime itself.
 
 SPACE's own license is Apache-2.0, with a contributor CLA planned separately.
 Cargo-deny's dependency license check does not enforce the CLA or replace legal

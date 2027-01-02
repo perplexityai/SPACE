@@ -7,6 +7,13 @@ criteria = "safe-to-deploy"
 delta = "1.2.2 -> 1.2.3"
 notes = "Accepted after an AI-assisted comparison of the published crates. Serializer::for_suffix clamps a start beyond the end of the target instead of panicking; the parser is unchanged. The percent-encoding minimum rises to 2.3.2, already locked by this workspace."
 
+[[trusted.addr2line]]
+criteria = "safe-to-deploy"
+user-id = 4415 # Philip Craig (philipc)
+start = "2026-03-29"
+end = "2026-03-30"
+notes = "0.26.1: gimli-rs/addr2line release ea55016a. Optional Wasmtime source locations."
+
 [[trusted.anyhow]]
 criteria = "safe-to-deploy"
 user-id = 3618 # David Tolnay (dtolnay)
@@ -238,6 +245,13 @@ start = "2026-09-14"
 end = "2027-09-24"
 notes = "epage release account for named clap crates; includes locked releases from 2026-09-14."
 
+[[trusted.cpp_demangle]]
+criteria = "safe-to-deploy"
+user-id = 5812 # Kyle Huey (khuey)
+start = "2025-11-05"
+end = "2025-11-06"
+notes = "0.5.1: gimli-rs/cpp_demangle release 6fc3a53b. Optional C++ symbol formatting; build script generates tests from bundled inputs."
+
 [[trusted.futures]]
 criteria = "safe-to-deploy"
 user-id = 33035 # Taiki Endo (taiki-e)
@@ -357,6 +371,13 @@ start = "2026-02-02"
 end = "2027-09-24"
 notes = "seanmonstar release account for named HTTP and network crates; includes locked releases from 2026-02-02."
 
+[[trusted.id-arena]]
+criteria = "safe-to-deploy"
+user-id = 696 # Nick Fitzgerald (fitzgen)
+start = "2026-01-14"
+end = "2026-01-15"
+notes = "2.3.0: fitzgen/id-arena release 52bd3681. WIT parser storage; 2.2.1 delta updates edition and no_std support."
+
 [[trusted.itoa]]
 criteria = "safe-to-deploy"
 user-id = 3618 # David Tolnay (dtolnay)
@@ -398,6 +419,34 @@ user-id = 189 # Andrew Gallant (BurntSushi)
 start = "2025-03-23"
 end = "2027-09-24"
 notes = "BurntSushi release account for named Jiff crates; includes locked releases from 2025-03-23."
+
+[[trusted.libc]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:rust-lang/libc"
+start = "2026-12-20"
+end = "2026-12-21"
+notes = "0.2.192: rust-lang/libc release workflow, commit 89888776. Shared system bindings required by Wasmtime."
+
+[[trusted.libm]]
+criteria = "safe-to-deploy"
+user-id = 55123 # rust-lang-owner
+start = "2026-01-24"
+end = "2026-01-25"
+notes = "0.2.16: rust-lang/compiler-builtins release dfd2203a. Math routines for Cranelift and Wasmtime."
+
+[[trusted.mach2]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:JohnTitor/mach2"
+start = "2025-11-16"
+end = "2025-11-17"
+notes = "0.6.0: JohnTitor/mach2 publish workflow 74fabb19. Darwin Mach bindings for Wasmtime and Cranelift."
+
+[[trusted.postcard]]
+criteria = "safe-to-deploy"
+user-id = 4956 # James Munns (jamesmunns)
+start = "2026-11-21"
+end = "2026-11-22"
+notes = "1.2.0: jamesmunns/postcard release f02e1047. Wasmtime metadata serialization; 1.1.3 delta includes error serialization and optional collection support."
 
 [[trusted.proc-macro2]]
 criteria = "safe-to-deploy"
@@ -448,6 +497,13 @@ start = "2025-12-22"
 end = "2027-09-24"
 notes = "seanmonstar release account for named HTTP and network crates; includes locked releases from 2025-12-22."
 
+[[trusted.rustc-demangle]]
+criteria = "safe-to-deploy"
+user-id = 55123 # rust-lang-owner
+start = "2026-07-08"
+end = "2026-07-09"
+notes = "0.1.28: rust-lang/rustc-demangle release 1fd8a3e2. Optional symbol formatting; 0.1.26 delta handles splat and associated constants."
+
 [[trusted.ryu]]
 criteria = "safe-to-deploy"
 user-id = 3618 # David Tolnay (dtolnay)
@@ -489,6 +545,20 @@ user-id = 3618 # David Tolnay (dtolnay)
 start = "2023-02-24"
 end = "2027-09-24"
 notes = "dtolnay release account for named serde, error-handling, and proc-macro crates; includes locked releases from 2023-02-24."
+
+[[trusted.target-lexicon]]
+criteria = "safe-to-deploy"
+user-id = 6825 # Dan Gohman (sunfishcode)
+start = "2026-11-13"
+end = "2026-11-14"
+notes = "0.13.6: bytecodealliance/target-lexicon release eb619a2f. Generates host descriptors from TARGET and probes rustc version."
+
+[[trusted.termcolor]]
+criteria = "safe-to-deploy"
+user-id = 189 # Andrew Gallant (BurntSushi)
+start = "2024-01-10"
+end = "2024-01-11"
+notes = "1.4.1: BurntSushi/termcolor release 71f0921f. Terminal formatting for wasmprinter."
 
 [[trusted.thiserror]]
 criteria = "safe-to-deploy"

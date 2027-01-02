@@ -1,0 +1,6 @@
+package example:worker;
+
+world worker {
+    import get: func() -> result<list<u8>, u16>;
+    export invoke: func(input: list<u8>) -> list<u8>;
+}

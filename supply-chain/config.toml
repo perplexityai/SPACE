@@ -898,10 +898,6 @@ version = "4.2.1"
 criteria = "safe-to-deploy"
 notes = "Carry forward the existing exemption to the release fixing RUSTSEC-2026-0600. No imported audit covers this version; this is not an independent audit."
 
-[[exemptions.libc]]
-version = "0.2.189"
-criteria = "safe-to-deploy"
-
 [[exemptions.libdd-capabilities]]
 version = "3.0.1"
 criteria = "safe-to-deploy"

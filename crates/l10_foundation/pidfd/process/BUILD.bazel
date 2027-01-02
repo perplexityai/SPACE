@@ -20,7 +20,7 @@ space_rust_library(
     deps = [
         "//crates/l10_foundation/linux/ids:lib",
         "//crates/l10_foundation/uds/peer/auth:lib",
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:nix-0.31.3",
         "@crates//:thiserror-2.0.20",
     ] + select({
@@ -56,7 +56,7 @@ space_rust_test(
     deps = [
         "//crates/l10_foundation/linux/ids:lib",
         "//crates/l10_foundation/uds/peer/auth:lib",
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:nix-0.31.3",
         "@crates//:thiserror-2.0.20",
     ] + select({

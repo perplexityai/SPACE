@@ -255,7 +255,7 @@ space_rust_library(
         "//crates/l40_api/template/mgr/client:lib",
         "@crates//:dashmap-6.2.1",
         "@crates//:futures-util-0.3.34",
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:prost-types-0.14.4",
         "@crates//:rand-0.10.2",
         "@crates//:serde-1.0.229",

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/l40_api/sdk",
     "crates/l50_app/api/svc",
     "crates/l50_app/build/mgr/cli",
     "crates/l50_app/internal/api/svc",
@@ -505,6 +506,8 @@ tracing-opentelemetry = "0.33"
 tracing-subscriber = "0.3"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+wasmtime = { version = "52.0.1", default-features = false, features = ["async", "component-model", "cranelift", "runtime", "std"] }
+wat = "1"
 webpki-roots = "1"
 x509-parser = "0.18"
 zerocopy = "0.8"

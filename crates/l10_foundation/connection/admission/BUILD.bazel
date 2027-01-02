@@ -9,7 +9,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:tokio-stream-0.1.19",
@@ -31,7 +31,7 @@ space_rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
-        "@crates//:libc-0.2.189",
+        "@crates//:libc-0.2.192",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:tokio-stream-0.1.19",

@@ -81,6 +81,7 @@ filegroup(
         "space/diagrams/sandbox-pod-view-cache.png",
         "space/diagrams/sandbox-pod-view-cache.svg",
         "space/rfcs/2026-10-06-guest-execution-embedding.md",
+        "space/rfcs/2026-12-31-embedded-wasm-sessions.md",
         "spaced-upgrades.md",
         "tls-interception-exemptions.md",
         "troubleshooting.md",
