@@ -1,5 +1,6 @@
 ---
-source: crates/l40_api/api/src/routes/e2b/state_render_tests.rs
+source: crates/l40_api/control/plane/src/routes/e2b/state_render_tests.rs
+assertion_line: 309
 expression: table
 ---
 stored=created          observed="suspended"          admin="suspended"/"suspended"                  ecw list=running get=paused  gate=pass connect wake=true  pod=false not_started=Wake unreachable=Wake spent=Wake native=creating ready=false
@@ -8,7 +9,7 @@ stored=starting         observed="stopping"           admin="stopping"/"stopping
 stored=started          observed="creating"           admin="creating"/"creating"                    ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=running ready=true
 stored=started          observed=other "failed"       admin="failed"/"failed"                        ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=running ready=true
 stored=restoring        observed="FAILED"             admin="FAILED"/"FAILED"                        ecw list=running get=failed  gate=500  connect wake=true  pod=false not_started=Wake unreachable=Wake spent=Wake native=restoring ready=false
-stored=pausing          observed="quarantined"        admin="quarantined"/"quarantined"              ecw list=running get=failed  gate=500  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=pausing ready=false
+stored=pausing          observed="quarantined"        admin="quarantined"/"quarantined"              ecw list=running get=failed  gate=409  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=pausing ready=false
 stored=paused           observed="suspended"          admin="suspended"/"suspended"                  ecw list=paused  get=paused  gate=pass connect wake=true  pod=false not_started=Wake unreachable=Wake spent=Wake native=paused ready=false
 stored=resuming         observed="paused"             admin="paused"/"paused"                        ecw list=running get=paused  gate=pass connect wake=true  pod=false not_started=Wake unreachable=Wake spent=Wake native=resuming ready=false
 stored=suspending       observed="stopping"           admin="stopping"/"stopping"                    ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=suspending ready=false
@@ -18,10 +19,10 @@ stored=stopping         observed="FAILED"             admin="FAILED"/"FAILED"   
 stored=stopped          observed="quarantined"        admin="quarantined"/"quarantined"              ecw list=hidden  get=404     gate=404  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=stopped ready=false
 stored=deleting         observed="suspended"          admin="suspended"/"suspended"                  ecw list=running get=paused  gate=pass connect wake=true  pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=deleting ready=false
 stored=checkpointing    observed="paused"             admin="paused"/"paused"                        ecw list=running get=paused  gate=pass connect wake=true  pod=false not_started=Wake unreachable=Wake spent=Wake native=suspending ready=false
-stored=quarantined      observed="stopping"           admin="stopping"/"stopping"                    ecw list=hidden  get=failed  gate=500  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=failed ready=false
+stored=quarantined      observed="stopping"           admin="stopping"/"stopping"                    ecw list=hidden  get=failed  gate=409  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=failed ready=false
 stored=failed           observed="creating"           admin="creating"/"creating"                    ecw list=hidden  get=failed  gate=500  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=failed ready=false
 stored=failed           observed=other "failed"       admin="failed"/"failed"                        ecw list=hidden  get=failed  gate=500  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=failed ready=false
 stored=deleted          observed="FAILED"             admin="FAILED"/"FAILED"                        ecw list=hidden  get=404     gate=404  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=404
-stored=bogus            observed="quarantined"        admin="quarantined"/"quarantined"              ecw list=running get=failed  gate=500  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=500
+stored=bogus            observed="quarantined"        admin="quarantined"/"quarantined"              ecw list=running get=failed  gate=409  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=500
 stored= Suspended       observed="suspended"          admin="suspended"/"suspended"                  ecw list=paused  get=paused  gate=pass connect wake=true  pod=false not_started=Wake unreachable=Wake spent=Wake native=500
 stored= Stopped         observed="paused"             admin="paused"/"paused"                        ecw list=hidden  get=404     gate=404  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=500

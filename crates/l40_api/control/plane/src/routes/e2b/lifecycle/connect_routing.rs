@@ -98,9 +98,8 @@ pub(in crate::routes::e2b) fn teardown_lifecycle_connect_error(
 ) -> Option<E2bApiError> {
     let lifecycle = sandbox.lifecycle.trim().to_ascii_lowercase();
     match lifecycle.parse::<SandboxLifecycle>() {
-        Ok(SandboxLifecycle::Failed | SandboxLifecycle::Quarantined) => {
-            Some(E2bApiError::failed_to_place_sandbox())
-        }
+        Ok(SandboxLifecycle::Failed) => Some(E2bApiError::failed_to_place_sandbox()),
+        Ok(SandboxLifecycle::Quarantined) => Some(E2bApiError::sandbox_quarantined()),
         Ok(SandboxLifecycle::Stopped) => Some(E2bApiError::not_found("Sandbox")),
         Ok(SandboxLifecycle::Stopping | SandboxLifecycle::Deleting) => {
             Some(E2bApiError::sandbox_not_ready())
