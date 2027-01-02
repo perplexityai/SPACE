@@ -619,15 +619,7 @@ pub async fn complete_owned_user_restore(
     sandbox_id: SandboxId,
     restore_lease_token: Uuid,
 ) -> Result<bool, DbError> {
-    let routable = routable_execution_or_non_k8s("sandboxes", "$3");
-    let query = format!(
-        "UPDATE sandboxes
-                SET lifecycle = 'started', placement = 'on_node'
-              WHERE id = $1
-                AND lifecycle = 'restoring'
-                AND restore_lease_token = $2
-                AND {routable}"
-    );
+    let query = complete_owned_user_restore_statement();
     let completed = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)
         .bind(restore_lease_token)
@@ -636,6 +628,21 @@ pub async fn complete_owned_user_restore(
         .await?
         .rows_affected();
     Ok(completed == 1)
+}
+
+/// [`complete_owned_user_restore`]'s statement: `$1` the sandbox, `$2` the
+/// lease token, `$3` the Kubernetes substrate. Its lifecycle guard is spelled
+/// as [`LOCK_RESTORE_CLAIM_WITH_TOKEN`]'s is, for the same reason.
+pub(crate) fn complete_owned_user_restore_statement() -> String {
+    let routable = routable_execution_or_non_k8s("sandboxes", "$3");
+    format!(
+        "UPDATE sandboxes
+                SET lifecycle = 'started', placement = 'on_node'
+              WHERE id = $1
+                AND LOWER(TRIM(lifecycle)) = 'restoring'
+                AND restore_lease_token = $2
+                AND {routable}"
+    )
 }
 
 /// Expire the restore lease `restore_lease_token` holds, keeping the token
@@ -766,6 +773,44 @@ where
     Ok(q.fetch_optional((&mut *tx).into_sqlx()).await?.flatten())
 }
 
+/// [`lock_restore_claim`]'s statement for a claim that wrote a lease token.
+///
+/// The row is found by its primary key alone. Spelled `lifecycle =
+/// 'restoring'`, the lifecycle guard would let the planner scan
+/// `idx_sandboxes_lifecycle` for `restoring` and filter on `id`. Statistics
+/// from an `ANALYZE` that sampled few `restoring` rows price that scan below
+/// the primary-key probe, and during a restore herd it then reads every
+/// `restoring` index entry, live or dead, on each call. The guard is spelled
+/// `LOWER(TRIM(lifecycle))`, as the claim statements above match it, which no
+/// index serves; an expression index on it would undo this. `IS NOT DISTINCT
+/// FROM` would not hold, since PostgreSQL 19 folds it to `=` on this `NOT
+/// NULL` column.
+pub(crate) const LOCK_RESTORE_CLAIM_WITH_TOKEN: &str = sql!(
+    "SELECT TRUE
+       FROM sandboxes
+      WHERE id = $1
+        AND LOWER(TRIM(lifecycle)) = 'restoring'
+        AND restore_lease_token = $2
+        AND (
+            SELECT 1
+              FROM sandbox_runtime_upgrade_dispatches d
+             WHERE d.sandbox_id = sandboxes.id
+               AND d.settled_at IS NULL
+        ) IS NULL
+        FOR UPDATE"
+);
+
+/// [`lock_restore_claim`]'s statement for a tokenless claim. Its lifecycle
+/// guard is spelled as [`LOCK_RESTORE_CLAIM_WITH_TOKEN`]'s is, for the same
+/// reason.
+pub(crate) const LOCK_RESTORE_CLAIM_ANY_TOKEN: &str = sql!(
+    "SELECT TRUE
+       FROM sandboxes
+      WHERE id = $1
+        AND LOWER(TRIM(lifecycle)) = 'restoring'
+        FOR UPDATE"
+);
+
 /// Lock the sandbox row `FOR UPDATE` while it is still `restoring` under the
 /// claim being reverted, until the caller's transaction ends. With
 /// `restore_lease_token` the row must still carry that token; `None` skips
@@ -793,36 +838,17 @@ where
     // A tokenless lock (`None`) admits any `restoring` row, so it locks first
     // and re-checks unsettled dispatches under a fresh `READ COMMITTED` snapshot.
     if let Some(token) = restore_lease_token {
-        let locked: Option<bool> = sqlx::query_scalar(sql!(
-            "SELECT TRUE
-               FROM sandboxes
-              WHERE id = $1
-                AND lifecycle = 'restoring'
-                AND restore_lease_token = $2
-                AND (
-                    SELECT 1
-                      FROM sandbox_runtime_upgrade_dispatches d
-                     WHERE d.sandbox_id = sandboxes.id
-                       AND d.settled_at IS NULL
-                ) IS NULL
-                FOR UPDATE"
-        ))
-        .bind(sandbox_id)
-        .bind(token)
-        .fetch_optional(tx.into_sqlx())
-        .await?;
+        let locked: Option<bool> = sqlx::query_scalar(LOCK_RESTORE_CLAIM_WITH_TOKEN)
+            .bind(sandbox_id)
+            .bind(token)
+            .fetch_optional(tx.into_sqlx())
+            .await?;
         return Ok(locked.is_some());
     }
-    let locked: Option<bool> = sqlx::query_scalar(sql!(
-        "SELECT TRUE
-               FROM sandboxes
-              WHERE id = $1
-                AND lifecycle = 'restoring'
-                FOR UPDATE"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional((&mut *tx).into_sqlx())
-    .await?;
+    let locked: Option<bool> = sqlx::query_scalar(LOCK_RESTORE_CLAIM_ANY_TOKEN)
+        .bind(sandbox_id)
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await?;
     if locked.is_none() {
         return Ok(false);
     }
@@ -1151,5 +1177,7 @@ pub async fn observe_user_restores(
         .collect())
 }
 
+#[cfg(test)]
+mod plan_tests;
 #[cfg(test)]
 mod tests;
