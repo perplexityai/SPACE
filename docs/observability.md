@@ -1683,13 +1683,15 @@ that ends this way counts again. Its only metric-specific tag is `reason`:
 | `reason` | Meaning |
 |---|---|
 | `backup_handoff_timeout` | The backup handoff of a published capture ran out of time |
-| `snapshot_failed` | Capturing or publishing the snapshot failed, or the capture was refused |
+| `snapshot_failed` | Setting up, capturing or publishing the snapshot failed after `begin_suspend` (including the node-manager connection and guest sync), or the capture was refused |
 | `rolled_back` | A backup handoff was refused or failed otherwise, or startup, periodic or teardown-retry recovery undid an interrupted suspend that had no usable capture |
-| `other` | The suspend stopped after pausing, before it started the capture |
+| `other` | The suspend failed before `begin_suspend` completed: capture admission failed or was refused |
 
 A suspend that fails to pause the VM, or quarantines the sandbox, isn't counted.
 Nor is a VM left `paused` by a sandbox-manager restart during the auto-pause, or
-between the pause and the start of the capture (`begin_suspend`).
+between the pause and `begin_suspend`. Early refusals aren't counted either,
+even for an already `paused` sandbox: for example active cleanup, a guest update,
+a runtime upgrade that must leave the sandbox stopped, or an eligibility check.
 
 ## Auto-lifecycle delete completions
 

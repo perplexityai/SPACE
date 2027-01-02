@@ -95,7 +95,7 @@ pub enum SuspendLeftPausedReason {
     /// handoff, or recovery (startup, periodic or teardown retry) finding an
     /// interrupted suspend with no usable capture.
     RolledBack,
-    /// The suspend stopped after pausing, before it started the capture.
+    /// Capture admission (`begin_suspend`) failed or was refused.
     Other,
 }
 
