@@ -3068,6 +3068,7 @@ impl Drop for UnstartedLiveHandoffGuard {
 
 mod restore_admission;
 mod restore_policy;
+mod restore_upgrade_admission;
 
 #[cfg(test)]
 mod tests;
