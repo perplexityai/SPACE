@@ -3,6 +3,101 @@ use std::time::Duration;
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn commands_use_approved_tools_and_retire_background_children() {
+    let sb = Space::local().create(context()).build().await.unwrap();
+    let home = sb.workspace().await.unwrap();
+    let cwd = home.join("sub");
+    std::fs::create_dir(&cwd).unwrap();
+    let output = sb
+        .exec_with(
+            [
+                "bash",
+                "-c",
+                r#"echo "$HOME:$TMPDIR:$PWD"; sleep 30 </dev/null >/dev/null 2>&1 & echo $!"#,
+            ],
+            ExecOptions {
+                cwd: Some(cwd.clone()),
+                timeout: None,
+            },
+        )
+        .await
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert_eq!(output.exit, Exit::Code(0), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        format!("{0}:{0}:{1}", home.display(), cwd.display())
+    );
+    let pid = nix::unistd::Pid::from_raw(lines.next().unwrap().parse().unwrap());
+    assert_eq!(
+        nix::sys::signal::kill(pid, None),
+        Err(nix::errno::Errno::ESRCH)
+    );
+    assert!(
+        sb.exec_with(
+            ["bash"],
+            ExecOptions {
+                cwd: Some("/".into()),
+                timeout: None
+            }
+        )
+        .await
+        .is_err()
+    );
+    let timed = sb
+        .exec_with(
+            ["sleep", "30"],
+            ExecOptions {
+                cwd: None,
+                timeout: Some(Duration::from_millis(100)),
+            },
+        )
+        .await
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert_eq!(timed.exit, Exit::TimedOut);
+    sb.delete().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn only_the_session_gateway_accepts_connections() {
+    let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = listen();
+    let other = listen();
+    let port = gateway.local_addr().unwrap().port();
+    let mut ctx = context();
+    ctx.programs.push("/usr/bin/nc".into());
+    let sb = Space::local().create(ctx.clone()).build().await.unwrap();
+    let connect = async |port: u16| {
+        sb.exec(["nc", "-z", "-w", "1", "127.0.0.1", &port.to_string()])
+            .await
+            .unwrap()
+            .wait_with_output()
+            .await
+            .unwrap()
+    };
+    assert_ne!(connect(port).await.exit, Exit::Code(0));
+    ctx.revision += 1;
+    ctx.gateway = std::num::NonZeroU16::new(port);
+    sb.update_policy(ctx).await.unwrap();
+    let result = connect(port).await;
+    assert_eq!(result.exit, Exit::Code(0), "{result:?}");
+    assert_ne!(
+        connect(other.local_addr().unwrap().port()).await.exit,
+        Exit::Code(0)
+    );
+    sb.delete().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn directory_grants_apply_to_commands_and_file_operations() {
     let source = tempfile::tempdir().unwrap();
     let root = source.path().canonicalize().unwrap();
@@ -86,6 +181,7 @@ async fn expired_session_cannot_reopen_or_widen_authority() {
 
 fn context() -> Context {
     Context {
+        gateway: None,
         revision: 1,
         directories: vec![],
         protected: vec![],

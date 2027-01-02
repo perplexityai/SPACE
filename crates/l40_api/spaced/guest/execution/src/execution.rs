@@ -24,6 +24,9 @@ pub(crate) fn require_running(shutdown: &CancellationToken) -> Result<(), Status
 /// Other platforms default to Direct filesystem execution with the guest policy.
 #[derive(Clone, Debug)]
 pub struct ExecutionServiceConfig {
+    /// For confined commands that cannot leave their initial process group.
+    #[cfg(target_os = "macos")]
+    pub own_process_groups: bool,
     /// The only allowed account when confinement is configured.
     pub default_operation_user: GuestUserName,
     /// Image WORKDIR for commands without an explicit cwd; None uses the account home.
@@ -52,6 +55,8 @@ impl Default for ExecutionServiceConfig {
     fn default() -> Self {
         Self {
             default_working_dir: None,
+            #[cfg(target_os = "macos")]
+            own_process_groups: false,
             default_operation_user: GuestUserName::parse(DEFAULT_GUEST_USER)
                 .expect("default guest user constant is valid"),
             filesystem_execution: if cfg!(target_os = "linux") {
@@ -113,6 +118,8 @@ pub(super) struct ExecutionServiceInner {
     pub(super) process_payload_slots: Arc<Semaphore>,
     pub(super) start_admission: process::StartAdmissionBound,
     pub(super) default_operation_user: GuestUserName,
+    #[cfg(target_os = "macos")]
+    pub(super) group_failure: Option<tokio_util::sync::CancellationToken>,
     pub(super) default_working_dir: Option<std::path::PathBuf>,
     pub(super) identity_policy: IdentityPolicy,
     #[cfg(target_os = "linux")]
@@ -255,6 +262,10 @@ impl ExecutionService {
                 )),
                 start_admission: process::StartAdmissionBound::default(),
                 default_operation_user: config.default_operation_user,
+                #[cfg(target_os = "macos")]
+                group_failure: config
+                    .own_process_groups
+                    .then(tokio_util::sync::CancellationToken::new),
                 default_working_dir: config.default_working_dir,
                 identity_policy: config.identity_policy,
                 #[cfg(target_os = "linux")]
@@ -321,6 +332,15 @@ impl ExecutionService {
         };
         if tokio::time::timeout(timeout, settle).await.is_err() {
             self.cancel();
+            return Err(crate::IncompleteExecutionDrain);
+        }
+        #[cfg(target_os = "macos")]
+        if self
+            .inner
+            .group_failure
+            .as_ref()
+            .is_some_and(|failure| failure.is_cancelled())
+        {
             return Err(crate::IncompleteExecutionDrain);
         }
         Ok(())
