@@ -155,6 +155,8 @@ enum ProcessTimeout {
 /// A published process, owned by the start's tracked task until its exit is
 /// recorded. The registry's reaper ends its record's retention.
 struct ProcessSupervision {
+    #[cfg(target_os = "macos")]
+    group_failure: Option<CancellationToken>,
     child: OwnedChild,
     output_tasks: VecDeque<ProcessOutputTask>,
     timeout: Option<ProcessTimeout>,
@@ -169,6 +171,8 @@ struct ProcessSupervision {
 impl ProcessSupervision {
     async fn run(self) {
         let ProcessSupervision {
+            #[cfg(target_os = "macos")]
+            group_failure,
             mut child,
             mut output_tasks,
             timeout,
@@ -192,6 +196,10 @@ impl ProcessSupervision {
             }
             #[cfg(not(target_os = "linux"))]
             {
+                #[cfg(target_os = "macos")]
+                if group_failure.is_some() {
+                    return child.observe_exit().await.map(|()| None);
+                }
                 child.wait().await.map(Some)
             }
         };
@@ -218,6 +226,41 @@ impl ProcessSupervision {
             tracing::warn!(%error, pid, "dispatch tree withdrawal not confirmed");
         }
         let outcome = match waited {
+            #[cfg(target_os = "macos")]
+            result if group_failure.is_some() => {
+                let failure = group_failure.expect("checked above");
+                // WNOWAIT still pins the group ID. Never signal a recycled PID.
+                if matches!(result, Ok(Err(_))) {
+                    failure.cancel();
+                    shutdown.cancel();
+                } else if let Err(error) = record.signal_handle.terminate_group() {
+                    // Darwin may refuse a signal to an already dead leader.
+                    // The post-reap existence check below is authoritative.
+                    tracing::debug!(%error, pid, "checking group after failed signal");
+                }
+                let status = child.wait().await;
+                let gone = async {
+                    while nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid as i32), None)
+                        != Err(nix::errno::Errno::ESRCH)
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                };
+                if status.is_err()
+                    || tokio::time::timeout(std::time::Duration::from_secs(2), gone)
+                        .await
+                        .is_err()
+                {
+                    failure.cancel();
+                    shutdown.cancel();
+                }
+                if let Err(outcome) = result {
+                    record.journal.release_backpressure();
+                    outcome
+                } else {
+                    process_status_outcome(status.ok())
+                }
+            }
             Ok(Ok(None)) => {
                 let drained = tokio::select! {
                     drained = drain_process_output_tasks(
@@ -735,6 +778,8 @@ impl ProcessLaunch {
             ));
         }
         let supervision = ProcessSupervision {
+            #[cfg(target_os = "macos")]
+            group_failure: inner.group_failure.clone(),
             child,
             output_tasks,
             timeout,
@@ -1624,6 +1669,24 @@ pub(crate) struct OwnedChild {
 }
 
 impl OwnedChild {
+    #[cfg(target_os = "macos")]
+    async fn observe_exit(&mut self) -> io::Result<()> {
+        use rustix::process::{Pid, WaitIdOptions as Flags, waitid};
+        let pid = Pid::from_raw(self.id() as i32).ok_or_else(|| io::Error::other("invalid pid"))?;
+        loop {
+            match waitid(
+                rustix::process::WaitId::Pid(pid),
+                Flags::EXITED | Flags::NOWAIT | Flags::NOHANG,
+            ) {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => {
+                    self.exit_observer.sigchld.recv().await;
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
     fn new(child: std::process::Child, exit_observer: ProcessExitObserver) -> Self {
         Self {
             child,

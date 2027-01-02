@@ -47,6 +47,8 @@ impl Engine {
             shutdown.clone(),
             ExecutionServiceConfig {
                 default_operation_user: user,
+                #[cfg(target_os = "macos")]
+                own_process_groups: true,
                 ..Default::default()
             },
         )
@@ -106,6 +108,7 @@ impl Record {
 (deny default)
 (import "dyld-support.sb")
 (allow mach-bootstrap syscall* process-fork sysctl-read)
+(deny syscall-unix (syscall-number SYS_setsid) (syscall-number SYS_setpgid))
 (allow file-read* file-map-executable (subpath "/usr/lib") (subpath "/System/Library"))
 (allow file-read* file-write-data (literal "/dev/null"))
 (allow file-read* file-write* (subpath (param "WORK")))
@@ -128,19 +131,52 @@ impl Record {
             ));
         }
         self.profile_paths(&mut command, &mut profile);
+        if helper.is_none()
+            && let Some(port) = self.context.gateway
+        {
+            profile.push_str(&format!(
+                "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
+            ));
+        }
         command.extend(["-p".into(), profile]);
         command.extend(argv);
         Ok(command)
     }
 }
 
+#[derive(Default)]
+pub struct ExecOptions {
+    pub cwd: Option<PathBuf>,
+    pub timeout: Option<std::time::Duration>,
+}
+
 impl Sandbox {
     /// Spawn one command. Wait for the terminal result: a start only confirms wrapper spawn.
     pub async fn exec(&self, argv: impl IntoIterator<Item = impl Into<String>>) -> Result<Process> {
+        self.exec_with(argv, ExecOptions::default()).await
+    }
+
+    pub async fn exec_with(
+        &self,
+        argv: impl IntoIterator<Item = impl Into<String>>,
+        options: ExecOptions,
+    ) -> Result<Process> {
+        let mut argv: Vec<String> = argv.into_iter().map(Into::into).collect();
         let record = self.record.lock().await;
-        record
-            .spawn(argv.into_iter().map(Into::into).collect(), None, false)
-            .await
+        let tool = argv.first_mut().ok_or(Error::Denied)?;
+        if !tool.contains('/') {
+            let mut paths = record
+                .context
+                .programs
+                .iter()
+                .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some(tool.as_str()));
+            let path = paths.next().ok_or(Error::Denied)?;
+            if paths.next().is_some() {
+                return Err(Error::Denied);
+            }
+            *tool = path.to_str().ok_or(Error::Denied)?.into();
+        }
+        record.spawn(argv, None, false, options).await
     }
 
     pub async fn read_file(&self, path: &std::path::Path) -> Result<Vec<u8>> {
@@ -178,6 +214,7 @@ impl Sandbox {
                 vec![helper.into(), path.to_str().ok_or(Error::Denied)?.into()],
                 Some(helper),
                 data.is_some(),
+                ExecOptions::default(),
             )
             .await?;
         drop(record);
@@ -211,12 +248,43 @@ impl Sandbox {
 }
 
 impl Record {
-    async fn spawn(&self, argv: Vec<String>, helper: Option<&str>, stdin: bool) -> Result<Process> {
+    async fn spawn(
+        &self,
+        argv: Vec<String>,
+        helper: Option<&str>,
+        stdin: bool,
+        options: ExecOptions,
+    ) -> Result<Process> {
+        let cwd = options.cwd.as_ref().unwrap_or(&self.path);
+        if options.cwd.is_some()
+            && (self.paths()?.evaluate(Action::Read, cwd) != Decision::Allow
+                || tokio::fs::canonicalize(cwd).await? != *cwd
+                || !tokio::fs::metadata(cwd).await?.is_dir())
+        {
+            return Err(Error::Denied);
+        }
+        let home = self.path.to_str().ok_or(Error::Denied)?;
+        let path = std::env::join_paths(self.context.programs.iter().filter_map(|p| p.parent()))
+            .map_err(|_| Error::Denied)?
+            .into_string()
+            .map_err(|_| Error::Denied)?;
         let service = self.service()?;
         let id = ProcessId::new();
         let request = StartRequest {
             command: self.seatbelt(argv, helper)?,
-            cwd: Some(self.path.to_str().ok_or(Error::Denied)?.to_owned()),
+            cwd: Some(cwd.to_str().ok_or(Error::Denied)?.to_owned()),
+            env: [
+                ("HOME".into(), home.into()),
+                ("TMPDIR".into(), home.into()),
+                ("PATH".into(), path),
+            ]
+            .into_iter()
+            .collect(),
+            timeout: options
+                .timeout
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(|_| Error::Denied)?,
             stdin,
             process_id: Some(id.as_str().to_owned()),
             idempotency_key: Some(Uuid::now_v7().to_string()),

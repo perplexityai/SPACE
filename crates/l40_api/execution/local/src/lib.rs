@@ -4,7 +4,7 @@
 mod process;
 mod volume;
 use process::Engine;
-pub use process::{Exit, Output, Process};
+pub use process::{ExecOptions, Exit, Output, Process};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -29,6 +29,8 @@ pub struct Session {
 
 #[derive(Clone)]
 pub struct Context {
+    /// Dedicated, host-owned policy gateway. Keep the listener bound until stop.
+    pub gateway: Option<std::num::NonZeroU16>,
     /// The trusted resolver supplies the effective policy, not a caller overlay.
     pub revision: u64,
     pub directories: Vec<Directory>,
