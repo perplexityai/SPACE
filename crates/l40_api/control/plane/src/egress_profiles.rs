@@ -118,14 +118,20 @@ pub(crate) fn sources(
     })
 }
 
-/// [`EgressProfiles::compose_override`] with the ECW resolvers.
+/// [`EgressProfiles::project_override`] with the ECW resolvers.
 pub(crate) fn compose_override(
     profiles: &EgressProfiles,
     policy: Option<NetworkPolicyV1>,
     template: Option<&NetworkPolicyV1>,
+    exemptions: Option<&crate::tls_interception_exemptions::TlsInterceptionExemptions>,
 ) -> Result<Option<NetworkPolicyV1>, ControllerError> {
     profiles
-        .compose_override(policy, template, crate::e2b::with_ecw_dns_resolver_allows)
+        .project_override(
+            policy,
+            template,
+            exemptions,
+            crate::e2b::with_ecw_dns_resolver_allows,
+        )
         .map_err(|error| ControllerError::bad_request(error.to_string()))
 }
 

@@ -65,7 +65,7 @@ fn composition_adds_the_ecw_resolvers_and_keeps_error_responses() {
         ),
         (Some(NetworkPolicyV1::deny_all()), None),
     ] {
-        let composed = compose_override(&resolved, policy, template.as_ref())
+        let composed = compose_override(&resolved, policy, template.as_ref(), None)
             .unwrap()
             .unwrap();
         assert_eq!(allow(&composed), with_resolvers);
@@ -75,7 +75,7 @@ fn composition_adds_the_ecw_resolvers_and_keeps_error_responses() {
                 .is_allowed()
         }));
     }
-    let composed = compose_override(&resolved, None, Some(&NetworkPolicyV1::allow_all()))
+    let composed = compose_override(&resolved, None, Some(&NetworkPolicyV1::allow_all()), None)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -84,13 +84,13 @@ fn composition_adds_the_ecw_resolvers_and_keeps_error_responses() {
     );
     // No profiles: the request's policy passes through untouched.
     let none = EgressProfiles::default();
-    assert_eq!(compose_override(&none, None, None).unwrap(), None);
+    assert_eq!(compose_override(&none, None, None, None).unwrap(), None);
     assert_eq!(
-        compose_override(&none, Some(NetworkPolicyV1::deny_all()), None).unwrap(),
+        compose_override(&none, Some(NetworkPolicyV1::deny_all()), None, None).unwrap(),
         Some(NetworkPolicyV1::deny_all())
     );
 
-    let error = compose_override(&resolved, None, None).unwrap_err();
+    let error = compose_override(&resolved, None, None, None).unwrap_err();
     assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         error.to_string(),
@@ -135,7 +135,7 @@ fn composition_with_the_ecw_resolvers_is_idempotent(#[case] exemptions_enabled: 
         EgressProfiles::from_config(r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#)
             .unwrap();
     let recompose = |profiles: &EgressProfiles, policy: &NetworkPolicyV1| {
-        compose_override(profiles, Some(policy.clone()), None)
+        compose_override(profiles, Some(policy.clone()), None, None)
             .unwrap()
             .unwrap()
     };
