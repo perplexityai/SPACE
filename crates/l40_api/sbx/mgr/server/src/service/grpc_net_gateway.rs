@@ -30,12 +30,33 @@ use pplx_space_node_mgr_client::proto::StopProcessRequest;
 use pplx_space_sandbox_model::SandboxId;
 use tonic::{Request, Response, Status};
 
+use super::network_runtime::{ReservedDnsUpstreamConfigError, reserved_dns_upstreams};
 use super::tail_support::connect_node;
 use super::{ALLOW_SANDBOX_OPERATOR, SandboxManagerService};
 use crate::gateway_capabilities::{
     ForwardRulesGate, INSTALLED_GATEWAY, ReplaceOutcome, gate_forward_rules, replace_once,
 };
 use crate::proto::{CycleNetGatewayRequest, CycleNetGatewayResponse};
+use crate::watchdog::NetGatewayRelaunchError;
+
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+enum NetGatewayCycleError {
+    #[error(transparent)]
+    InvalidReservedDnsUpstreams(#[from] ReservedDnsUpstreamConfigError),
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl NetGatewayCycleError {
+    fn into_status(self) -> Status {
+        match self {
+            Self::InvalidReservedDnsUpstreams(error) => {
+                Status::failed_precondition(error.to_string())
+            }
+            Self::Internal(error) => Status::internal(error),
+        }
+    }
+}
 
 /// Bounded waits for the old gateway to exit: after SIGTERM, then after the
 /// SIGKILL escalation. The relaunch must observe the old process dead — the
@@ -129,7 +150,7 @@ impl SandboxManagerService {
             SandboxEventSource::SbxManager,
             base_details(),
         );
-        let fail = |error: String| {
+        let fail = |error: NetGatewayCycleError| {
             crate::metrics::sandbox::worker::net_gateway_cycle(
                 crate::metrics::sandbox::worker::NetGatewayCycleResult::Error,
             );
@@ -137,9 +158,9 @@ impl SandboxManagerService {
                 &id,
                 SandboxEventType::NetGatewayCycleFailed,
                 SandboxEventSource::SbxManager,
-                base_details().error(error.clone()),
+                base_details().error(error.to_string()),
             );
-            Status::internal(error)
+            error.into_status()
         };
 
         let (new_pid, inherited_sockets, kill_outcome) = self
@@ -297,6 +318,7 @@ impl SandboxManagerService {
                 Ok(new_pid)
             }
             Err(error) => {
+                let message = error.to_string();
                 crate::metrics::sandbox::worker::net_gateway_cycle(
                     crate::metrics::sandbox::worker::NetGatewayCycleResult::Error,
                 );
@@ -304,9 +326,9 @@ impl SandboxManagerService {
                     &sandbox.id,
                     SandboxEventType::NetGatewayCycleFailed,
                     SandboxEventSource::SbxManager,
-                    details().error(error.clone()),
+                    details().error(message.clone()),
                 );
-                Err(error)
+                Err(message)
             }
         }
     }
@@ -325,7 +347,29 @@ impl SandboxManagerService {
         uid: u32,
         old_pid: u32,
         hand_over_sockets: bool,
-    ) -> Result<(u32, u32, NetGatewayKillOutcome), String> {
+    ) -> Result<(u32, u32, NetGatewayKillOutcome), NetGatewayCycleError> {
+        self.replace_or_relaunch_netgtw_with_reserved_dns(
+            sandbox,
+            uid,
+            old_pid,
+            hand_over_sockets,
+            reserved_dns_upstreams().map(|_| ()),
+        )
+        .await
+    }
+
+    async fn replace_or_relaunch_netgtw_with_reserved_dns(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        uid: u32,
+        old_pid: u32,
+        hand_over_sockets: bool,
+        reserved_dns_valid: Result<(), ReservedDnsUpstreamConfigError>,
+    ) -> Result<(u32, u32, NetGatewayKillOutcome), NetGatewayCycleError> {
+        // Refuse the cycle before stopping or replacing the live gateway: a
+        // rejected reserved-DNS list makes every relaunch fail, so stopping
+        // first would leave the sandbox without a gateway.
+        reserved_dns_valid?;
         let id = &sandbox.id;
         if hand_over_sockets {
             match self.watchdog.replace_netgtw(id, uid, old_pid).await {
@@ -341,6 +385,9 @@ impl SandboxManagerService {
                     old_pid,
                     "node cannot hand net-gateway sockets over; stopping and relaunching it"
                 ),
+                Err(NetGatewayRelaunchError::ReservedDnsUpstreams(error)) => {
+                    return Err(NetGatewayCycleError::InvalidReservedDnsUpstreams(error));
+                }
                 Err(error) => tracing::warn!(
                     sandbox_id = %id,
                     old_pid,
@@ -360,7 +407,7 @@ impl SandboxManagerService {
         sandbox: &crate::db::SandboxRow,
         uid: u32,
         old_pid: u32,
-    ) -> Result<(u32, NetGatewayKillOutcome), String> {
+    ) -> Result<(u32, NetGatewayKillOutcome), NetGatewayCycleError> {
         let id = sandbox.id.clone();
         // Kill the old gateway through node-manager: SIGTERM with a bounded
         // wait, then SIGKILL. The explicit pid matters — node-manager's
@@ -370,9 +417,9 @@ impl SandboxManagerService {
         // check and the signal. That is not a failure: skip further signaling
         // and fall through to the relaunch, which either forks a fresh
         // gateway or recovers the watchdog's already-live replacement.
-        let mut node_client = connect_node(&self.node_manager)
-            .await
-            .map_err(|error| format!("cannot connect to node-manager: {error}"))?;
+        let mut node_client = connect_node(&self.node_manager).await.map_err(|error| {
+            NetGatewayCycleError::Internal(format!("cannot connect to node-manager: {error}"))
+        })?;
         let term_signalled = node_client
             .stop_process(StopProcessRequest {
                 execution_fence: sandbox.node_execution_fence(),
@@ -381,7 +428,11 @@ impl SandboxManagerService {
                 pid: Some(old_pid),
             })
             .await
-            .map_err(|error| format!("stop net-gateway (SIGTERM) failed: {error}"))?
+            .map_err(|error| {
+                NetGatewayCycleError::Internal(format!(
+                    "stop net-gateway (SIGTERM) failed: {error}"
+                ))
+            })?
             .get_ref()
             .success;
         let mut kill_outcome = if term_signalled {
@@ -398,7 +449,11 @@ impl SandboxManagerService {
                     pid: Some(old_pid),
                 })
                 .await
-                .map_err(|error| format!("stop net-gateway (SIGKILL) failed: {error}"))?
+                .map_err(|error| {
+                    NetGatewayCycleError::Internal(format!(
+                        "stop net-gateway (SIGKILL) failed: {error}"
+                    ))
+                })?
                 .get_ref()
                 .success;
             kill_outcome = if kill_signalled {
@@ -411,7 +466,9 @@ impl SandboxManagerService {
             // wrong on the node. An unsignalled (already-gone) pid with a
             // live symlink means the watchdog already relaunched — converge.
             if kill_signalled && !wait_for_netgtw_death(&id, NETGTW_CYCLE_KILL_GRACE).await {
-                return Err("net-gateway did not exit after SIGKILL".to_string());
+                return Err(NetGatewayCycleError::Internal(
+                    "net-gateway did not exit after SIGKILL".to_string(),
+                ));
             }
         }
 
@@ -421,11 +478,18 @@ impl SandboxManagerService {
         // dead-sidecar sweep races us and restarts the gateway first, the
         // runtime-supervisor recovers the already-live pid instead of forking
         // a duplicate, so this converges to one gateway either way.
-        let new_pid = self
-            .watchdog
-            .relaunch_netgtw(&id, uid)
-            .await
-            .map_err(|error| format!("relaunch net-gateway failed: {error}"))?;
+        let new_pid =
+            self.watchdog
+                .relaunch_netgtw(&id, uid)
+                .await
+                .map_err(|error| match error {
+                    NetGatewayRelaunchError::ReservedDnsUpstreams(error) => {
+                        NetGatewayCycleError::InvalidReservedDnsUpstreams(error)
+                    }
+                    other => NetGatewayCycleError::Internal(format!(
+                        "relaunch net-gateway failed: {other}"
+                    )),
+                })?;
 
         Ok((new_pid, kill_outcome))
     }

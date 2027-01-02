@@ -9,7 +9,8 @@ the services that transfer objects, exchange their credentials by default).
 The volume-manager budget check covers numeric formatting: zero stays zero
 and YAML numbers must not become exponent notation. Node-manager's
 network-slot count is unset by default, so the binary's default is the only
-one, and renders exactly as set.
+one, and renders exactly as set. Guest egress exceptions out of range fail the
+render rather than node-manager's start.
 """
 
 import subprocess
@@ -17,6 +18,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+import yaml
 from kind_chart_render import KIND_DIR, render
 
 NODE_RELEASES = [
@@ -148,3 +150,57 @@ def test_node_manager_renders_a_set_network_slot_count_exactly(value):
         values = Path(directory) / "values.yaml"
         values.write_text(f"networkPoolMaxSlots: {value}\n")
         assert _node_manager_max_slots("-f", str(values)) == value
+
+
+def _render_guest_egress(allow: list[str], deny: list[str]) -> list[dict]:
+    with tempfile.TemporaryDirectory() as directory:
+        values = Path(directory) / "values.yaml"
+        values.write_text(
+            yaml.safe_dump({"guestEgress": {"allowDestinations": allow, "denyCidrs": deny}})
+        )
+        return render(NODE_MANAGER_CHART, "space", "-f", str(values))
+
+
+@pytest.mark.parametrize(
+    ("allow", "deny"),
+    [
+        (["256.0.0.1:443"], []),
+        (["01.0.0.1:443"], []),
+        (["10.0.0.1:0"], []),
+        (["10.0.0.1:65536"], []),
+        (["10.0.0.1:443", "10.0.0.1:443"], []),
+        (["10.0.0.1:0443", "10.0.0.1:443"], []),
+        ([], ["300.0.0.0/8"]),
+        ([], ["10.0.0.0/0"]),
+        ([], ["10.0.0.0/33"]),
+        ([], ["10.0.0.1/24"]),
+        ([], ["100.65.0.0/10"]),
+        ([], ["128.0.0.1/1"]),
+        ([], ["10.0.0.0/24", "10.0.0.0/24"]),
+        ([], ["10.0.0.0/08", "10.0.0.0/8"]),
+    ],
+)
+def test_node_manager_guest_egress_out_of_range_fails_the_render(allow, deny):
+    # Node-manager rejects these at start, after the rollout has begun.
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        _render_guest_egress(allow, deny)
+    assert "guestEgress." in failure.value.stderr
+
+
+def test_node_manager_guest_egress_range_edges_render():
+    env = _rendered_env_values(
+        _render_guest_egress(
+            ["10.0.0.5:65535", "10.0.0.6:1"],
+            ["10.0.0.0/32", "100.64.0.0/10", "128.0.0.0/1"],
+        )
+    )
+    assert env["SPACE_NODEMGR_GUEST_EGRESS_ALLOW_DESTINATIONS"] == "10.0.0.5:65535,10.0.0.6:1"
+    assert env["SPACE_NODEMGR_GUEST_EGRESS_DENY_CIDRS"] == "10.0.0.0/32,100.64.0.0/10,128.0.0.0/1"
+
+
+def _rendered_env_values(manifests: list[dict]) -> dict[str, str]:
+    values = {}
+    for document in manifests:
+        for container in document.get("spec", {}).get("template", {}).get("spec", {}).get("containers", []):
+            values.update({entry["name"]: entry.get("value") for entry in container.get("env", [])})
+    return values

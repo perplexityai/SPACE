@@ -19,7 +19,9 @@ pub(crate) use known_egress::{
     NetGatewayLaunchConfig, log_known_egress_configuration, net_gateway_launch_config,
 };
 mod reserved_dns_upstream;
-pub(crate) use reserved_dns_upstream::log_reserved_dns_upstream_configuration;
+pub(crate) use reserved_dns_upstream::{
+    ReservedDnsUpstreamConfigError, log_reserved_dns_upstream_configuration, reserved_dns_upstreams,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum NetworkPolicyRefreshError {

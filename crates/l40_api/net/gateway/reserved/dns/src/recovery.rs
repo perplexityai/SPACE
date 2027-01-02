@@ -90,7 +90,7 @@ impl RecoveringResolver {
     ) -> Result<Lookup, NetError> {
         let lookup = resolver.lookup(question.name.clone(), question.query_type);
         if self.plain_dns {
-            with_server_deadlines(deadlines.clone(), lookup).await
+            with_server_deadlines(deadlines.clone(), question.clone(), lookup).await
         } else {
             lookup.await
         }
@@ -162,5 +162,20 @@ impl RecoveringResolver {
             "reserved DNS resolver retry completed"
         );
         result
+    }
+
+    #[cfg(test)]
+    pub(super) fn plain_dns_waiter_count(&self, query: &Query) -> usize {
+        self.state.lock().deadlines.waiter_count(query)
+    }
+
+    #[cfg(test)]
+    pub(super) fn plain_dns_active_stages(&self, query: &Query) -> usize {
+        self.state.lock().deadlines.active_stages(query)
+    }
+
+    #[cfg(test)]
+    pub(super) fn was_replaced(&self) -> bool {
+        self.state.lock().last_reset.is_some()
     }
 }

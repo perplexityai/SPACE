@@ -133,6 +133,100 @@ async fn a_handover_that_is_not_taken_stops_and_relaunches_the_gateway() {
     }
 }
 
+#[tokio::test]
+async fn an_invalid_reserved_dns_list_refuses_to_cycle_without_stopping_the_live_gateway() {
+    for hand_over_sockets in [true, false] {
+        let launches = Arc::new(Mutex::new(Vec::new()));
+        let stops = Arc::new(Mutex::new(Vec::new()));
+        let node_manager = FakeNodeManager::default()
+            .unary("Launch", {
+                let launches = Arc::clone(&launches);
+                move |request: LaunchRequest| {
+                    launches.lock().unwrap().push(request.replace_gateway_pid);
+                    Ok(LaunchResponse {
+                        pid: NEW_PID,
+                        inherited_gateway_sockets: 0,
+                    })
+                }
+            })
+            .unary("StopProcess", {
+                let stops = Arc::clone(&stops);
+                move |request: StopProcessRequest| {
+                    stops.lock().unwrap().push((request.pid, request.signal));
+                    Ok(StopProcessResponse { success: true })
+                }
+            })
+            .serve();
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox_with_runtime(&conn, &id, SandboxState::Started);
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                node_manager: node_manager.connector(),
+                ..SandboxManagerServiceOptions::for_test()
+            },
+        );
+        let sandbox = service.lookup_sandbox(&id).unwrap();
+        let uid = sandbox.uid.unwrap();
+        service
+            .watchdog
+            .add_sandbox(crate::watchdog::SidecarInfo {
+                template: sandbox.template.clone(),
+                guest_image: Default::default(),
+                node_execution_id: sandbox.node_execution_id,
+                sandbox_id: id.clone(),
+                created_at: None,
+                uid: Some(uid),
+                runtime_pid: None,
+                spaced_host_pid: sandbox.spaced_host_pid,
+                netgtw_pid: Some(OLD_PID),
+                vsock_uds_path: None,
+                process_env: BTreeMap::new(),
+                network_tx_bytes: 0,
+                network_rx_bytes: 0,
+            })
+            .await;
+
+        let error = service
+            .replace_or_relaunch_netgtw_with_reserved_dns(
+                &sandbox,
+                uid,
+                OLD_PID,
+                hand_over_sockets,
+                Err(ReservedDnsUpstreamConfigError::NotUnicode),
+            )
+            .await
+            .expect_err("invalid reserved DNS list must refuse the cycle");
+
+        assert_eq!(
+            error,
+            NetGatewayCycleError::InvalidReservedDnsUpstreams(
+                ReservedDnsUpstreamConfigError::NotUnicode
+            ),
+            "hand_over_sockets={hand_over_sockets}"
+        );
+        assert_eq!(
+            error.into_status().code(),
+            tonic::Code::FailedPrecondition,
+            "hand_over_sockets={hand_over_sockets}"
+        );
+        assert!(
+            stops.lock().unwrap().is_empty(),
+            "must not stop the live gateway (hand_over_sockets={hand_over_sockets})"
+        );
+        assert!(
+            launches.lock().unwrap().is_empty(),
+            "must not launch a replacement (hand_over_sockets={hand_over_sockets})"
+        );
+        assert_eq!(
+            service.lookup_sandbox(&id).unwrap().netgtw_pid,
+            Some(OLD_PID),
+            "live gateway pid must stay unchanged (hand_over_sockets={hand_over_sockets})"
+        );
+    }
+}
+
 fn policy_ref(hash_digit: char) -> pplx_space_net_common::EffectiveNetworkPolicyRef {
     pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
         pplx_space_net_common::EffectiveNetworkPolicyRefScope::Sandbox,

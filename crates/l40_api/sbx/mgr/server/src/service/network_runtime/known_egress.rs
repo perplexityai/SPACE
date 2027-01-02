@@ -270,19 +270,23 @@ pub(crate) struct NetGatewayLaunchConfig {
     pub(super) reserved_dns_upstreams: Option<ReservedDnsUpstreams>,
 }
 
+/// Fails when the reserved DNS upstream list is set but invalid: the launch
+/// fails rather than start a gateway without the resolvers it was given.
 pub(crate) fn net_gateway_launch_config(
     feature_flags: &pplx_space_feature_flags::FeatureFlagClient,
     sandbox_id: &str,
-) -> NetGatewayLaunchConfig {
-    NetGatewayLaunchConfig {
-        reserved_dns_upstreams: super::reserved_dns_upstream::reserved_dns_upstreams().cloned(),
-        ..net_gateway_launch_config_with(feature_flags, sandbox_id, KnownEgressConfig::current())
-    }
+) -> Result<NetGatewayLaunchConfig, super::reserved_dns_upstream::ReservedDnsUpstreamConfigError> {
+    net_gateway_launch_config_with(
+        feature_flags,
+        sandbox_id,
+        KnownEgressConfig::current(),
+        super::reserved_dns_upstream::reserved_dns_upstreams(),
+    )
 }
 
-/// [`net_gateway_launch_config`] against a supplied deploy-time configuration.
+/// [`net_gateway_launch_config`] against supplied deploy-time configurations.
 ///
-/// The public entry point differs only in reading that configuration from the
+/// The public entry point differs only in reading those configurations from the
 /// process environment, which a test cannot vary. Every launch path composes
 /// the launch config exactly this way, so a test here covers what create,
 /// start, and watchdog relaunch each hand to the gateway.
@@ -290,11 +294,15 @@ fn net_gateway_launch_config_with(
     feature_flags: &pplx_space_feature_flags::FeatureFlagClient,
     sandbox_id: &str,
     known_egress: &KnownEgressConfig,
-) -> NetGatewayLaunchConfig {
-    NetGatewayLaunchConfig {
+    reserved_dns: Result<
+        Option<&ReservedDnsUpstreams>,
+        super::reserved_dns_upstream::ReservedDnsUpstreamConfigError,
+    >,
+) -> Result<NetGatewayLaunchConfig, super::reserved_dns_upstream::ReservedDnsUpstreamConfigError> {
+    Ok(NetGatewayLaunchConfig {
         known_egress_domains: known_egress_domains(feature_flags, sandbox_id, known_egress),
-        reserved_dns_upstreams: None,
-    }
+        reserved_dns_upstreams: reserved_dns?.cloned(),
+    })
 }
 
 #[cfg(test)]

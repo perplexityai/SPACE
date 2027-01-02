@@ -65,17 +65,20 @@ knownEgress:
 # "10.0.0.2". The gateway asks them over plain DNS on port 53 (UDP, then TCP
 # for a truncated answer), in the given order. Each server gets an equal part
 # of the 4 s attempt across all stages (UDP, TCP connect, and TCP answer
-# together), and the first answer, NXDOMAIN included, is final, so list only
-# servers that know the same zones. Each sandbox sends at most 128 queries each
-# second, UDP and TCP together; a query over that rate gets SERVFAIL. Guests
+# together). An answer, NXDOMAIN and REFUSED included, is final, so list only
+# servers that know the same zones; a SERVFAIL goes to the next server, so all
+# listed servers must also share the same validation and filtering policy (such
+# as DNSSEC validation). Each
+# sandbox sends at most 128 queries each second, UDP and TCP together; a query
+# over that rate gets SERVFAIL. Guests
 # can not send to these servers on port 53 directly, whatever their policy;
 # other ports and servers follow the policy. Guests can then
 # resolve every name the resolver answers, private zones included, that policy
 # admits. Use it when the sandbox uplink reaches a private resolver but not
 # the public resolvers. sandbox-manager
-# rejects the whole list, and keeps the default, if one address is not a
-# usable unicast IPv4 address or is in a range the platform always denies to
-# sandboxes (link-local included).
+# rejects the whole list, and fails every gateway launch until it restarts
+# with a valid one, if one address is not a usable unicast IPv4 address or is
+# in a range the platform always denies to sandboxes (link-local included).
 #
 # The sandbox NetworkPolicy (space-sandbox-network-policy, `internetExcept`)
 # refuses private ranges by default, so a private resolver also needs an

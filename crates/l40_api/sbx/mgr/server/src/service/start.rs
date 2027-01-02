@@ -2603,7 +2603,9 @@ impl SandboxManagerService {
         let netgtw_route_identity = route_identity.clone();
         let netgtw_db = self.db.clone();
         let netgtw_launch_config =
-            net_gateway_launch_config(&self.feature_flags, &netgtw_sandbox_id);
+            net_gateway_launch_config(&self.feature_flags, &netgtw_sandbox_id).map_err(
+                |error| activation_cleanup.failure(Status::failed_precondition(error.to_string())),
+            )?;
         let netgtw_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
             async move {
                 launch_after_network_contract(wait_for_network_contract, async {

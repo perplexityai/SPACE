@@ -240,7 +240,9 @@ fn launched_domains(
     feature_flags: &FeatureFlagClient,
     known_egress: &KnownEgressConfig,
 ) -> Vec<String> {
-    let launch_config = net_gateway_launch_config_with(feature_flags, "sbx-1", known_egress);
+    let launch_config =
+        net_gateway_launch_config_with(feature_flags, "sbx-1", known_egress, Ok(None))
+            .expect("unset reserved DNS upstreams must not fail launch config");
     let args = netgtw_launch_args("sbx-1", false, None, &launch_config);
     flag_values(&args, "--known-egress-domain")
         .into_iter()
@@ -413,4 +415,32 @@ fn a_rejected_local_list_is_not_mistaken_for_an_unset_one() {
     let accepted = KnownEgressConfig::from_values(Some("example.test"));
     assert!(!accepted.local_list_rejected);
     assert_eq!(accepted.domains.len(), 1);
+}
+
+#[test]
+fn net_gateway_launch_config_fails_closed_on_invalid_reserved_dns_upstreams() {
+    let feature_flags = FeatureFlagClient::disabled();
+    let known_egress = KnownEgressConfig::from_values(None);
+
+    let err = net_gateway_launch_config_with(
+        &feature_flags,
+        "sbx-1",
+        &known_egress,
+        Err(super::super::ReservedDnsUpstreamConfigError::NotUnicode),
+    )
+    .expect_err("invalid reserved DNS upstreams must fail gateway launch config");
+    assert_eq!(
+        err,
+        super::super::ReservedDnsUpstreamConfigError::NotUnicode
+    );
+
+    let valid: pplx_space_net_common::ReservedDnsUpstreams = "10.0.0.2,10.0.0.3".parse().unwrap();
+    let config =
+        net_gateway_launch_config_with(&feature_flags, "sbx-1", &known_egress, Ok(Some(&valid)))
+            .expect("valid reserved DNS upstreams must succeed");
+    let args = netgtw_launch_args("sbx-1", false, None, &config);
+    assert_eq!(
+        flag_values(&args, "--reserved-dns-upstream"),
+        ["10.0.0.2", "10.0.0.3"]
+    );
 }
