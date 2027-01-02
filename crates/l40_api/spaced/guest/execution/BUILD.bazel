@@ -38,6 +38,7 @@ space_rust_library(
         "src/placement.rs",
         "src/process.rs",
         "src/process/spawn_stage.rs",
+        "src/seatbelt.rs",
         "src/worker_executable.rs",
     ],
     aliases = {
@@ -175,6 +176,7 @@ space_rust_test(
         "src/process.rs",
         "src/process/spawn_stage.rs",
         "src/process/tests.rs",
+        "src/seatbelt.rs",
         "src/worker_executable.rs",
         "src/worker_executable/tests.rs",
     ],

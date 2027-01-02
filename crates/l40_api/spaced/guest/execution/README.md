@@ -33,6 +33,29 @@ restricting a child alone does not restrict its parent. Linux restricted
 mode requires identity workers. Close admission with `close` and await
 `drain` when retiring the instance, not on a client disconnect.
 
+## Offline macOS commands
+
+For a single approved workspace, construct `SeatbeltPolicy::new` on a blocking
+thread with the project, read-only directories and exact executable paths.
+Pass it to `ExecutionService::with_mac_launcher` with the current account.
+Use the canonical project directory as cwd, a canonical absolute program,
+and `clean_env: true`. The service supplies login defaults. It rejects extra
+environment entries, alternate accounts, background mode, PTYs and attached
+commands. Omitting the launcher selects ordinary **unconfined** execution.
+
+The profile grants project writes, input reads, system runtime access and
+execution of the named programs. It grants no network access. A shell can
+interpret arbitrary code within those rights. The caller must authorize the
+command, keep granted paths stable and exclude sensitive or overlapping
+resources before constructing the policy. Use a new instance when grants
+change. Existing children retain their old profile.
+
+The start event means the system wrapper spawned, not that the requested
+program ran. Consume stderr and the terminal event even after a successful
+start. Never retry a wrapper failure directly. Do not expose the direct
+filesystem service as a confined file API. This mode neither owns detached
+descendants after shutdown nor mediates network destinations.
+
 ## Rust API compatibility
 
 This embedding API is experimental and has no Rust source-compatibility promise
