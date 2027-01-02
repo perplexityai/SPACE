@@ -33,6 +33,97 @@ pub fn lifecycle_status_count(
     );
 }
 
+fn runtime_tag_values(
+    runtime: Option<pplx_space_execution_spec::RuntimeKind>,
+    runtime_version: Option<&pplx_space_execution_spec::RuntimeVersion>,
+) -> (&str, &str) {
+    (
+        runtime.map_or("unknown", |runtime| runtime.as_str()),
+        runtime_version.map_or("unknown", |version| version.as_str()),
+    )
+}
+
+/// Paused rows whose time in `paused` falls in `age_bucket`, with the same
+/// tags as [`lifecycle_status_count`].
+pub fn lifecycle_paused_age_count(
+    value: u64,
+    age_bucket: &'static str,
+    runtime: Option<pplx_space_execution_spec::RuntimeKind>,
+    runtime_version: Option<&pplx_space_execution_spec::RuntimeVersion>,
+) {
+    let (runtime, runtime_version) = runtime_tag_values(runtime, runtime_version);
+    gauge(
+        "sandbox.worker.lifecycle.paused_age_count",
+        value as f64,
+        &[
+            tag("state", "paused"),
+            tag("cleanup_state", "none"),
+            tag("runtime", runtime),
+            tag("runtime_version", runtime_version),
+            tag("age_bucket", age_bucket),
+        ],
+    );
+}
+
+/// Seconds the longest-paused row has been `paused`; 0 once none is.
+pub fn lifecycle_paused_oldest_age_seconds(
+    value: u64,
+    runtime: Option<pplx_space_execution_spec::RuntimeKind>,
+    runtime_version: Option<&pplx_space_execution_spec::RuntimeVersion>,
+) {
+    let (runtime, runtime_version) = runtime_tag_values(runtime, runtime_version);
+    gauge(
+        "sandbox.worker.lifecycle.paused_oldest_age_seconds",
+        value as f64,
+        &[
+            tag("state", "paused"),
+            tag("cleanup_state", "none"),
+            tag("runtime", runtime),
+            tag("runtime_version", runtime_version),
+        ],
+    );
+}
+
+/// Why a suspend that did not complete left its VM `paused`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SuspendLeftPausedReason {
+    /// The published capture's backup handoff ran out of time.
+    BackupHandoffTimeout,
+    /// Capturing or publishing the snapshot failed, or the capture was refused.
+    SnapshotFailed,
+    /// The suspend was undone for another reason: a refused or failed backup
+    /// handoff, or recovery (startup, periodic or teardown retry) finding an
+    /// interrupted suspend with no usable capture.
+    RolledBack,
+    /// Capture admission (`begin_suspend`) failed or was refused.
+    Other,
+}
+
+impl SuspendLeftPausedReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BackupHandoffTimeout => "backup_handoff_timeout",
+            Self::SnapshotFailed => "snapshot_failed",
+            Self::RolledBack => "rolled_back",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for SuspendLeftPausedReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub fn suspend_left_paused(reason: SuspendLeftPausedReason) {
+    counter(
+        "sandbox.worker.lifecycle.suspend_left_paused",
+        1,
+        &[tag("reason", reason)],
+    );
+}
+
 /// Disposition of an inventory-reconcile orphan row materialization — which
 /// arm fired when the reconcile found sandbox evidence (disk or runtime)
 /// with no sbx-manager metadata row. Shared by the

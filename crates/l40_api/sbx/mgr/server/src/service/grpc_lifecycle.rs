@@ -393,6 +393,17 @@ impl ArtifactBackupSubmissionError {
             Self::Other(_) | Self::TimedOut | Self::RetainedUpload(_) => false,
         }
     }
+
+    fn left_paused_reason(&self) -> crate::metrics::sandbox::worker::SuspendLeftPausedReason {
+        use crate::metrics::sandbox::worker::SuspendLeftPausedReason;
+        match self {
+            Self::TimedOut => SuspendLeftPausedReason::BackupHandoffTimeout,
+            Self::Other(_)
+            | Self::TerminalHandoff(_)
+            | Self::Begin { .. }
+            | Self::RetainedUpload(_) => SuspendLeftPausedReason::RolledBack,
+        }
+    }
 }
 
 impl From<String> for ArtifactBackupSubmissionError {

@@ -11002,3 +11002,34 @@ fn cleanup_and_eviction_keep_the_capture_attempt_until_physical_work_settles() {
 }
 
 mod published_suspend;
+
+#[test]
+fn paused_sandboxes_reads_only_paused_rows_and_their_entry_stamp() {
+    let conn = test_conn();
+    for (id, uuid8, state) in [
+        ("stamped", "abc00201", SandboxState::Paused),
+        ("unstamped", "abc00202", SandboxState::Paused),
+        ("running", "abc00203", SandboxState::Started),
+    ] {
+        insert_test_sandbox(&conn, TestSandboxInsert::new(id, uuid8, state));
+    }
+    conn.execute(
+        sql!("UPDATE sandboxes SET state_changed_at = ?1 WHERE id = 'stamped'"),
+        params!["1700000000"],
+    )
+    .unwrap();
+    conn.execute(
+        sql!("UPDATE sandboxes SET state_changed_at = ?1 WHERE id = 'unstamped'"),
+        params!["0"],
+    )
+    .unwrap();
+
+    let mut entered = crate::db::scan::paused_sandboxes(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.entered_at)
+        .collect::<Vec<_>>();
+    entered.sort_unstable();
+
+    assert_eq!(entered, [None, Some(1_700_000_000)]);
+}

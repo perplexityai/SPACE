@@ -1,6 +1,8 @@
 //! `sandboxes` row inserts, reads, listings, and non-lifecycle column writes.
 
 use super::*;
+use crate::db::timestamps::EpochSeconds;
+use rusqlite::types::Value;
 
 /// Minimal lifecycle evidence that remains readable when optional metadata or
 /// a newer lifecycle label cannot be decoded by this binary.
@@ -51,6 +53,15 @@ pub struct SandboxStatusCount {
     pub runtime: Option<RuntimeKind>,
     pub runtime_version: Option<RuntimeVersion>,
     pub count: u64,
+}
+
+/// One paused row, without any sandbox identifier. `entered_at` is `None` when
+/// the stored stamp is unusable.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PausedSandbox {
+    pub runtime: Option<RuntimeKind>,
+    pub runtime_version: Option<RuntimeVersion>,
+    pub entered_at: Option<u64>,
 }
 
 pub struct RuntimeFields<'a> {
@@ -152,31 +163,80 @@ pub enum InsertRecoveredSuspendedSandboxError {
     ArtifactPinInvariant { changed: usize },
 }
 
+/// Use the row reader's full serde decoder, not a second description of its
+/// wire format in SQL. Only the validated runtime leaves the function; complete
+/// metadata is decoded one row at a time and then discarded.
+fn register_sandbox_execution_runtime(conn: &Connection) -> Result<()> {
+    conn.raw().create_scalar_function(
+        "sandbox_execution_runtime",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let json: Option<String> = context.get(0)?;
+            json.as_deref()
+                .and_then(|value| serde_json::from_str::<ExecutionMetadata>(value).ok())
+                .map(|metadata| {
+                    serde_json::to_string(metadata.runtime())
+                        .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+                })
+                .transpose()
+        },
+    )?;
+    Ok(())
+}
+
+/// The runtime a row's metrics are tagged with: the recorded execution
+/// identity, else the `runtime` column's kind with no version.
+fn runtime_identity_parts(
+    runtime_label: &str,
+    execution_runtime: Option<&str>,
+) -> (Option<RuntimeKind>, Option<RuntimeVersion>) {
+    let identity =
+        execution_runtime.and_then(|value| serde_json::from_str::<RuntimeIdentity>(value).ok());
+    let runtime = identity
+        .as_ref()
+        .map(|identity| identity.kind)
+        .or_else(|| runtime_label.parse().ok());
+    (runtime, identity.map(|identity| identity.version))
+}
+
+/// Every row whose stored lifecycle is `paused`, with the time it entered it.
+/// `state_changed_at` only moves with the status, and no cleanup can own a
+/// paused row, so the stamp is the lifecycle entry.
+pub(in crate::db) fn paused_sandbox_rows(conn: &Connection) -> Result<Vec<PausedSandbox>> {
+    register_sandbox_execution_runtime(conn)?;
+    let mut statement = conn.prepare(sql!(
+        "SELECT runtime, sandbox_execution_runtime(execution_metadata_json), state_changed_at
+         FROM sandboxes
+         WHERE unowned_state = 'paused'"
+    ))?;
+    statement
+        .query_map([], |row| {
+            let execution_runtime: Option<String> = row.get(1)?;
+            let (runtime, runtime_version) =
+                runtime_identity_parts(&row.get::<_, String>(0)?, execution_runtime.as_deref());
+            let entered_at = EpochSeconds::decode(&row.get::<_, Value>(2)?)
+                .ok()
+                .map(EpochSeconds::unsigned)
+                .filter(|seconds| *seconds > 0);
+            Ok(PausedSandbox {
+                runtime,
+                runtime_version,
+                entered_at,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Error::from)
+}
+
 db_private_outside_tests! {
     /// Count every durable sandbox-manager row by its stored lifecycle,
     /// cleanup state and runtime, retaining only those buckets rather than
     /// collecting each sandbox's complete execution metadata. A label this
     /// binary does not know fails the count rather than being dropped from it.
     fn sandbox_status_counts(conn: &Connection) -> Result<Vec<SandboxStatusCount>> {
-        // Use the row reader's full serde decoder, not a second description of
-        // its wire format in SQL. Only the validated runtime enters GROUP BY;
-        // complete metadata is decoded one row at a time and then discarded.
-        conn.raw().create_scalar_function(
-            "sandbox_execution_runtime",
-            1,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8
-                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-            |context| {
-                let json: Option<String> = context.get(0)?;
-                json.as_deref()
-                    .and_then(|value| serde_json::from_str::<ExecutionMetadata>(value).ok())
-                    .map(|metadata| {
-                        serde_json::to_string(metadata.runtime())
-                            .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
-                    })
-                    .transpose()
-            },
-        )?;
+        register_sandbox_execution_runtime(conn)?;
         let mut statement = conn.prepare(sql!(
             "SELECT state, cleanup_state, runtime,
                     sandbox_execution_runtime(execution_metadata_json) AS execution_runtime,
@@ -207,14 +267,8 @@ db_private_outside_tests! {
                 .transpose()?;
             let runtime_label: String = row.get(2)?;
             let execution_runtime: Option<String> = row.get(3)?;
-            let identity = execution_runtime
-                .as_deref()
-                .and_then(|value| serde_json::from_str::<RuntimeIdentity>(value).ok());
-            let runtime = identity
-                .as_ref()
-                .map(|identity| identity.kind)
-                .or_else(|| runtime_label.parse().ok());
-            let runtime_version = identity.map(|identity| identity.version);
+            let (runtime, runtime_version) =
+                runtime_identity_parts(&runtime_label, execution_runtime.as_deref());
             let count = row.get::<_, SqliteU64>(4)?.0;
             Ok(((state, cleanup_state, runtime, runtime_version), count))
         })?;

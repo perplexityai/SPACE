@@ -1649,6 +1649,53 @@ Metric backends with explicit tag-retention allowlists must retain
 `cleanup_state`, `runtime` and `runtime_version` alongside `state` to support
 the cleanup and version breakdowns.
 
+### Paused age
+
+From the same 60-second sample, sandbox-manager emits two gauges over its
+`paused` rows, to show how long VMs stay resident without running:
+
+| Metric | Value | Tags |
+|---|---|---|
+| `sandbox.worker.lifecycle.paused_age_count` | Paused rows in one age bucket | `state`, `cleanup_state`, `runtime`, `runtime_version`, `age_bucket` |
+| `sandbox.worker.lifecycle.paused_oldest_age_seconds` | Age of the longest-paused row | `state`, `cleanup_state`, `runtime`, `runtime_version` |
+
+`state` is always `paused` and `cleanup_state` always `none`. `age_bucket` is
+`lt_1h`, `1_6h`, `6_12h`, `12_24h`, `24_48h`, `48_72h`, `gte_72h` or `unknown`
+(no usable timestamp); each bucket includes its lower bound. Summing the
+buckets gives `status_count{state:paused}`. Each runtime with paused rows
+reports every bucket, and zeroes once after its last paused row leaves.
+
+`paused_oldest_age_seconds` covers known ages only: it is 0 when every paused
+row in a group has an unusable timestamp, so read it with the `unknown` bucket.
+
+Age restarts on every entry into `paused`, including after a resume and after a
+suspend that fails and returns to `paused`. A count of VMs paused for 24 hours
+or more is therefore a floor, and a VM whose suspends keep failing can look
+young.
+
+```text
+sum:space.sandbox.worker.lifecycle.paused_age_count{age_bucket IN (24_48h,48_72h,gte_72h)}
+```
+
+### Suspends that leave the VM paused
+
+`sandbox.worker.lifecycle.suspend_left_paused` counts each time a suspend, from
+any trigger, stops with its VM still resident and the row `paused`. Each retry
+that ends this way counts again. Its only metric-specific tag is `reason`:
+
+| `reason` | Meaning |
+|---|---|
+| `backup_handoff_timeout` | The backup handoff of a published capture ran out of time |
+| `snapshot_failed` | Setting up, capturing or publishing the snapshot failed after `begin_suspend` (including the node-manager connection and guest sync), or the capture was refused |
+| `rolled_back` | A backup handoff was refused or failed otherwise, or startup, periodic or teardown-retry recovery undid an interrupted suspend that had no usable capture |
+| `other` | The suspend failed before `begin_suspend` completed: capture admission failed or was refused |
+
+A suspend that fails to pause the VM, or quarantines the sandbox, isn't counted.
+Nor is a VM left `paused` by a sandbox-manager restart during the auto-pause, or
+between the pause and `begin_suspend`. Early refusals aren't counted either,
+even for an already `paused` sandbox: for example active cleanup, a guest update,
+a runtime upgrade that must leave the sandbox stopped, or an eligibility check.
+
 ## Auto-lifecycle delete completions
 
 A node reports the sandboxes its idle policy deleted as delete receipts in

@@ -3,6 +3,7 @@
 //! suspended runtime.
 
 use super::*;
+use crate::metrics::sandbox::worker::{SuspendLeftPausedReason, suspend_left_paused};
 
 pub(in crate::service) fn encrypted_snapshot_prepare_error_status(
     error: crate::snapshot_encryption::EncryptedSnapshotPrepareError,
@@ -199,6 +200,7 @@ impl SandboxManagerService {
                         "rolled interrupted suspend publication back to paused"
                     );
                     mark_sandbox_dirty(&self.db, sandbox_id);
+                    suspend_left_paused(SuspendLeftPausedReason::SnapshotFailed);
                     return SuspendSnapshotPublicationFailurePersistence::RolledBackToPaused;
                 }
                 Ok(false) => {
@@ -1423,6 +1425,7 @@ impl SandboxManagerService {
                 return Err(Status::aborted("published suspend rollback superseded"));
             }
             mark_sandbox_dirty(&self.db, &sandbox.id);
+            suspend_left_paused(error.left_paused_reason());
             return Err(self.suspend_handoff_failure(sandbox, artifact, path, error));
         } else if sandbox.volume_encryption && push_priority > 0 {
             // Encrypted node-local suspends don't roll back to paused on
