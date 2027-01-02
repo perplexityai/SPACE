@@ -9072,6 +9072,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-policy-resolution"
+version = "0.8.4"
+dependencies = [
+ "pplx-space-guest-config",
+ "pplx-space-net-common",
+ "pplx-space-net-egress-profiles",
+ "pplx-space-policy-decision",
+ "thiserror 2.0.20",
+ "time",
+]
+
+[[package]]
 name = "pplx-space-postgres-contention"
 version = "0.8.4"
 dependencies = [
