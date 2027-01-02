@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
         directories: vec![directory.clone()],
         protected: vec![private.clone()],
         volumes: vec![],
-        gateway: None,
+        network: None,
     };
     let client = Space::local();
     let sb = client.create(policy.clone()).build().await?;
@@ -55,22 +55,38 @@ async fn main() -> Result<()> {
     assert!(matches!(sb.exec(["/bin/bash"]).await, Err(Error::Denied)));
     println!("Read allowed; write, protected file and unapproved executable denied");
 
-    // These are listening sockets, not proxies. Only test TCP reachability.
-    let gateway = TcpListener::bind("127.0.0.1:0")?;
+    // The example opens no upstream connections. The route exposes only a
+    // private socket and only dials if a command actually connects to it.
     let other = TcpListener::bind("127.0.0.1:0")?;
-    let port = gateway.local_addr()?.port();
+    let port = other.local_addr()?.port();
     assert!(!connects(&sb, port).await?);
+    let peer = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 443);
+    let mut network = NetworkPolicy {
+        organization: NetworkPolicyV1::allow_all(),
+        template: NetworkPolicyV1::deny_all(),
+        ..Default::default()
+    };
+    assert!(matches!(network.authorize(peer), Err(Error::Denied)));
+    network.sandbox = Some(NetworkPolicyV1::allow_all());
+    network.authorize(peer)?;
     policy.revision += 1;
-    policy.gateway = std::num::NonZeroU16::new(port);
+    policy.network = Some(TcpRoute::new(peer, network.clone()));
     sb.update_policy(policy.clone()).await?;
-    // Replacing policy also clears old attachment selections.
     assert!(matches!(sb.read_file(&input).await, Err(Error::Denied)));
-    assert!(connects(&sb, port).await?);
-    assert!(!connects(&sb, other.local_addr()?.port()).await?);
-    policy.revision += 1;
-    policy.gateway = None;
-    sb.update_policy(policy).await?;
     assert!(!connects(&sb, port).await?);
-    println!("Offline -> one allowed loopback port -> offline");
+    network.organization = NetworkPolicyV1::deny_all();
+    policy.network = Some(TcpRoute::new(peer, network));
+    policy.revision += 1;
+    assert!(matches!(
+        sb.update_policy(policy.clone()).await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(sb.state().await, State::Stopped);
+    policy.network = None;
+    policy.revision += 1;
+    sb.update_policy(policy).await?;
+    sb.start().await?;
+    assert!(!connects(&sb, port).await?);
+    println!("Template replaced; organization denial stopped the sandbox; restarted offline");
     sb.delete().await
 }

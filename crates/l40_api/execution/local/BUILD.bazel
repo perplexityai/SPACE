@@ -4,6 +4,7 @@ space_rust_library(
     name = "lib",
     srcs = [
         "src/lib.rs",
+        "src/network.rs",
         "src/process.rs",
         "src/s3.rs",
         "src/volume.rs",
@@ -11,6 +12,8 @@ space_rust_library(
     aliases = {
         "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/net/egress/profiles:lib": "pplx_space_net_egress_profiles",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
         "//crates/l30_storage/volume/object/store:lib": "pplx_space_volume_object_store",
@@ -24,6 +27,8 @@ space_rust_library(
     deps = [
         "//crates/l10_foundation/policy/decision:lib",
         "//crates/l20_domain/guest/process:lib",
+        "//crates/l20_domain/net/common:lib",
+        "//crates/l20_domain/net/egress/profiles:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/spaced/guest/protocol:lib",
         "//crates/l30_storage/volume/object/store:lib",
@@ -44,6 +49,7 @@ space_rust_test(
     name = "unit_test",
     srcs = [
         "src/lib.rs",
+        "src/network.rs",
         "src/process.rs",
         "src/s3.rs",
         "src/tests.rs",
@@ -52,6 +58,8 @@ space_rust_test(
     aliases = {
         "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/net/egress/profiles:lib": "pplx_space_net_egress_profiles",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
         "//crates/l30_storage/volume/object/store:lib": "pplx_space_volume_object_store",
@@ -65,6 +73,8 @@ space_rust_test(
     deps = [
         "//crates/l10_foundation/policy/decision:lib",
         "//crates/l20_domain/guest/process:lib",
+        "//crates/l20_domain/net/common:lib",
+        "//crates/l20_domain/net/egress/profiles:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/spaced/guest/protocol:lib",
         "//crates/l30_storage/volume/object/store:lib",
@@ -87,6 +97,8 @@ space_rust_binary(
     aliases = {
         "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/net/egress/profiles:lib": "pplx_space_net_egress_profiles",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
         "//crates/l30_storage/volume/object/store:lib": "pplx_space_volume_object_store",
@@ -110,6 +122,8 @@ space_rust_binary(
     aliases = {
         "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/net/egress/profiles:lib": "pplx_space_net_egress_profiles",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
         "//crates/l30_storage/volume/object/store:lib": "pplx_space_volume_object_store",

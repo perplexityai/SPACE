@@ -65,34 +65,105 @@ async fn commands_use_approved_tools_and_retire_background_children() {
     sb.delete().await.unwrap();
 }
 
+#[test]
+fn network_replacement_and_profiles_never_widen_the_ceiling() {
+    let peer = "192.0.2.1:443".parse().unwrap();
+    let mut policy = NetworkPolicy {
+        template: NetworkPolicyV1::allow_all(),
+        ..Default::default()
+    };
+    assert!(matches!(policy.authorize(peer), Err(Error::Denied)));
+    policy.organization = NetworkPolicyV1::allow_all();
+    policy.authorize(peer).unwrap();
+    policy.sandbox = Some(NetworkPolicyV1::deny_all());
+    assert!(matches!(policy.authorize(peer), Err(Error::Denied)));
+    policy.selected =
+        EgressProfiles::from_config(r#"{"service":{"allow":[{"ip":"192.0.2.1","ports":"443"}]}}"#)
+            .unwrap();
+    policy.authorize(peer).unwrap();
+    assert!(matches!(
+        policy.authorize("192.0.2.1:80".parse().unwrap()),
+        Err(Error::Denied)
+    ));
+    policy.organization = NetworkPolicyV1::deny_all();
+    assert!(matches!(policy.authorize(peer), Err(Error::Denied)));
+    policy.sandbox = Some(NetworkPolicyV1::allow_all());
+    assert!(matches!(policy.authorize(peer), Err(Error::Denied)));
+    policy.organization = NetworkPolicyV1::allow_all();
+    assert!(matches!(
+        policy.authorize("127.0.0.1:443".parse().unwrap()),
+        Err(Error::Denied)
+    ));
+    policy.selected =
+        EgressProfiles::from_config(r#"{"service":{"allow":[{"domain":"service.example.test"}]}}"#)
+            .unwrap();
+    assert!(matches!(policy.authorize(peer), Err(Error::Unsupported)));
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn only_the_session_gateway_accepts_connections() {
-    let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let gateway = listen();
-    let other = listen();
-    let port = gateway.local_addr().unwrap().port();
+async fn withdrawal_closes_the_approved_socket_and_the_upstream() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
     let mut ctx = context();
     ctx.programs.push("/usr/bin/nc".into());
-    let sb = Space::local().create(ctx.clone()).build().await.unwrap();
-    let connect = async |port: u16| {
-        sb.exec(["nc", "-z", "-w", "1", "127.0.0.1", &port.to_string()])
-            .await
-            .unwrap()
-            .wait_with_output()
-            .await
-            .unwrap()
-    };
-    assert_ne!(connect(port).await.exit, Exit::Code(0));
-    ctx.revision += 1;
-    ctx.gateway = std::num::NonZeroU16::new(port);
-    sb.update_policy(ctx).await.unwrap();
-    let result = connect(port).await;
-    assert_eq!(result.exit, Exit::Code(0), "{result:?}");
-    assert_ne!(
-        connect(other.local_addr().unwrap().port()).await.exit,
-        Exit::Code(0)
+    let mut route = TcpRoute::new(
+        "192.0.2.1:443".parse().unwrap(),
+        NetworkPolicy {
+            organization: NetworkPolicyV1::allow_all(),
+            template: NetworkPolicyV1::allow_all(),
+            ..Default::default()
+        },
     );
+    // Keep the test entirely on loopback after authorizing the synthetic target.
+    route.fixture = Some(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::LOCALHOST,
+        port,
+    ));
+    ctx.network = Some(route);
+    let sb = Space::local().create(ctx.clone()).build().await.unwrap();
+    let direct = sb
+        .exec(["nc", "-z", "-w", "1", "127.0.0.1", &port.to_string()])
+        .await
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert_ne!(direct.exit, Exit::Code(0));
+    let child = sb
+        .exec([
+            "bash",
+            "-c",
+            r#"(printf hello; sleep 30) | /usr/bin/nc -U "$SPACE_EGRESS_SOCKET""#,
+        ])
+        .await
+        .unwrap();
+    let mut output = Box::pin(child.wait_with_output());
+    let mut upstream = tokio::select! {
+        result = &mut output => panic!("client exited before admission: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5),listener.accept()) => result.unwrap().unwrap().0,
+    };
+    let mut greeting = [0; 5];
+    tokio::time::timeout(Duration::from_secs(3), upstream.read_exact(&mut greeting))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&greeting, b"hello");
+    upstream.write_all(b"reply").await.unwrap();
+    ctx.revision += 1;
+    ctx.network.as_mut().unwrap().policy.organization = NetworkPolicyV1::deny_all();
+    assert!(matches!(sb.update_policy(ctx).await, Err(Error::Denied)));
+    assert_eq!(sb.state().await, State::Stopped);
+    let mut byte = [0];
+    let closed = tokio::time::timeout(Duration::from_secs(2), upstream.read(&mut byte))
+        .await
+        .unwrap();
+    assert!(
+        matches!(closed, Ok(0))
+            || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+    );
+    let _ = output.await.unwrap();
     sb.delete().await.unwrap();
 }
 
@@ -181,7 +252,7 @@ async fn expired_session_cannot_reopen_or_widen_authority() {
 
 pub(super) fn context() -> Context {
     Context {
-        gateway: None,
+        network: None,
         volumes: vec![],
         revision: 1,
         directories: vec![],

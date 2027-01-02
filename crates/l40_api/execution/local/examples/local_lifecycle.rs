@@ -18,7 +18,7 @@ async fn main() -> Result<()> {
         directories: vec![],
         protected: vec![],
         volumes: vec![],
-        gateway: None,
+        network: None,
     };
     let client = Space::local();
     let sb = client

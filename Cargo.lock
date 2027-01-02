@@ -7104,6 +7104,8 @@ dependencies = [
  "futures-util",
  "nix 0.31.3",
  "pplx-space-guest-process",
+ "pplx-space-net-common",
+ "pplx-space-net-egress-profiles",
  "pplx-space-policy-decision",
  "pplx-space-sandbox-model",
  "pplx-space-spaced-guest-execution",

@@ -14,11 +14,10 @@ cargo test -p pplx-space-execution-local session_volume_is_mediated_and_revocabl
 
 [Lifecycle](examples/local_lifecycle.rs) runs two commands across a stop and
 restart. [Policy](examples/local_policy.rs) exercises a temporary read-only
-directory, a protected file, an executable allowlist and two loopback listeners.
+directory, a protected file, an executable allowlist and network policy replacement.
 The S3 test uses a synthetic endpoint. None require cloud credentials.
 
-The host supplies one effective policy. This crate does not merge organization,
-template and sandbox rules. A new revision stops the previous process group
+The host supplies effective program and directory grants. A new revision stops the previous process group
 before admitting commands under the replacement profile. It does not modify
 an already running command in place.
 
@@ -38,7 +37,19 @@ Empty prefixes, writes and BYOK references are refused. The prefix must end
 in a slash. Key components allow ASCII letters, digits, dots, hyphens and
 underscores, excluding dot and dot-dot components.
 
-Networking defaults off. A gateway grant permits TCP to a loopback port,
-not a destination allowlist. The host must reserve that port, enforce policy
-and withdraw the grant before releasing the listener. Approving an interpreter
-allows scripts within its profile. This is process isolation, not a VM.
+Networking defaults off. For one fixed IPv4 TCP service, the host can supply
+`TcpRoute::new(destination, policy)`. The shared projection applies selected
+egress profiles to the sandbox replacement or inherited template. Supply
+only authorized profiles, never the full catalog. The destination must pass
+both the projection and the organization policy, which defaults to deny.
+Missing permission prevents startup. A denied replacement leaves the sandbox
+stopped until a valid revision is supplied and the caller starts it again.
+
+Commands connect to the Unix socket named by `SPACE_EGRESS_SOCKET`. The
+embedded relay handles one connection at a time for up to 60 seconds each.
+It does not grant direct IP sockets, resolve names, or interpret application
+traffic. Select a trusted service, not a forward proxy. Domain rules, TLS
+interception, exemptions, credential rules and forwarding are unsupported.
+The host and other unconfined processes running as its user must be trusted.
+Approving an interpreter allows scripts within its profile. This is process
+isolation, not a VM or an SSH or privilege-elevation service.
