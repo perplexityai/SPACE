@@ -1665,6 +1665,9 @@ From the same 60-second sample, sandbox-manager emits two gauges over its
 buckets gives `status_count{state:paused}`. Each runtime with paused rows
 reports every bucket, and zeroes once after its last paused row leaves.
 
+`paused_oldest_age_seconds` covers known ages only: it is 0 when every paused
+row in a group has an unusable timestamp, so read it with the `unknown` bucket.
+
 Age restarts on every entry into `paused`, including after a resume and after a
 suspend that fails and returns to `paused`. A count of VMs paused for 24 hours
 or more is therefore a floor, and a VM whose suspends keep failing can look
