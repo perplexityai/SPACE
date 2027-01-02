@@ -109,6 +109,60 @@ impl KubernetesSubstrate {
             .await
     }
 
+    /// Refuse a user restore that would win a fresh claim from `suspended`
+    /// only to have its charge shed, before it writes that claim.
+    ///
+    /// A shed restore otherwise claims the row (`suspended -> restoring` under
+    /// a new lease, clearing any evacuation marker) and then reverts it in a
+    /// second transaction, so every retry of a client the cluster limiter is
+    /// shedding costs two row-locking write transactions. This peeks at the
+    /// bucket and, only when it would shed, reads the claim's guards; it
+    /// writes nothing to the database.
+    ///
+    /// Refuses only a row the claim would take fresh from `suspended`, read
+    /// after the peek, so a request that finds a restore in flight or already
+    /// done when it would be refused still joins it. Any other row goes on to
+    /// the claim unchanged: a live lease is joined, a lapsed one is taken
+    /// over, and refusals that come from the claim (an implicit-wake policy,
+    /// a dropped memory, a drain's re-placement) keep their own errors. The
+    /// client's live cap is pre-checked first when the claim would decide it,
+    /// so a client at its cap still gets the live-cap refusal it would have
+    /// had, ahead of the cluster's. Every read fails open to the claim, whose
+    /// charge after it stays the backstop for a claim the peek admitted.
+    pub(crate) async fn precheck_fresh_restore_admission(
+        &self,
+        charge: &RecoveryCharge,
+        sandbox_id: SandboxId,
+        implicit_wake_activity: Option<pplx_space_substrate::ExecutionActivityKind>,
+    ) -> Result<(), SubstrateError> {
+        let Some(refusal) = charge.precheck_restore_claim().await else {
+            return Ok(());
+        };
+        match self
+            .store
+            .user_restore_claimable_from_suspended(sandbox_id, implicit_wake_activity)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) => {
+                tracing::debug!(
+                    sandbox_id = %sandbox_id,
+                    error = %error,
+                    "restore admission pre-check could not read claimability; deferring to the claim"
+                );
+                return Ok(());
+            }
+        }
+        if charge.cap() == CapPolicy::ReserveAtClaim && charge.live_cap_configured() {
+            let record = self.unresolved_record(charge, sandbox_id).await?;
+            charge
+                .precheck_live_cap(sandbox_id, record.as_ref())
+                .await?;
+        }
+        Err(refusal.refuse())
+    }
+
     /// Whether the reflector holds a pod for `sandbox_id`, labeled or not,
     /// that this activation can reuse: not being deleted, and either ready or
     /// still `Pending` (starting) without the scheduler having marked it

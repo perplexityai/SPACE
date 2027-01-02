@@ -1317,6 +1317,10 @@ impl KubernetesSubstrate {
         // instead of erroring: exactly one caller drives node work while the
         // rest wait for its outcome inside the readiness budget, re-claiming
         // only if the lease lapses without a routable result.
+        if matches!(intent.claim, RestoreClaimMode::UserLease { .. }) {
+            self.precheck_fresh_restore_admission(&intent.charge, sandbox_id, None)
+                .await?;
+        }
         let (_, join_deadline) = self.budgets.ready_wait_bounds(options.ready_timeout);
         let mut join_backoff = RecoveryJoinBackoff::new(self.recovery_join_backoff);
         let restore_claim = loop {
@@ -1669,6 +1673,19 @@ impl KubernetesSubstrate {
         let mut unstarted_live = UnstartedLiveHandoffGuard::new(&intent.charge);
         let sandbox_id = sandbox.id;
         ensure_wake_recovery_lifecycle(sandbox)?;
+        // Only a wake of a `suspended` row claims it fresh; a wake of a
+        // running sandbox reads nothing more here.
+        if restore_claim_handling.preclaimed.is_none()
+            && matches!(intent.claim, RestoreClaimMode::UserLease { .. })
+            && is_suspended_lifecycle(&sandbox.lifecycle)
+        {
+            self.precheck_fresh_restore_admission(
+                &intent.charge,
+                sandbox_id,
+                intent.target.redrive_policy_activity(),
+            )
+            .await?;
+        }
         // A user-initiated wake/restore takeover clears the
         // `evacuation_restore_target` marker atomically in
         // `prepare_wake_sandbox`'s `begin_restore_lifecycle` claim (the

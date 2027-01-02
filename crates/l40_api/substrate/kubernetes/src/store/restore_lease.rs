@@ -104,6 +104,25 @@ impl K8sStore {
         Ok((snap.lifecycle, snap.marker, snap.ownership_remaining_secs))
     }
 
+    /// Whether a user restore claim, checking the implicit-wake policy of
+    /// `implicit_wake_activity` as that claim would, would take the row fresh
+    /// from `suspended` right now; see
+    /// [`restore_lease::user_restore_claimable_from_suspended`].
+    pub(crate) async fn user_restore_claimable_from_suspended(
+        &self,
+        sandbox_id: SandboxId,
+        implicit_wake_activity: Option<pplx_space_substrate::ExecutionActivityKind>,
+    ) -> Result<bool, SubstrateError> {
+        restore_lease::user_restore_claimable_from_suspended(
+            &self.pool,
+            sandbox_id,
+            super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+            implicit_wake_activity.map(implicit_wake_policy_check),
+        )
+        .await
+        .db_context("failed to read sandbox restore claimability")
+    }
+
     pub(super) fn restore_ownership_collision(
         sandbox_id: SandboxId,
         ownership_remaining_secs: f64,
@@ -773,14 +792,7 @@ impl K8sStore {
         preclaimed_restore_claim: Option<RestoreClaim>,
         implicit_wake_activity: Option<pplx_space_substrate::ExecutionActivityKind>,
     ) -> Result<PreparedWakeSandbox, SubstrateError> {
-        let policy_check = implicit_wake_activity.map(|activity| match activity {
-            pplx_space_substrate::ExecutionActivityKind::Access => {
-                restore_lease::ImplicitWakePolicyCheck::Access
-            }
-            pplx_space_substrate::ExecutionActivityKind::Command => {
-                restore_lease::ImplicitWakePolicyCheck::Command
-            }
-        });
+        let policy_check = implicit_wake_activity.map(implicit_wake_policy_check);
         if super::super::is_suspended_lifecycle(&sandbox.lifecycle) {
             // Reached only by the user wake entry (the evacuation restore
             // already flipped the row to `restoring` before this point), so
@@ -882,5 +894,19 @@ impl K8sStore {
             return Err(super::stopped_evacuation_pending());
         }
         Ok(())
+    }
+}
+
+/// The policy check a claim runs for an implicit wake of `activity`.
+fn implicit_wake_policy_check(
+    activity: pplx_space_substrate::ExecutionActivityKind,
+) -> restore_lease::ImplicitWakePolicyCheck {
+    match activity {
+        pplx_space_substrate::ExecutionActivityKind::Access => {
+            restore_lease::ImplicitWakePolicyCheck::Access
+        }
+        pplx_space_substrate::ExecutionActivityKind::Command => {
+            restore_lease::ImplicitWakePolicyCheck::Command
+        }
     }
 }

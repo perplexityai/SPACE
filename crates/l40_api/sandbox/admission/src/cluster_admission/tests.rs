@@ -618,6 +618,122 @@ async fn exhausted_bucket_rate_limits_activation() -> TestResult {
     Ok(())
 }
 
+/// The pre-check refuses on an empty bucket exactly as the charge would and
+/// admits otherwise, and never takes a token itself.
+#[tokio::test]
+async fn precheck_refuses_an_empty_bucket_without_taking_a_token() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    // The bucket key is fixed, so this test takes its own logical DB of a
+    // shared test Redis rather than racing the other bucket tests.
+    let bucket = ActivationBucket::from_url(&format!("{}/7", url.trim_end_matches('/')))?;
+    bucket.clear().await?;
+    seed_start_eligible_node(&db.pool).await?;
+    let admission = admission(direct_substrate(&db.pool), slow_one_token(), Some(bucket));
+
+    // A full bucket admits, repeatedly: the pre-check leaves its token for
+    // the charge.
+    for _ in 0..3 {
+        admission
+            .precheck_activation(ClusterActivationClass::Restore)
+            .await?;
+    }
+    admission
+        .admit_activation(ClusterActivationClass::Restore)
+        .await?;
+
+    let PrecheckShed { error, state } = admission
+        .precheck_activation(ClusterActivationClass::Restore)
+        .await
+        .expect_err("an empty bucket must be refused before the claim");
+    assert_eq!(
+        error.kind(),
+        ActivationRejectionKind::RateLimited,
+        "{error:?}"
+    );
+    assert!(error.retry_after() >= RETRY_AFTER_FLOOR, "{error:?}");
+    // The refusal carries what a refused charge meters.
+    assert_eq!(state.eligible_nodes, Some(1), "{state:?}");
+    assert!(state.tokens < 1.0, "{state:?}");
+    Ok(())
+}
+
+/// One token that refills too slowly to grant another during a test.
+fn slow_one_token() -> ClusterSandboxAdmissionConfig {
+    ClusterSandboxAdmissionConfig {
+        refill_rps: 0.001,
+        burst: 1.0,
+        ..enabled_config()
+    }
+}
+
+/// Every charge outcome other than a shed admits the pre-check, so the
+/// charge decides it: a disabled limiter, a missing store, an empty cluster
+/// (which the charge refuses with its own error), and a failed capacity probe
+/// over an empty bucket (which the charge fails open on).
+#[tokio::test]
+async fn precheck_leaves_every_outcome_but_a_shed_to_the_charge() -> TestResult {
+    let Some(empty_cluster) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let disabled = ClusterSandboxAdmissionConfig {
+        enabled: false,
+        ..enabled_config()
+    };
+    for config in [disabled, enabled_config()] {
+        admission(direct_substrate(&empty_cluster.pool), config, None)
+            .precheck_activation(ClusterActivationClass::Restore)
+            .await?;
+    }
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    // Drain one bucket through a cluster with a start node; every case below
+    // shares it.
+    let url = format!("{}/8", url.trim_end_matches('/'));
+    ActivationBucket::from_url(&url)?.clear().await?;
+    let Some(one_node) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    seed_start_eligible_node(&one_node.pool).await?;
+    let drained = |pool: &PgPool| -> TestResult<ClusterSandboxAdmission> {
+        Ok(admission(
+            direct_substrate(pool),
+            slow_one_token(),
+            Some(ActivationBucket::from_url(&url)?),
+        ))
+    };
+    drained(&one_node.pool)?
+        .admit_activation(ClusterActivationClass::Restore)
+        .await?;
+    drained(&one_node.pool)?
+        .precheck_activation(ClusterActivationClass::Restore)
+        .await
+        .expect_err("the bucket is drained");
+
+    drained(&empty_cluster.pool)?
+        .precheck_activation(ClusterActivationClass::Restore)
+        .await
+        .expect("an empty cluster is the charge's refusal to make");
+    let dead = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(200))
+        .connect_lazy("postgres://127.0.0.1:1/unused")?;
+    let probe_fails = drained(&dead)?;
+    probe_fails
+        .admit_activation(ClusterActivationClass::Restore)
+        .await
+        .expect("the charge fails open on a probe failure");
+    probe_fails
+        .precheck_activation(ClusterActivationClass::Restore)
+        .await
+        .expect("so the pre-check must too, even over a drained bucket");
+    Ok(())
+}
+
 #[tokio::test]
 async fn with_config_builds_bucket_from_config_redis_url() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
