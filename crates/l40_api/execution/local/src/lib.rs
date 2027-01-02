@@ -1,0 +1,246 @@
+//! Session-bound local sandboxes. Only the trusted application holds these handles.
+//! Dropping a client connection does not discard a registered sandbox.
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
+use std::time::SystemTime;
+
+pub use pplx_space_sandbox_model::SandboxId;
+use tempfile::TempDir;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
+
+/// Authenticated by the embedding application, never supplied by a workload.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Session {
+    pub organization: Uuid,
+    pub user: Uuid,
+    pub session: Uuid,
+}
+
+#[derive(Clone)]
+pub struct Context {
+    pub principal: Session,
+    pub expires: SystemTime,
+}
+
+impl Context {
+    fn check(&self) -> Result<()> {
+        if self.expires <= SystemTime::now()
+            || self.principal.organization.is_nil()
+            || self.principal.user.is_nil()
+            || self.principal.session.is_nil()
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runtime {
+    Seatbelt,
+    #[cfg(test)]
+    Fixture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Stopped,
+    Running,
+    Stopping,
+    Deleted,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("operation not authorized")]
+    Denied,
+    #[error("unsupported runtime or capability")]
+    Unsupported,
+    #[error("sandbox is {0:?}")]
+    State(State),
+    #[error("workspace operation failed")]
+    Workspace(#[from] std::io::Error),
+    #[error("local worker interrupted")]
+    Interrupted,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+type Registry = Mutex<HashMap<SandboxId, Sandbox>>;
+
+#[derive(Clone)]
+pub struct Space(Arc<Registry>);
+
+impl Space {
+    pub fn local() -> Self {
+        Self(Arc::default())
+    }
+
+    pub fn create(&self, context: Context) -> Create {
+        Create {
+            client: self.clone(),
+            context,
+            runtime: Runtime::Seatbelt,
+            start: true,
+        }
+    }
+
+    /// Look up an existing sandbox without revealing another session's IDs.
+    pub async fn get(&self, id: SandboxId, principal: Session) -> Result<Sandbox> {
+        let sandbox = self.0.lock().await.get(&id).cloned().ok_or(Error::Denied)?;
+        let record = sandbox.record.lock().await;
+        if record.context.principal != principal || record.state == State::Deleted {
+            return Err(Error::Denied);
+        }
+        record.context.check()?;
+        drop(record);
+        Ok(sandbox)
+    }
+}
+
+#[must_use]
+pub struct Create {
+    client: Space,
+    context: Context,
+    runtime: Runtime,
+    start: bool,
+}
+
+impl Create {
+    pub fn runtime(mut self, runtime: Runtime) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    pub fn start(mut self, start: bool) -> Self {
+        self.start = start;
+        self
+    }
+
+    pub async fn build(self) -> Result<Sandbox> {
+        self.context.check()?;
+        let workspace = tokio::task::spawn_blocking(|| {
+            let mut builder = tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            builder.prefix("space-").tempdir()
+        })
+        .await
+        .map_err(|_| Error::Interrupted)??;
+        let path = tokio::fs::canonicalize(workspace.path()).await?;
+        let sandbox = Sandbox {
+            id: SandboxId::new(),
+            registry: Arc::downgrade(&self.client.0),
+            record: Arc::new(Mutex::new(Record {
+                context: self.context,
+                runtime: self.runtime,
+                state: State::Stopped,
+                workspace: Some(workspace),
+                path,
+            })),
+        };
+        if self.start {
+            sandbox.start().await?;
+        }
+        self.client
+            .0
+            .lock()
+            .await
+            .insert(sandbox.id, sandbox.clone());
+        Ok(sandbox)
+    }
+}
+
+#[derive(Clone)]
+pub struct Sandbox {
+    id: SandboxId,
+    registry: Weak<Registry>,
+    record: Arc<Mutex<Record>>,
+}
+
+struct Record {
+    context: Context,
+    runtime: Runtime,
+    state: State,
+    workspace: Option<TempDir>,
+    path: PathBuf,
+}
+
+impl Sandbox {
+    pub fn id(&self) -> SandboxId {
+        self.id
+    }
+
+    pub async fn state(&self) -> State {
+        self.record.lock().await.state
+    }
+
+    pub async fn workspace(&self) -> Result<PathBuf> {
+        let record = self.record.lock().await;
+        record.context.check()?;
+        if record.state == State::Deleted {
+            return Err(Error::State(record.state));
+        }
+        Ok(record.path.clone())
+    }
+
+    pub async fn start(&self) -> Result<()> {
+        let mut record = self.record.lock().await;
+        record.context.check()?;
+        match record.state {
+            State::Running => return Ok(()),
+            State::Stopped => (),
+            state => return Err(Error::State(state)),
+        }
+        if record.runtime == Runtime::Seatbelt {
+            return Err(Error::Unsupported);
+        }
+        record.state = State::Running;
+        Ok(())
+    }
+
+    pub async fn stop(&self) -> Result<()> {
+        self.record.lock().await.stop().await
+    }
+
+    /// Close admission and release only owned storage. Retry interrupted cleanup.
+    pub async fn delete(&self) -> Result<()> {
+        let mut record = self.record.lock().await;
+        if record.state != State::Deleted {
+            record.stop().await?;
+            record.state = State::Stopping;
+            match tokio::fs::remove_dir_all(&record.path).await {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => (),
+            }
+            if let Some(dir) = record.workspace.take() {
+                let _ = dir.keep();
+            }
+            record.state = State::Deleted;
+        }
+        drop(record);
+        if let Some(registry) = self.registry.upgrade() {
+            registry.lock().await.remove(&self.id);
+        }
+        Ok(())
+    }
+}
+
+impl Record {
+    async fn stop(&mut self) -> Result<()> {
+        if self.state == State::Deleted {
+            return Err(Error::State(self.state));
+        }
+        self.state = State::Stopped;
+        Ok(())
+    }
+}
