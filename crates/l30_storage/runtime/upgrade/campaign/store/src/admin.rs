@@ -206,13 +206,26 @@ impl OperatorStore for Operating<'_, '_> {
         Ok(sqlx::query(sql!(
             "UPDATE runtime_upgrade_items
              SET phase = $3,
-                 attempts = 0
+                 attempts = 0,
+                 started = COALESCE(
+                     last_error IS NOT NULL AND (
+                         last_error = $4
+                         OR starts_with(last_error, $5)
+                         OR last_error = ANY($6)
+                         OR EXISTS (SELECT 1 FROM unnest($7::text[]) p WHERE starts_with(last_error, p))
+                     ),
+                     FALSE
+                 )
              WHERE campaign_id = $1
                AND phase = $2"
         ))
         .bind(self.campaign_id)
         .bind(ItemPhase::Failed.as_str())
         .bind(ItemPhase::Pending.as_str())
+        .bind(crate::items::RUN_STARTED)
+        .bind(crate::items::STARTED_HOLD_PREFIX)
+        .bind(crate::items::TARGET_RECEIPT_EXACT)
+        .bind(crate::items::TARGET_RECEIPT_PREFIXES)
         .execute((&mut *self.tx).into_sqlx())
         .await?
         .rows_affected())
