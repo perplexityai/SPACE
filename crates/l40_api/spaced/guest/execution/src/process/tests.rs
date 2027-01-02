@@ -357,14 +357,111 @@ async fn launcher_refusal_applies_to_clones_and_attached_launches() {
     assert_eq!(error.code(), tonic::Code::PermissionDenied);
 }
 
-fn service_with_retention(output_retention: OutputRetention) -> ExecutionService {
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_confines_the_shell_and_its_children() {
+    use crate::SeatbeltPolicy;
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let project = root.join("project \"A\"");
+    let inputs = root.join("inputs");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&inputs).unwrap();
+    std::fs::write(inputs.join("data"), "fixture").unwrap();
+    std::fs::write(root.join("private"), "private").unwrap();
+    std::os::unix::fs::symlink(root.join("private"), project.join("alias")).unwrap();
+    let programs = ["/bin/bash", "/bin/cat", "/usr/bin/nc"].map(std::path::PathBuf::from);
+    assert!(SeatbeltPolicy::new(&project, &[root], &programs).is_err());
+    let policy = SeatbeltPolicy::new(&project, std::slice::from_ref(&inputs), &programs).unwrap();
+    let service = ExecutionService::with_mac_launcher(
+        CancellationToken::new(),
+        ExecutionServiceConfig {
+            default_operation_user: current_test_user(),
+            ..Default::default()
+        },
+        Arc::new(policy),
+    )
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let request = StartRequest {
+        command: vec![
+            "/bin/bash".into(),
+            "--noprofile".into(),
+            "--norc".into(),
+            "-c".into(),
+            r#"/bin/cat "$1/data" > output || exit 1
+                /bin/cat alias && exit 2
+                echo changed > "$1/data" && exit 3
+                /bin/echo unexpected && exit 4
+                /usr/bin/nc -nvz -w 1 127.0.0.1 "$2" && exit 5
+                printf done"#
+                .into(),
+            "test".into(),
+            inputs.display().to_string(),
+            port.to_string(),
+        ],
+        clean_env: true,
+        cwd: Some(project.display().to_string()),
+        idempotency_key: Some("confined".into()),
+        ..Default::default()
+    };
+    let mut program = request.clone();
+    program.command[0] = "/bin/echo".into();
+    let mut cwd = request.clone();
+    cwd.cwd = Some("/".into());
+    let mut env = request.clone();
+    env.clean_env = false;
+    for denied in [program, cwd, env] {
+        let err = service.start(Request::new(denied)).await.err().unwrap();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+    let mut stream = service
+        .start(Request::new(request))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match stream.next().await.unwrap().unwrap().event {
+                Some(Event::Stdout(data)) => stdout.extend(data.data),
+                Some(Event::Stderr(data)) => stderr.extend(data.data),
+                Some(Event::Exit(_)) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let errors = String::from_utf8_lossy(&stderr);
+    assert_eq!(stdout, b"done", "{errors}");
+    assert!(
+        errors
+            .lines()
+            .any(|line| line.contains("127.0.0.1") && line.contains("Operation not permitted")),
+        "{errors}"
+    );
+    assert_eq!(std::fs::read(project.join("output")).unwrap(), b"fixture");
+    assert_eq!(std::fs::read(inputs.join("data")).unwrap(), b"fixture");
+    service.drain().await.unwrap();
+}
+
+fn current_test_user() -> GuestUserName {
     let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
         .expect("current user lookup")
         .expect("process tests require a passwd entry for the current uid");
+    GuestUserName::parse(user.name).expect("valid current user")
+}
+
+fn service_with_retention(output_retention: OutputRetention) -> ExecutionService {
     ExecutionService::with_config(
         CancellationToken::new(),
         ExecutionServiceConfig {
-            default_operation_user: GuestUserName::parse(user.name).expect("valid current user"),
+            default_operation_user: current_test_user(),
             output_retention,
             filesystem_execution: FilesystemExecutionMode::Direct,
             identity_policy: IdentityPolicy::Guest,

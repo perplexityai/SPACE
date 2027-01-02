@@ -62,6 +62,10 @@ mod identity_policy;
 mod payload;
 mod placement;
 mod process;
+#[cfg(target_os = "macos")]
+mod seatbelt;
+#[cfg(target_os = "macos")]
+pub use seatbelt::SeatbeltPolicy;
 mod worker_executable;
 pub use attached::{AttachedChild, AttachedCommand, AttachedProgram};
 #[cfg(target_os = "macos")]
