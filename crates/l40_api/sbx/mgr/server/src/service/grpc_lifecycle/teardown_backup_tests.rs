@@ -2941,6 +2941,79 @@ fn backup_attempt(job: &pplx_space_common_jobs::Job) -> String {
         .snapshot_id
 }
 
+/// A failed handoff over a live runtime rolls back to `paused` and counts why;
+/// with no runtime the suspend goes on to cleanup and nothing is counted. A
+/// vol-mgr refusing pushes holds the handoff until it times out, and a missing
+/// capture fails it at once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_handoff_counts_a_vm_left_paused_only_while_it_is_live() {
+    use super::retired_teardown_tests::with_cluster_api;
+
+    with_cluster_api(BackupControlPlane::default(), async || {
+        for (runtime_live, capture_present, expected) in [
+            (true, true, &["reason:backup_handoff_timeout"][..]),
+            (true, false, &["reason:rolled_back"][..]),
+            (false, false, &[][..]),
+        ] {
+            let volume_manager = FakeVolumeManager::serve(Transfers::Refused);
+            let scratch = tempfile::tempdir().unwrap();
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            crate::service::tests::service_tests::insert_test_sandbox(
+                &conn,
+                &id,
+                SandboxState::Paused,
+            );
+            let artifact_id = LocalArtifactId::new();
+            assert!(crate::db::begin_suspend(&conn, &id, artifact_id).unwrap());
+            let mut options = SandboxManagerServiceOptions {
+                volume_manager_socket_path: volume_manager.socket.clone(),
+                ..SandboxManagerServiceOptions::for_test_in(scratch.path())
+            };
+            options.sandbox_runtime_live = std::sync::Arc::new(move |_| runtime_live);
+            let service = SandboxManagerService::new_with_options(conn, options);
+            let snapshot_dir =
+                crate::service::suspend_snapshot_publication::canonical_suspend_snapshot_dir(
+                    &scratch.path().join(&id),
+                );
+            if capture_present {
+                crate::service::suspend_snapshot_publication::write_full_suspend_artifact(
+                    &snapshot_dir,
+                    &id,
+                    artifact_id,
+                    b"node-local-capture",
+                );
+            }
+            let sandbox = service.lookup_sandbox(&id).unwrap();
+
+            // Paused time runs the handoff's timeout out without waiting.
+            tokio::time::pause();
+            let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+            let result = service
+                .prepare_node_local_suspend_cleanup(
+                    &sandbox,
+                    artifact_id,
+                    snapshot_dir.to_str().unwrap(),
+                    SuspendSnapshotFormat::Full,
+                    0,
+                )
+                .await;
+            let reasons = capture
+                .finish()
+                .into_iter()
+                .filter(|counter| counter.name == "sandbox.worker.lifecycle.suspend_left_paused")
+                .flat_map(|counter| counter.tags)
+                .collect::<Vec<_>>();
+            tokio::time::resume();
+
+            assert_eq!(result.is_err(), runtime_live, "{result:?}");
+            assert_eq!(reasons, expected);
+            super::retired_teardown_tests::drain(&service).await;
+        }
+    })
+    .await;
+}
+
 /// How a node-local suspend whose backup handoff vol-mgr refused stands when
 /// the upload it persisted finalizes.
 #[derive(Clone, Copy, Debug)]

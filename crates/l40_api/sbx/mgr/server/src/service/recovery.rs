@@ -1106,6 +1106,9 @@ impl SandboxManagerService {
                 let db = self.startup_recovery_db()?;
                 if crate::db::rollback_suspending_to_paused(&db, &row.id)? {
                     drop(db);
+                    crate::metrics::sandbox::worker::suspend_left_paused(
+                        crate::metrics::sandbox::worker::SuspendLeftPausedReason::RolledBack,
+                    );
                     if refused {
                         let service = self.clone();
                         let id = row.id.clone();

@@ -2,6 +2,7 @@
 //! and suspend preparation once the locks are held.
 
 use super::*;
+use crate::metrics::sandbox::worker::{SuspendLeftPausedReason, suspend_left_paused};
 use crate::service::cleanup_support::{StateWriteRejected, require_state_write_from};
 use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible};
 
@@ -635,29 +636,11 @@ impl SandboxManagerService {
         }
 
         // Now paused — create snapshot
-        self.ensure_teardown_suspend_owner_for_durability(&sandbox.id, context.durability)?;
+        if let Err(error) =
+            self.admit_suspend_capture(&sandbox.id, context.durability, local_artifact_id)
         {
-            let db = self.db_conn()?;
-            match context.durability {
-                SuspendDurability::NodeLocal => {
-                    let applied = crate::db::begin_suspend(&db, &sandbox.id, local_artifact_id)
-                        .map_err(|e| Status::internal(format!("db error: {e}")))?;
-                    if !applied {
-                        return Err(Status::aborted("suspend admission superseded"));
-                    }
-                    Ok(())
-                }
-                SuspendDurability::RemoteBeforeTeardown {
-                    execution_generation,
-                } => crate::db::begin_teardown_suspend(
-                    &db,
-                    &sandbox.id,
-                    execution_generation,
-                    local_artifact_id,
-                )
-                .map(|_| ()),
-            }
-            .map_err(|e| Status::internal(format!("db error: {e}")))?;
+            self.count_suspend_left_paused_before_capture(&sandbox.id);
+            return Err(error);
         }
 
         let blocking_local_artifact_id = local_artifact_id.to_string();
@@ -675,6 +658,47 @@ impl SandboxManagerService {
             push_priority: context.push_priority(),
         };
         Ok((blocking_local_artifact_id, publication))
+    }
+
+    fn admit_suspend_capture(
+        &self,
+        sandbox_id: &str,
+        durability: SuspendDurability,
+        local_artifact_id: LocalArtifactId,
+    ) -> Result<(), Status> {
+        self.ensure_teardown_suspend_owner_for_durability(sandbox_id, durability)?;
+        let db = self.db_conn()?;
+        match durability {
+            SuspendDurability::NodeLocal => {
+                let applied = crate::db::begin_suspend(&db, sandbox_id, local_artifact_id)
+                    .map_err(|e| Status::internal(format!("db error: {e}")))?;
+                if !applied {
+                    return Err(Status::aborted("suspend admission superseded"));
+                }
+                Ok(())
+            }
+            SuspendDurability::RemoteBeforeTeardown {
+                execution_generation,
+            } => crate::db::begin_teardown_suspend(
+                &db,
+                sandbox_id,
+                execution_generation,
+                local_artifact_id,
+            )
+            .map(|_| ()),
+        }
+        .map_err(|e| Status::internal(format!("db error: {e}")))
+    }
+
+    /// A refused admission can mean another operation took the row, so count
+    /// only a row that still reads `paused`.
+    pub(in crate::service) fn count_suspend_left_paused_before_capture(&self, sandbox_id: &str) {
+        if self
+            .lookup_sandbox(sandbox_id)
+            .is_ok_and(|row| row.state.is_unowned(SandboxState::Paused))
+        {
+            suspend_left_paused(SuspendLeftPausedReason::Other);
+        }
     }
 }
 

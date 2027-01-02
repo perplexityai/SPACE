@@ -6,7 +6,7 @@ use pplx_space_sql_locator::sql;
 use rusqlite::types::Value;
 
 use crate::db::timestamps::EpochSeconds;
-use crate::db::{Connection, Error, Result};
+use crate::db::{Connection, Error, PausedSandbox, Result};
 
 /// Each row's `state_changed_at`, by id: the Unix second its status last
 /// changed, its lifecycle (`state`) or the cleanup that owns it
@@ -25,4 +25,9 @@ pub fn status_entered_at(conn: &Connection) -> Result<BTreeMap<String, Option<u6
         })?
         .collect::<rusqlite::Result<_>>()
         .map_err(Error::from)
+}
+
+/// The paused rows and when each entered `paused`, for age metrics.
+pub fn paused_sandboxes(conn: &Connection) -> Result<Vec<PausedSandbox>> {
+    crate::db::paused_sandbox_rows(conn)
 }
