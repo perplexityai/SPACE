@@ -12,6 +12,7 @@ space_rust_library(
     aliases = {
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
         "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+        "//crates/l10_foundation/host/cpu:lib": "pplx_space_host_cpu",
         "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
         "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
         "//crates/l20_domain/node/model:lib": "pplx_space_node_model",
@@ -29,6 +30,7 @@ space_rust_library(
     deps = [
         "//crates/l10_foundation/byte/size:lib",
         "//crates/l10_foundation/env/vars:lib",
+        "//crates/l10_foundation/host/cpu:lib",
         "//crates/l20_domain/accounts:lib",
         "//crates/l20_domain/execution/spec:lib",
         "//crates/l20_domain/node/model:lib",
@@ -65,6 +67,7 @@ space_rust_test(
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
         "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
         "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+        "//crates/l10_foundation/host/cpu:lib": "pplx_space_host_cpu",
         "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
         "//crates/l20_domain/auto/lifecycle/policy:lib": "pplx_space_auto_lifecycle",
         "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
@@ -101,6 +104,7 @@ space_rust_test(
         "//crates/l10_foundation/byte/size:lib",
         "//crates/l10_foundation/content/digest:lib",
         "//crates/l10_foundation/env/vars:lib",
+        "//crates/l10_foundation/host/cpu:lib",
         "//crates/l20_domain/accounts:lib",
         "//crates/l20_domain/auto/lifecycle/policy:lib",
         "//crates/l20_domain/execution/spec:lib",

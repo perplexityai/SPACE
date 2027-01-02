@@ -26,6 +26,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub mod attempt;
+pub mod capture_host;
 pub mod checkpoint;
 pub mod claimed;
 pub mod disk_artifact;

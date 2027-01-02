@@ -4,6 +4,7 @@ space_rust_library(
     name = "lib",
     srcs = [
         "src/attempt.rs",
+        "src/capture_host.rs",
         "src/checkpoint.rs",
         "src/claimed.rs",
         "src/disk_artifact.rs",
@@ -66,6 +67,7 @@ space_rust_test(
     name = "unit_test",
     srcs = [
         "src/attempt.rs",
+        "src/capture_host.rs",
         "src/checkpoint.rs",
         "src/claimed.rs",
         "src/claimed/tests.rs",

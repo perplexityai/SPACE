@@ -156,6 +156,14 @@ fn compatibility_pairs_are_one_way_and_reflexive() {
             .can_load(&skylake, &cascade_lake)
     );
     assert_eq!(
+        compat.compatible_loaders(&skylake),
+        vec![ice_lake.clone(), skylake.clone(), cascade_lake.clone()]
+    );
+    assert_eq!(
+        compat.compatible_loaders(&cascade_lake),
+        vec![cascade_lake.clone()]
+    );
+    assert_eq!(
         HostCpuCompatibility::parse("").unwrap(),
         HostCpuCompatibility::default()
     );

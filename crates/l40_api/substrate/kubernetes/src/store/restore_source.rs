@@ -7,6 +7,7 @@ use pplx_space_node_registration_store::{drain_reads, lookup as node_lookup};
 use pplx_space_sandbox_store::restore_source::{
     self, RestoreSourceMode, RestoreSourcePlacement, RestoreSourceSelection,
 };
+use pplx_space_snapshot_store::capture_host::{self, SnapshotCaptureHostRow};
 
 /// Check a selected restore URI the catalog holds. Parsing is validation
 /// rather than conversion: the caller wants the wire string, and a value
@@ -418,5 +419,15 @@ impl K8sStore {
         pplx_space_sandbox_store::k8s_executions::inactive_k8s_node_names(&self.pool, sandbox_id)
             .await
             .db_context("failed to read the nodes earlier executions of the sandbox ran on")
+    }
+
+    pub(crate) async fn snapshot_capture_host(
+        &self,
+        sandbox_id: SandboxId,
+        storage_uri: &str,
+    ) -> Result<Option<SnapshotCaptureHostRow>, SubstrateError> {
+        capture_host::for_storage_uri(&self.pool, sandbox_id, storage_uri)
+            .await
+            .db_context("failed to query Kubernetes restore snapshot capture host")
     }
 }

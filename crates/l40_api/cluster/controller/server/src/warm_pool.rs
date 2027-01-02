@@ -75,7 +75,7 @@ use self::template_annotations::{required_pool_environment, template_write_annot
 #[derive(Debug, thiserror::Error)]
 pub enum WarmPoolError {
     #[error(transparent)]
-    PodConfig(#[from] pplx_space_sandbox_pod::NodeSelectorLabelsParseError),
+    PodConfig(#[from] pplx_space_sandbox_pod::SandboxPodConfigError),
     #[error("warm slot create semaphore closed")]
     CreatePermitsClosed(#[source] tokio::sync::AcquireError),
     #[error("warm slot observe semaphore closed")]

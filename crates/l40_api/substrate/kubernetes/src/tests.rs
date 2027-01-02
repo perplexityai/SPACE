@@ -69,6 +69,8 @@ mod kubernetes_tests {
     use kube::runtime::reflector;
     use pplx_space_accounts::{NodeId, OrgId, SandboxOwner};
 
+    use pplx_space_execution_spec::{ExecutionMetadata, SnapshotExecutionMetadata};
+    use pplx_space_host_cpu::{HostCpu, HostCpuCompatibility};
     use pplx_space_internal_api_server::publish_sandbox_states;
     use pplx_space_k8s_ids::{PodName, PodResourceVersion, PodUid};
     use pplx_space_node_api_client::proto::PublishedSandboxState;
@@ -89,7 +91,6 @@ mod kubernetes_tests {
         SANDBOX_NODE_GROUP_LABEL, SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION,
         SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION,
     };
-
     use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
     use pplx_space_sql_locator::sql;
     use pplx_space_template_model::{TemplateName, TemplateVisibility};
@@ -7143,6 +7144,7 @@ mod kubernetes_tests {
                     node_group_placement: None,
                     environment: None,
                     client_id: None,
+                    allowed_host_cpus: &[],
                 },
                 PodCreateContext::OnDemand,
             );
@@ -7250,6 +7252,7 @@ mod kubernetes_tests {
                     node_group_placement: Some(&placement),
                     environment: None,
                     client_id: None,
+                    allowed_host_cpus: &[],
                 },
                 context,
             );
@@ -9595,7 +9598,7 @@ mod kubernetes_tests {
         let substrate = substrate_with_node_cache_and_config(&nodes, true, config);
 
         let shortlist =
-            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, &[]);
 
         assert_eq!(shortlist[0], "source-node", "the source stays pinned first");
         assert!(
@@ -9620,7 +9623,7 @@ mod kubernetes_tests {
         let substrate = substrate_with_node_cache_and_config(&nodes, true, config);
 
         let shortlist =
-            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, &[]);
 
         assert!(shortlist.iter().any(|node| node == "fallback-rolling"));
     }
@@ -9763,6 +9766,7 @@ mod kubernetes_tests {
             "source-node",
             Some(&placement),
             None,
+            &[],
         );
 
         for name in ["in-set-a", "in-set-b", "in-set-c", "in-set-d"] {
@@ -9818,7 +9822,8 @@ mod kubernetes_tests {
 
         // Ungated, every fallback is a candidate — so the exclusions below are
         // this filter's doing and not some other narrowing in the chain.
-        let ungated = substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
+        let ungated =
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, &[]);
         for name in [
             "fallback-in-set",
             "fallback-out-of-set",
@@ -9835,6 +9840,7 @@ mod kubernetes_tests {
             "source-node",
             Some(&placement),
             None,
+            &[],
         );
 
         assert_eq!(shortlist[0], "source-node", "the source stays pinned first");
@@ -9854,6 +9860,1403 @@ mod kubernetes_tests {
             !shortlist.iter().any(|node| node == "fallback-unlabeled"),
             "an unlabeled fallback cannot satisfy the boundary: {shortlist:?}"
         );
+    }
+
+    fn node_with_host_cpu(
+        name: &str,
+        config: &SandboxPodConfigValues,
+        host_cpu: Option<&str>,
+        unschedulable: bool,
+    ) -> Arc<Node> {
+        let mut labels = config.base_node_selector().into_labels();
+        if let Some(host_cpu) = host_cpu {
+            labels.insert(
+                pplx_space_sandbox_pod::HOST_CPU_LABEL.to_string(),
+                host_cpu.to_string(),
+            );
+        }
+        created_at(
+            node_with_network_slots(name, labels, Some(8), None, true, unschedulable),
+            "2020-01-01T00:00:00Z",
+        )
+    }
+
+    fn grouped_cpu_node(
+        name: &str,
+        config: &SandboxPodConfigValues,
+        group: &str,
+        cpu: &str,
+    ) -> Arc<Node> {
+        let mut node = (*node_with_host_cpu(name, config, Some(cpu), false)).clone();
+        node.metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert(SANDBOX_NODE_GROUP_LABEL.to_string(), group.to_string());
+        Arc::new(node)
+    }
+
+    /// `node` with its Node object's `creationTimestamp` set to `rfc3339`.
+    fn created_at(node: Arc<Node>, rfc3339: &str) -> Arc<Node> {
+        let mut node = (*node).clone();
+        node.metadata.creation_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                rfc3339.parse().expect("valid timestamp"),
+            ));
+        Arc::new(node)
+    }
+
+    /// The default pod config with host-CPU-aware restore placement enabled,
+    /// which every behavior these tests pin needs.
+    fn host_cpu_placement_on() -> SandboxPodConfigValues {
+        SandboxPodConfigValues {
+            restore_host_cpu_placement_enabled: true,
+            ..SandboxPodConfigValues::default()
+        }
+    }
+
+    fn substrate_with_store_and_nodes(
+        pool: &PgPool,
+        nodes: &[Arc<Node>],
+        nodes_ready: bool,
+        config: SandboxPodConfigValues,
+    ) -> KubernetesSubstrate {
+        KubernetesSubstrate {
+            store: K8sStore::new(
+                pool.clone(),
+                "space".to_string(),
+                pplx_space_substrate::ActivationClientAttribution::Enabled,
+            ),
+            ..substrate_with_node_cache_and_config(nodes, nodes_ready, config)
+        }
+    }
+
+    /// The property: the API reads a node's CPU the way kube-scheduler matches
+    /// the `In` term, by the raw label. A label that only matches after
+    /// normalization won't match `In`, so `node_host_cpu` returns `None` and
+    /// `node_matches_allowed_host_cpus` rejects it.
+    #[test]
+    fn a_non_canonical_host_cpu_label_reads_as_unlabeled() {
+        let config = host_cpu_placement_on();
+        let canonical = node_with_host_cpu("canonical", &config, Some(SKYLAKE), false);
+        let uppercase =
+            node_with_host_cpu("uppercase", &config, Some("GenuineIntel-6-85-4"), false);
+        let unlabeled = node_with_host_cpu("unlabeled", &config, None, false);
+        let allowed = [HostCpu::parse(SKYLAKE).unwrap()];
+        assert_eq!(
+            node_host_cpu(&canonical).as_ref().map(HostCpu::as_str),
+            Some(SKYLAKE)
+        );
+        assert_eq!(node_host_cpu(&uppercase), None);
+        assert!(node_matches_allowed_host_cpus(&canonical, &allowed));
+        assert!(node_matches_allowed_host_cpus(&unlabeled, &allowed));
+        assert!(!node_matches_allowed_host_cpus(&uppercase, &allowed));
+    }
+
+    const SKYLAKE: &str = "genuineintel-6-85-4";
+    const CASCADE_LAKE: &str = "genuineintel-6-85-7";
+
+    /// The property: a fallback known to have another CPU must not take one of
+    /// the shortlist's slots. The pod builder pairs every ORed shortlist term
+    /// with `(host-cpu In allowed) OR (host-cpu DoesNotExist)`, so such an
+    /// entry renders unsatisfiable terms and wastes shortlist slots.
+    #[tokio::test(flavor = "current_thread")]
+    async fn restore_shortlist_drops_fallbacks_on_another_cpu() {
+        let config = host_cpu_placement_on();
+        let substrate = substrate_with_node_cache_and_config(
+            &[
+                node_with_host_cpu("fallback-same-cpu", &config, Some(CASCADE_LAKE), false),
+                node_with_host_cpu("fallback-other-cpu", &config, Some(SKYLAKE), false),
+                node_with_host_cpu("fallback-unlabeled", &config, None, false),
+            ],
+            true,
+            config,
+        );
+        let allowed = [HostCpu::parse(CASCADE_LAKE).unwrap()];
+
+        // Without a requirement every fallback is a candidate, so the
+        // exclusions below are the CPU filter's doing.
+        let unconstrained =
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, &[]);
+        for name in [
+            "fallback-same-cpu",
+            "fallback-other-cpu",
+            "fallback-unlabeled",
+        ] {
+            assert!(
+                unconstrained.iter().any(|node| node == name),
+                "{name} must be a candidate with no CPU requirement: {unconstrained:?}"
+            );
+        }
+
+        let shortlist =
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, &allowed);
+        assert_eq!(shortlist[0], "source-node", "the source stays pinned first");
+        assert!(shortlist.iter().any(|node| node == "fallback-same-cpu"));
+        assert!(
+            !shortlist.iter().any(|node| node == "fallback-other-cpu"),
+            "a host on another CPU can't load the snapshot: {shortlist:?}"
+        );
+        // `In` OR `DoesNotExist` passes a node without the label: one node-ctl
+        // hasn't labeled yet stays a fallback, as it was before the label existed.
+        assert!(
+            shortlist.iter().any(|node| node == "fallback-unlabeled"),
+            "an unlabeled host stays a fallback: {shortlist:?}"
+        );
+
+        // A CPU-constrained shortlist caps at 1 source + 31 fallbacks = 32
+        // nodes so expanding each entry into `In` / `DoesNotExist` stays within
+        // the 64-term PodSpec ceiling.
+        let many_config = host_cpu_placement_on();
+        let many_nodes: Vec<Arc<Node>> = (0..40)
+            .map(|i| {
+                node_with_host_cpu(
+                    &format!("cascade-node-{i:02}"),
+                    &many_config,
+                    Some(CASCADE_LAKE),
+                    false,
+                )
+            })
+            .collect();
+        let many = substrate_with_node_cache_and_config(&many_nodes, true, many_config);
+        let capped =
+            many.restore_node_shortlist(SandboxId::new(), "source-node", None, None, &allowed);
+        assert_eq!(capped.len(), 32);
+        let uncapped =
+            many.restore_node_shortlist(SandboxId::new(), "source-node", None, None, &[]);
+        assert_eq!(uncapped.len(), 41);
+    }
+
+    /// When every host of the capture CPU reads services-not-ready, the
+    /// readiness filter would leave a CPU-constrained shortlist with only the
+    /// source; they stay as fallbacks instead, so the restore is slower but
+    /// still placeable.
+    #[tokio::test(flavor = "current_thread")]
+    async fn restore_shortlist_keeps_cpu_compatible_fallbacks_that_read_not_ready() {
+        let config = services_ready_config();
+        let with_cpu = |node: Arc<Node>, cpu: &str| {
+            let mut node = (*node).clone();
+            node.metadata
+                .labels
+                .get_or_insert_with(BTreeMap::new)
+                .insert(
+                    pplx_space_sandbox_pod::HOST_CPU_LABEL.to_string(),
+                    cpu.to_string(),
+                );
+            Arc::new(node)
+        };
+        let substrate = substrate_with_node_cache_and_config(
+            &[
+                with_cpu(
+                    node_with_services_ready("cascade-lake-a", &config, Some(false)),
+                    CASCADE_LAKE,
+                ),
+                with_cpu(
+                    node_with_services_ready("skylake-b", &config, Some(true)),
+                    SKYLAKE,
+                ),
+                with_cpu(
+                    node_with_services_ready("skylake-c", &config, Some(true)),
+                    SKYLAKE,
+                ),
+                with_cpu(
+                    node_with_services_ready("skylake-d", &config, Some(true)),
+                    SKYLAKE,
+                ),
+                with_cpu(
+                    node_with_services_ready("cascade-lake-source", &config, Some(false)),
+                    CASCADE_LAKE,
+                ),
+            ],
+            true,
+            config,
+        );
+        let allowed = [HostCpu::parse(CASCADE_LAKE).unwrap()];
+
+        let shortlist =
+            substrate.restore_node_shortlist(SandboxId::new(), "skylake-b", None, None, &allowed);
+
+        assert!(
+            shortlist.iter().any(|node| node == "cascade-lake-a"),
+            "a not-ready Cascade Lake host stays a fallback for an excluded source: {shortlist:?}"
+        );
+        assert!(
+            !shortlist[1..]
+                .iter()
+                .any(|node| node.starts_with("skylake"))
+        );
+
+        // A source that can load the snapshot needs no fallback the readiness
+        // filter would drop: it keeps the bare source pin, as without the
+        // CPU term.
+        assert_eq!(
+            substrate.restore_node_shortlist(
+                SandboxId::new(),
+                "cascade-lake-source",
+                None,
+                None,
+                &allowed
+            ),
+            vec!["cascade-lake-source".to_string()]
+        );
+
+        // A services-ready compatible node reserved by an untolerated taint
+        // cannot take the pod, so it must not prevent falling back to an
+        // untainted compatible worker that reads not-ready.
+        let tainted_ready_config = services_ready_config();
+        let with_tainted_ready = substrate_with_node_cache_and_config(
+            &[
+                with_cpu(
+                    node_with_services_ready(
+                        "cascade-lake-not-ready",
+                        &tainted_ready_config,
+                        Some(false),
+                    ),
+                    CASCADE_LAKE,
+                ),
+                tainted(
+                    with_cpu(
+                        node_with_services_ready(
+                            "cascade-lake-tainted",
+                            &tainted_ready_config,
+                            Some(true),
+                        ),
+                        CASCADE_LAKE,
+                    ),
+                    "dedicated",
+                    "other-org",
+                    "NoSchedule",
+                ),
+                with_cpu(
+                    node_with_services_ready("skylake-b", &tainted_ready_config, Some(true)),
+                    SKYLAKE,
+                ),
+                with_cpu(
+                    node_with_services_ready("skylake-c", &tainted_ready_config, Some(true)),
+                    SKYLAKE,
+                ),
+            ],
+            true,
+            tainted_ready_config.clone(),
+        );
+        let tainted_shortlist = with_tainted_ready.restore_node_shortlist(
+            SandboxId::new(),
+            "skylake-b",
+            None,
+            None,
+            &allowed,
+        );
+        assert!(
+            tainted_shortlist
+                .iter()
+                .any(|node| node == "cascade-lake-not-ready"),
+            "an untolerated tainted ready node must not hide an untainted compatible not-ready fallback: {tainted_shortlist:?}"
+        );
+
+        // Even when >=63 tainted compatible ready workers exist, dropping
+        // untolerated candidates before shortlist truncation keeps the sole
+        // untainted fallback in the shortlist.
+        let mut crowded_nodes: Vec<Arc<Node>> = (0..64)
+            .map(|idx| {
+                tainted(
+                    with_cpu(
+                        node_with_services_ready(
+                            &format!("cascade-lake-tainted-{idx:02}"),
+                            &tainted_ready_config,
+                            Some(true),
+                        ),
+                        CASCADE_LAKE,
+                    ),
+                    "dedicated",
+                    "other-org",
+                    "NoSchedule",
+                )
+            })
+            .collect();
+        crowded_nodes.push(with_cpu(
+            node_with_services_ready("cascade-lake-usable", &tainted_ready_config, Some(true)),
+            CASCADE_LAKE,
+        ));
+        crowded_nodes.push(with_cpu(
+            node_with_services_ready("skylake-b", &tainted_ready_config, Some(true)),
+            SKYLAKE,
+        ));
+        let crowded =
+            substrate_with_node_cache_and_config(&crowded_nodes, true, tainted_ready_config);
+        let crowded_sandbox_id = (1u128..=10_000)
+            .map(|seed| SandboxId::from_uuid(Uuid::from_u128(seed)))
+            .find(|&sid| {
+                !crowded
+                    .restore_node_shortlist(sid, "skylake-b", None, None, &[])
+                    .iter()
+                    .any(|node| node == "cascade-lake-usable")
+            })
+            .expect("deterministic SandboxId places cascade-lake-usable past the 63-slot cap");
+        let unfiltered_shortlist =
+            crowded.restore_node_shortlist(crowded_sandbox_id, "skylake-b", None, None, &[]);
+        assert!(
+            !unfiltered_shortlist
+                .iter()
+                .any(|node| node == "cascade-lake-usable"),
+            "precondition: unfiltered 63-slot truncation drops cascade-lake-usable"
+        );
+        let crowded_shortlist =
+            crowded.restore_node_shortlist(crowded_sandbox_id, "skylake-b", None, None, &allowed);
+        assert!(
+            crowded_shortlist
+                .iter()
+                .any(|node| node == "cascade-lake-usable"),
+            "untolerated tainted nodes must not crowd out a usable fallback before shortlist truncation: {crowded_shortlist:?}"
+        );
+        assert!(
+            !crowded_shortlist
+                .iter()
+                .any(|node| node.starts_with("cascade-lake-tainted-")),
+            "untolerated tainted nodes should be excluded when the source is CPU-excluded: {crowded_shortlist:?}"
+        );
+    }
+
+    /// The allowed set lists the capture CPU plus any configured loaders and
+    /// nothing else. Rendered as `In` ORed with `DoesNotExist`, unlabeled nodes
+    /// stay eligible while every incompatible labeled CPU — including unseen
+    /// CPU models joining later — is excluded.
+    #[tokio::test(flavor = "current_thread")]
+    async fn allowed_host_cpus_name_only_compatible_loaders() {
+        let config = host_cpu_placement_on();
+        let substrate = substrate_with_node_cache_and_config(
+            &[
+                node_with_host_cpu("cascade-lake-a", &config, Some(CASCADE_LAKE), false),
+                node_with_host_cpu("unlabeled-b", &config, None, false),
+                node_with_host_cpu("skylake-c", &config, Some(SKYLAKE), false),
+            ],
+            true,
+            config,
+        );
+        let cascade_lake = HostCpu::parse(CASCADE_LAKE).unwrap();
+
+        assert_eq!(
+            substrate.allowed_host_cpus(Some(&cascade_lake)),
+            vec![cascade_lake]
+        );
+        assert_eq!(substrate.allowed_host_cpus(None), Vec::<HostCpu>::new());
+    }
+
+    fn skylake_loads_on_cascade_lake() -> SandboxPodConfigValues {
+        SandboxPodConfigValues {
+            host_cpu_compatibility: HostCpuCompatibility::parse(&format!(
+                "{SKYLAKE}=>{CASCADE_LAKE}"
+            ))
+            .expect("valid compatibility list"),
+            ..host_cpu_placement_on()
+        }
+    }
+
+    /// A listed one-way pair lets the newer CPU take the older one's
+    /// restores. In a fleet with no Skylake host, a Skylake snapshot is
+    /// constrained (Cascade Lake counts as a host that can take it) only
+    /// because of the pair; without it nothing can, and the term is withheld.
+    /// The allowed set follows the same direction: Cascade Lake is allowed for
+    /// a Skylake snapshot, while a Cascade Lake snapshot allows only Cascade
+    /// Lake.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_listed_compatible_cpu_takes_the_restore() -> Result<(), BoxError> {
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let skylake_snapshot = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&db.pool, skylake_snapshot, "suspended").await?;
+        let uri = "s3://space-test/suspend-snapshots/skylake-captured?region=us-east-1";
+        seed_full_snapshot_with_host_cpu(&db.pool, skylake_snapshot, uri, Some(SKYLAKE)).await?;
+        let mut sandbox = test_sandbox_with_lifecycle("suspended");
+        sandbox.id = skylake_snapshot;
+        const ICE_LAKE: &str = "genuineintel-6-106-6";
+        let substrate_with = |config: SandboxPodConfigValues, cpus: &[&str]| {
+            let nodes: Vec<Arc<Node>> = cpus
+                .iter()
+                .map(|cpu| node_with_host_cpu(cpu, &config, Some(cpu), false))
+                .collect();
+            substrate_with_store_and_nodes(&db.pool, &nodes, true, config)
+        };
+
+        let cascade_only = [CASCADE_LAKE, ICE_LAKE];
+        assert_eq!(
+            substrate_with(skylake_loads_on_cascade_lake(), &cascade_only)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(uri), None, None)
+                .await?
+                .as_ref()
+                .map(HostCpu::as_str),
+            Some(SKYLAKE),
+            "with the pair, a Cascade Lake host can take a Skylake restore"
+        );
+        assert_eq!(
+            substrate_with(host_cpu_placement_on(), &cascade_only)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(uri), None, None)
+                .await?,
+            None,
+            "without it, no host can, so the term is withheld"
+        );
+
+        let mixed = substrate_with(
+            skylake_loads_on_cascade_lake(),
+            &[SKYLAKE, CASCADE_LAKE, ICE_LAKE],
+        );
+        assert_eq!(
+            mixed.allowed_host_cpus(Some(&HostCpu::parse(SKYLAKE).unwrap())),
+            vec![
+                HostCpu::parse(SKYLAKE).unwrap(),
+                HostCpu::parse(CASCADE_LAKE).unwrap(),
+            ],
+            "a Skylake snapshot allows Skylake and Cascade Lake, not Ice Lake"
+        );
+        assert_eq!(
+            mixed.allowed_host_cpus(Some(&HostCpu::parse(CASCADE_LAKE).unwrap())),
+            vec![HostCpu::parse(CASCADE_LAKE).unwrap()],
+            "the pair is one-way: a Cascade Lake snapshot allows only Cascade Lake"
+        );
+        Ok(())
+    }
+
+    async fn seed_full_snapshot_with_host_cpu(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        storage_uri: &str,
+        host_cpu: Option<&str>,
+    ) -> Result<(), BoxError> {
+        seed_full_snapshot(pool, sandbox_id, storage_uri, host_cpu, None, "NOW()").await
+    }
+
+    /// One ready full snapshot with a usable location. `timestamp_sql` is a
+    /// literal SQL expression so callers can order snapshots against the
+    /// sandbox's activity and placement clocks.
+    async fn seed_full_snapshot(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        storage_uri: &str,
+        host_cpu: Option<&str>,
+        source_node_id: Option<NodeId>,
+        timestamp_sql: &str,
+    ) -> Result<(), BoxError> {
+        let snapshot_id = SnapshotId::new();
+        let mut execution_metadata = serde_json::to_value(SnapshotExecutionMetadata::new(
+            ExecutionMetadata::initial_firecracker(pplx_space_cpu_arch::Arch::X86_64, vec![]),
+        )?)?;
+        if let Some(host_cpu) = host_cpu {
+            execution_metadata["host_cpu"] = host_cpu.into();
+        }
+        sqlx::query(sqlx::AssertSqlSafe(sql!(format!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                 execution_metadata, source_node_id, generation)
+             VALUES ($1, $2, 'full', 'ready', {timestamp_sql},
+                 '00000000-0000-0000-0000-000000000001', $3, $4, 1)"
+        ))))
+        .bind(snapshot_id)
+        .bind(sandbox_id)
+        .bind(execution_metadata)
+        .bind(source_node_id)
+        .execute(pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+             VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+        ))
+        .bind(snapshot_id)
+        .bind(storage_uri)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn seed_k8s_node(pool: &PgPool, k8s_node_name: &str) -> Result<NodeId, BoxError> {
+        let node_id = NodeId::new();
+        pplx_space_db_test_fixtures::insert_ready_worker_node(pool, node_id).await?;
+        sqlx::query(sql!(
+            "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
+        ))
+        .bind(node_id)
+        .bind(k8s_node_name)
+        .execute(pool)
+        .await?;
+        Ok(node_id)
+    }
+
+    fn portable_restore(storage_uri: &str) -> PodCreateContext<'_> {
+        PodCreateContext::Restore(RestoreContext::UserRestore {
+            suspend_restore_storage_uri: Some(storage_uri),
+            suspend_restore_source_node: Some("source-node"),
+            direct_node_name: None,
+            preferred_node_name: Some("source-node"),
+            runtime_upgrade: None,
+        })
+    }
+
+    /// Operator-visible property: a suspended sandbox whose snapshot was taken
+    /// on a Cascade Lake host stays off hosts labeled with another CPU when the
+    /// cluster has a Cascade Lake host to offer, and restores exactly as it did before this
+    /// change when it doesn't, rather than waiting `Unschedulable` for a host
+    /// that may never exist.
+    #[tokio::test(flavor = "current_thread")]
+    async fn restore_requires_the_capture_cpu_only_when_a_schedulable_host_has_it()
+    -> Result<(), BoxError> {
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let sandbox_id = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspended").await?;
+        let recorded_uri = "s3://space-test/suspend-snapshots/cascade-lake?region=us-east-1";
+        let legacy_uri = "s3://space-test/suspend-snapshots/legacy?region=us-east-1";
+        seed_full_snapshot_with_host_cpu(&db.pool, sandbox_id, recorded_uri, Some(CASCADE_LAKE))
+            .await?;
+        seed_full_snapshot_with_host_cpu(&db.pool, sandbox_id, legacy_uri, None).await?;
+        let mut sandbox = test_sandbox_with_lifecycle("suspended");
+        sandbox.id = sandbox_id;
+        let config = host_cpu_placement_on();
+        let substrate_with = |nodes: &[Arc<Node>], nodes_ready: bool| {
+            substrate_with_store_and_nodes(&db.pool, nodes, nodes_ready, config.clone())
+        };
+        let mixed_fleet = [
+            node_with_host_cpu("skylake-a", &config, Some(SKYLAKE), false),
+            node_with_host_cpu("cascade-lake-a", &config, Some(CASCADE_LAKE), false),
+        ];
+
+        let required = substrate_with(&mixed_fleet, true)
+            .restore_host_cpu_requirement(&sandbox, &portable_restore(recorded_uri), None, None)
+            .await?;
+        assert_eq!(required.as_ref().map(HostCpu::as_str), Some(CASCADE_LAKE));
+
+        // The gate off renders no CPU constraint for the same inputs, so
+        // placement is exactly as it was before the label existed.
+        let gate_off = substrate_with_store_and_nodes(
+            &db.pool,
+            &mixed_fleet,
+            true,
+            SandboxPodConfigValues::default(),
+        );
+        assert_eq!(
+            gate_off
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(recorded_uri), None, None)
+                .await?,
+            None,
+            "the gate is off by default"
+        );
+
+        // Each case below differs from the one above in one input only, so a
+        // `None` is that input's doing.
+        for (case, nodes, nodes_ready) in [
+            (
+                "no host has the CPU",
+                vec![node_with_host_cpu(
+                    "skylake-a",
+                    &config,
+                    Some(SKYLAKE),
+                    false,
+                )],
+                true,
+            ),
+            (
+                "the only such host is cordoned",
+                vec![
+                    node_with_host_cpu("skylake-a", &config, Some(SKYLAKE), false),
+                    node_with_host_cpu("cascade-lake-a", &config, Some(CASCADE_LAKE), true),
+                ],
+                true,
+            ),
+            ("the node cache is cold", mixed_fleet.to_vec(), false),
+        ] {
+            let required = substrate_with(&nodes, nodes_ready)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(recorded_uri), None, None)
+                .await?;
+            assert_eq!(required, None, "{case}");
+        }
+
+        let substrate = substrate_with(&mixed_fleet, true);
+        let stopped = Sandbox {
+            lifecycle: "stopped".to_string(),
+            ..sandbox.clone()
+        };
+        let env_ref: pplx_space_execution_spec::EnvironmentReference =
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111".parse()?;
+        let upgrade = super::pod_runtime_upgrade::PodUpgrade {
+            operation_id: Uuid::now_v7(),
+            target: env_ref,
+            authorization_id: "auth-1".to_string(),
+            authorization_reason: "test".to_string(),
+            memory_loss: true,
+            target_state: pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState::Started,
+            checkpoint_local_artifact_id: None,
+        };
+        for (case, sb, ctx) in [
+            (
+                "no recorded CPU or capturing node stays unconstrained",
+                &sandbox,
+                portable_restore(legacy_uri),
+            ),
+            (
+                "local-only restore has no remote snapshot to read the CPU from",
+                &sandbox,
+                PodCreateContext::Restore(RestoreContext::UserRestore {
+                    suspend_restore_storage_uri: None,
+                    suspend_restore_source_node: Some("cascade-lake-a"),
+                    direct_node_name: Some("cascade-lake-a"),
+                    preferred_node_name: None,
+                    runtime_upgrade: None,
+                }),
+            ),
+            (
+                "disk-only restore carries no vCPU state",
+                &stopped,
+                portable_restore(recorded_uri),
+            ),
+            (
+                "cold-boot runtime upgrade carries no vCPU state",
+                &sandbox,
+                PodCreateContext::Restore(RestoreContext::UserRestore {
+                    suspend_restore_storage_uri: Some(recorded_uri),
+                    suspend_restore_source_node: Some("source-node"),
+                    direct_node_name: None,
+                    preferred_node_name: Some("source-node"),
+                    runtime_upgrade: Some(&upgrade),
+                }),
+            ),
+            (
+                "stopped evacuation re-placement carries no vCPU state",
+                &sandbox,
+                PodCreateContext::Restore(RestoreContext::Evacuation {
+                    suspend_restore_storage_uri: Some(recorded_uri),
+                    extra_tolerations: &[],
+                    extra_required_affinity: None,
+                    stopped_materialization: Some(pplx_space_sandbox_pod::StoppedMaterialization {
+                        artifact_id: pplx_space_snapshot_model::LocalArtifactId::new(),
+                        excluded_node_names: &[],
+                    }),
+                }),
+            ),
+        ] {
+            assert_eq!(
+                substrate
+                    .restore_host_cpu_requirement(sb, &ctx, None, None)
+                    .await?,
+                None,
+                "{case}"
+            );
+        }
+        let req_env = pplx_space_sandbox_pod::PodEnvironment {
+            reference: env_ref,
+            required: true,
+        };
+        let shadow_env = pplx_space_sandbox_pod::PodEnvironment {
+            reference: env_ref,
+            required: false,
+        };
+        assert_eq!(
+            substrate
+                .restore_host_cpu_requirement(
+                    &sandbox,
+                    &portable_restore(recorded_uri),
+                    None,
+                    Some(&req_env)
+                )
+                .await?,
+            None,
+            "required environment withholds the CPU term when no compatible host publishes it"
+        );
+        assert_eq!(
+            substrate
+                .restore_host_cpu_requirement(
+                    &sandbox,
+                    &portable_restore(recorded_uri),
+                    None,
+                    Some(&shadow_env)
+                )
+                .await?
+                .as_ref()
+                .map(HostCpu::as_str),
+            Some(CASCADE_LAKE),
+            "shadow environment does not narrow eligible hosts"
+        );
+        Ok(())
+    }
+
+    /// The node-group term and the CPU term are ANDed into the same required
+    /// terms, so a host with the capture CPU outside the sandbox's node group
+    /// can't take the pod. If that's the only such host, the CPU term must be
+    /// withheld rather than leave the restore `Unschedulable`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn restore_requirement_counts_only_hosts_inside_the_node_group() -> Result<(), BoxError> {
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let sandbox_id = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspended").await?;
+        let uri = "s3://space-test/suspend-snapshots/grouped?region=us-east-1";
+        seed_full_snapshot_with_host_cpu(&db.pool, sandbox_id, uri, Some(CASCADE_LAKE)).await?;
+        let mut sandbox = test_sandbox_with_lifecycle("suspended");
+        sandbox.id = sandbox_id;
+        let config = host_cpu_placement_on();
+        let grouped =
+            |name: &str, group: &str, cpu: &str| grouped_cpu_node(name, &config, group, cpu);
+        let template = TemplateCompatSpec {
+            name: TemplateName::parse("seed").expect("valid template name"),
+            org_id: None,
+            visibility: TemplateVisibility::Generic,
+        };
+        let placement = NodeGroupPlacement::for_caller(
+            Some(OrgId::new()),
+            &template,
+            &[NodeGroup {
+                id: NodeGroupId::new(),
+                name: NodeGroupName::parse("workers").expect("valid group name"),
+                policy: NodeGroupPolicy::Generic { is_default: true },
+                template_allowlist: std::collections::BTreeSet::new(),
+            }],
+        )
+        .expect("a generic group admits a generic template");
+        let requirement = |nodes: Vec<Arc<Node>>| {
+            let substrate = substrate_with_store_and_nodes(&db.pool, &nodes, true, config.clone());
+            let sandbox = sandbox.clone();
+            let placement = placement.clone();
+            async move {
+                substrate
+                    .restore_host_cpu_requirement(
+                        &sandbox,
+                        &portable_restore(uri),
+                        Some(&placement),
+                        None,
+                    )
+                    .await
+            }
+        };
+
+        assert_eq!(
+            requirement(vec![
+                grouped("skylake-in-set", "workers", SKYLAKE),
+                grouped("cascade-lake-out-of-set", "org-b-1", CASCADE_LAKE),
+            ])
+            .await?,
+            None,
+            "the only Cascade Lake host is outside the candidate set"
+        );
+        assert_eq!(
+            requirement(vec![
+                grouped("skylake-in-set", "workers", SKYLAKE),
+                grouped("cascade-lake-in-set", "workers", CASCADE_LAKE),
+            ])
+            .await?
+            .as_ref()
+            .map(HostCpu::as_str),
+            Some(CASCADE_LAKE)
+        );
+        Ok(())
+    }
+
+    /// A snapshot taken before the capture CPU was recorded is still kept on
+    /// compatible hosts while the node that captured it is in the cluster to
+    /// say what its CPU is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn restore_requirement_falls_back_to_the_capturing_nodes_label() -> Result<(), BoxError> {
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let sandbox_id = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspended").await?;
+        let capturing_node = seed_k8s_node(&db.pool, "cascade-lake-a").await?;
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_k8s_executions
+                 (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+             VALUES
+                 ($1, 1, $2, 'default', 'cascade-lake-a', 'terminated', false),
+                 ($1, 2, $3, 'default', 'skylake-a', 'terminated', false)"
+        ))
+        .bind(sandbox_id)
+        .bind(format!("sbx-{sandbox_id}-gen1"))
+        .bind(format!("sbx-{sandbox_id}-gen2"))
+        .execute(&db.pool)
+        .await?;
+        let uri = "s3://space-test/suspend-snapshots/legacy-capture?region=us-east-1";
+        seed_full_snapshot(
+            &db.pool,
+            sandbox_id,
+            uri,
+            None,
+            Some(capturing_node),
+            "NOW()",
+        )
+        .await?;
+        let mut sandbox = test_sandbox_with_lifecycle("suspended");
+        sandbox.id = sandbox_id;
+        let config = host_cpu_placement_on();
+        let substrate_with = |nodes: &[Arc<Node>]| {
+            substrate_with_store_and_nodes(&db.pool, nodes, true, config.clone())
+        };
+
+        let with_capturing_node = substrate_with(&[
+            node_with_host_cpu("skylake-a", &config, Some(SKYLAKE), false),
+            node_with_host_cpu("cascade-lake-a", &config, Some(CASCADE_LAKE), false),
+        ])
+        .restore_host_cpu_requirement(&sandbox, &portable_restore(uri), None, None)
+        .await?;
+        assert_eq!(
+            with_capturing_node.as_ref().map(HostCpu::as_str),
+            Some(CASCADE_LAKE)
+        );
+
+        // Once the capturing node has left the cluster nothing says what CPU
+        // the snapshot needs, so it isn't constrained.
+        let capturing_node_gone = substrate_with(&[
+            node_with_host_cpu("skylake-a", &config, Some(SKYLAKE), false),
+            node_with_host_cpu("cascade-lake-b", &config, Some(CASCADE_LAKE), false),
+        ])
+        .restore_host_cpu_requirement(&sandbox, &portable_restore(uri), None, None)
+        .await?;
+        assert_eq!(capturing_node_gone, None);
+
+        // A Node object newer than the snapshot is a replacement machine that
+        // reused the name, so its label says nothing about the capture.
+        let replaced_under_the_same_name = substrate_with(&[
+            node_with_host_cpu("skylake-a", &config, Some(SKYLAKE), false),
+            created_at(
+                node_with_host_cpu("cascade-lake-a", &config, Some(CASCADE_LAKE), false),
+                "2099-01-01T00:00:00Z",
+            ),
+            node_with_host_cpu("cascade-lake-b", &config, Some(CASCADE_LAKE), false),
+        ])
+        .restore_host_cpu_requirement(&sandbox, &portable_restore(uri), None, None)
+        .await?;
+        assert_eq!(replaced_under_the_same_name, None);
+
+        // Non-string JSONB `host_cpu` values (e.g. number or boolean) must not
+        // coerce to a valid label string and suppress the live-node fallback.
+        let non_string_uri = "s3://space-test/suspend-snapshots/non-string-cpu?region=us-east-1";
+        let non_string_snap = SnapshotId::new();
+        sqlx::query(sql!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                 execution_metadata, source_node_id, generation)
+             VALUES ($1, $2, 'full', 'ready', NOW(), '00000000-0000-0000-0000-000000000001',
+                 '{\"host_cpu\": 85}'::jsonb, $3, 1)"
+        ))
+        .bind(non_string_snap)
+        .bind(sandbox_id)
+        .bind(capturing_node)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+             VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+        ))
+        .bind(non_string_snap)
+        .bind(non_string_uri)
+        .execute(&db.pool)
+        .await?;
+        let fleet = [
+            node_with_host_cpu("skylake-a", &config, Some(SKYLAKE), false),
+            node_with_host_cpu("cascade-lake-a", &config, Some(CASCADE_LAKE), false),
+        ];
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(
+                    &sandbox,
+                    &portable_restore(non_string_uri),
+                    None,
+                    None
+                )
+                .await?
+                .as_ref()
+                .map(HostCpu::as_str),
+            Some(CASCADE_LAKE),
+            "numeric host_cpu metadata is ignored and falls back to the capturing node's label"
+        );
+
+        // When node B reuploads an artifact captured on node A without
+        // recording `host_cpu`, prefer recorded CPU evidence from node A's
+        // sibling backup of the same immutable artifact over node B's live label.
+        let reuploader_node = seed_k8s_node(&db.pool, "skylake-a").await?;
+        let shared_artifact = Uuid::now_v7();
+        let orig_snap = SnapshotId::new();
+        let reupload_snap = SnapshotId::new();
+        let orig_uri = "s3://space-test/suspend-snapshots/orig-artifact?region=us-east-1";
+        let reupload_uri = "s3://space-test/suspend-snapshots/reupload-artifact?region=us-east-1";
+        sqlx::query(sql!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                 local_artifact_id, artifact_kind, artifact_origin, execution_metadata, source_node_id)
+             VALUES ($1, $2, 'full', 'ready', NOW() - INTERVAL '10 minutes',
+                 '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend',
+                 jsonb_build_object('host_cpu', $4::text), $5)"
+        ))
+        .bind(orig_snap)
+        .bind(sandbox_id)
+        .bind(shared_artifact)
+        .bind(CASCADE_LAKE)
+        .bind(capturing_node)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+             VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+        ))
+        .bind(orig_snap)
+        .bind(orig_uri)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                 local_artifact_id, artifact_kind, artifact_origin, source_node_id)
+             VALUES ($1, $2, 'full', 'ready', NOW(),
+                 '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend', $4)"
+        ))
+        .bind(reupload_snap)
+        .bind(sandbox_id)
+        .bind(shared_artifact)
+        .bind(reuploader_node)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+             VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+        ))
+        .bind(reupload_snap)
+        .bind(reupload_uri)
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(reupload_uri), None, None)
+                .await?
+                .as_ref()
+                .map(HostCpu::as_str),
+            Some(CASCADE_LAKE),
+            "reupload without recorded host_cpu inherits sibling backup's recorded capture CPU"
+        );
+
+        // If neither backup recorded `host_cpu` and multiple nodes uploaded the
+        // same artifact, the uploader is not unambiguously the capturing host,
+        // so leave capture CPU unknown instead of attributing it to the reuploader.
+        let unrecorded_artifact = Uuid::now_v7();
+        let legacy_a = SnapshotId::new();
+        let legacy_b = SnapshotId::new();
+        let legacy_b_uri = "s3://space-test/suspend-snapshots/legacy-reupload?region=us-east-1";
+        for (snap_id, node_id, uri_str) in [
+            (
+                legacy_a,
+                capturing_node,
+                "s3://space-test/suspend-snapshots/legacy-orig?region=us-east-1",
+            ),
+            (legacy_b, reuploader_node, legacy_b_uri),
+        ] {
+            sqlx::query(sql!(
+                "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                     local_artifact_id, artifact_kind, artifact_origin, source_node_id, generation)
+                 VALUES ($1, $2, 'full', 'ready', NOW(),
+                     '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend', $4, 2)"
+            ))
+            .bind(snap_id)
+            .bind(sandbox_id)
+            .bind(unrecorded_artifact)
+            .bind(node_id)
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(sql!(
+                "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+                 VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+            ))
+            .bind(snap_id)
+            .bind(uri_str)
+            .execute(&db.pool)
+            .await?;
+        }
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(legacy_b_uri), None, None)
+                .await?,
+            None,
+            "multi-uploader artifact without recorded host_cpu withholds live-node fallback"
+        );
+
+        // Even after retention deletes the original uploader's row, the
+        // surviving reupload carries the capturing execution's generation; when
+        // `sandbox_k8s_executions` shows that generation ran on another node,
+        // was pruned, or `generation` is unknown (`NULL`), withhold fallback.
+        let pruned_orig_artifact = Uuid::now_v7();
+        let pruned_reupload_uri =
+            "s3://space-test/suspend-snapshots/pruned-orig-reupload?region=us-east-1";
+        let same_gen_uri = "s3://space-test/suspend-snapshots/same-gen-original?region=us-east-1";
+        let pruned_exec_uri =
+            "s3://space-test/suspend-snapshots/pruned-exec-reupload?region=us-east-1";
+        let null_gen_uri = "s3://space-test/suspend-snapshots/null-gen-reupload?region=us-east-1";
+        for (artifact_id, node_id, generation, uri_str) in [
+            (
+                pruned_orig_artifact,
+                reuploader_node,
+                Some(1i64),
+                pruned_reupload_uri,
+            ),
+            (Uuid::now_v7(), capturing_node, Some(1i64), same_gen_uri),
+            (
+                Uuid::now_v7(),
+                reuploader_node,
+                Some(99i64),
+                pruned_exec_uri,
+            ),
+            (Uuid::now_v7(), reuploader_node, None, null_gen_uri),
+        ] {
+            let snap_id = SnapshotId::new();
+            sqlx::query(sql!(
+                "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                     local_artifact_id, artifact_kind, artifact_origin, source_node_id, generation)
+                 VALUES ($1, $2, 'full', 'ready', NOW(),
+                     '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend', $4, $5)"
+            ))
+            .bind(snap_id)
+            .bind(sandbox_id)
+            .bind(artifact_id)
+            .bind(node_id)
+            .bind(generation)
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(sql!(
+                "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+                 VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+            ))
+            .bind(snap_id)
+            .bind(uri_str)
+            .execute(&db.pool)
+            .await?;
+        }
+        for (uri_str, reason) in [
+            (
+                pruned_reupload_uri,
+                "reupload whose capturing execution ran on another node",
+            ),
+            (
+                pruned_exec_uri,
+                "snapshot whose capturing execution row was pruned",
+            ),
+            (
+                null_gen_uri,
+                "snapshot with unknown (NULL) capture generation",
+            ),
+        ] {
+            assert_eq!(
+                substrate_with(&fleet)
+                    .restore_host_cpu_requirement(&sandbox, &portable_restore(uri_str), None, None)
+                    .await?,
+                None,
+                "{reason} withholds live-node fallback"
+            );
+        }
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(same_gen_uri), None, None)
+                .await?
+                .as_ref()
+                .map(HostCpu::as_str),
+            Some(CASCADE_LAKE),
+            "sole uploader matching its capturing execution node keeps live-node fallback"
+        );
+
+        // Separate sandbox with only a different-generation execution on the
+        // uploader node: deterministically fails if `ske.generation = t.generation`
+        // is dropped from the join.
+        let other_sbx_id = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&db.pool, other_sbx_id, "suspended").await?;
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_k8s_executions
+                 (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+             VALUES ($1, 2, $2, 'default', 'cascade-lake-a', 'terminated', false)"
+        ))
+        .bind(other_sbx_id)
+        .bind(format!("sbx-{other_sbx_id}-gen2"))
+        .execute(&db.pool)
+        .await?;
+        let wrong_gen_uri = "s3://space-test/suspend-snapshots/other-gen-only?region=us-east-1";
+        seed_full_snapshot(
+            &db.pool,
+            other_sbx_id,
+            wrong_gen_uri,
+            None,
+            Some(capturing_node),
+            "NOW()",
+        )
+        .await?;
+        let mut other_sandbox = test_sandbox_with_lifecycle("suspended");
+        other_sandbox.id = other_sbx_id;
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(
+                    &other_sandbox,
+                    &portable_restore(wrong_gen_uri),
+                    None,
+                    None
+                )
+                .await?,
+            None,
+            "different-generation execution on the uploader node must not satisfy capture generation"
+        );
+
+        // A fork backup without recorded `host_cpu` may carry another host's
+        // captured memory bytes, so withhold the live uploader fallback too.
+        let fork_snap = SnapshotId::new();
+        let fork_uri = "s3://space-test/suspend-snapshots/fork-unrecorded?region=us-east-1";
+        sqlx::query(sql!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                 artifact_kind, artifact_origin, source_node_id, generation)
+             VALUES ($1, $2, 'full', 'ready', NOW(),
+                 '00000000-0000-0000-0000-000000000001', 'full', 'fork', $3, 1)"
+        ))
+        .bind(fork_snap)
+        .bind(sandbox_id)
+        .bind(capturing_node)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+             VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+        ))
+        .bind(fork_snap)
+        .bind(fork_uri)
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(fork_uri), None, None)
+                .await?,
+            None,
+            "fork snapshot without recorded host_cpu withholds live-node fallback"
+        );
+
+        // Equal-timestamp rows sharing one storage URI break ties deterministically by id DESC.
+        let tie_uri = "s3://space-test/suspend-snapshots/equal-ts-tie?region=us-east-1";
+        let low_id = Uuid::from_u128(1);
+        let high_id = Uuid::from_u128(2);
+        for (snap_id, cpu) in [(low_id, SKYLAKE), (high_id, CASCADE_LAKE)] {
+            sqlx::query(sql!(
+                "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                     execution_metadata)
+                 VALUES ($1, $2, 'full', 'ready', '2026-01-01T00:00:00Z',
+                     '00000000-0000-0000-0000-000000000001', jsonb_build_object('host_cpu', $3::text))"
+            ))
+            .bind(snap_id)
+            .bind(sandbox_id)
+            .bind(cpu)
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(sql!(
+                "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+                 VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+            ))
+            .bind(snap_id)
+            .bind(tie_uri)
+            .execute(&db.pool)
+            .await?;
+        }
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(tie_uri), None, None)
+                .await?
+                .as_ref()
+                .map(HostCpu::as_str),
+            Some(CASCADE_LAKE),
+            "equal-timestamp duplicate URI rows pick the higher snapshot id deterministically"
+        );
+        Ok(())
+    }
+
+    fn tainted(node: Arc<Node>, key: &str, value: &str, effect: &str) -> Arc<Node> {
+        let mut node = (*node).clone();
+        node.spec
+            .get_or_insert_with(Default::default)
+            .taints
+            .get_or_insert_with(Vec::new)
+            .push(Taint {
+                key: key.to_string(),
+                value: Some(value.to_string()),
+                effect: effect.to_string(),
+                ..Default::default()
+            });
+        Arc::new(node)
+    }
+
+    #[test]
+    fn taint_toleration_matching_follows_kubernetes_rules() {
+        let config = host_cpu_placement_on();
+        let (cohort, dedicated) = ("space.pplx.net/rollout-cohort", "space.pplx.net/dedicated");
+        let node = tainted(
+            node_with_host_cpu("worker-a", &config, Some(SKYLAKE), false),
+            cohort,
+            "target",
+            "NoSchedule",
+        );
+        let tol = |k: Option<&str>, op: &str, v: Option<&str>, eff: Option<&str>| PodToleration {
+            key: k.map(str::to_string),
+            operator: Some(op.to_string()),
+            value: v.map(str::to_string),
+            effect: eff.map(str::to_string),
+            toleration_seconds: None,
+        };
+        let nosched = Some("NoSchedule");
+        let first = tol(Some(cohort), "Equal", Some("target"), nosched);
+        assert!(!node_taints_tolerated(&node, &[]));
+        assert!(node_taints_tolerated(&node, std::slice::from_ref(&first)));
+        assert!(!node_taints_tolerated(
+            &node,
+            &[tol(Some(cohort), "Equal", Some("other"), nosched)]
+        ));
+        assert!(node_taints_tolerated(
+            &node,
+            &[tol(Some(cohort), "Exists", None, nosched)]
+        ));
+        assert!(node_taints_tolerated(
+            &node,
+            &[tol(None, "Exists", None, nosched)]
+        ));
+        // Two NoSchedule taints with distinct keys and the same value require
+        // a matching toleration for each taint.
+        let two_taints = tainted(node.clone(), dedicated, "target", "NoSchedule");
+        let second = tol(Some(dedicated), "Equal", Some("target"), nosched);
+        assert!(!node_taints_tolerated(
+            &two_taints,
+            std::slice::from_ref(&first)
+        ));
+        assert!(node_taints_tolerated(&two_taints, &[first, second]));
+        // Only NoSchedule and NoExecute keep a pod off a node.
+        let unreach = "node.kubernetes.io/unreachable";
+        let no_execute = tainted(
+            node_with_host_cpu("worker-exec", &config, Some(SKYLAKE), false),
+            unreach,
+            "true",
+            "NoExecute",
+        );
+        assert!(!node_taints_tolerated(&no_execute, &[]));
+        assert!(!node_taints_tolerated(
+            &no_execute,
+            &[tol(Some(unreach), "Equal", Some("true"), nosched)]
+        ));
+        assert!(node_taints_tolerated(
+            &no_execute,
+            &[tol(Some(unreach), "Equal", Some("true"), Some("NoExecute"))]
+        ));
+        assert!(node_taints_tolerated(
+            &no_execute,
+            &[tol(Some(unreach), "Exists", None, None)]
+        ));
+        let soft = tainted(
+            node_with_host_cpu("worker-b", &config, Some(SKYLAKE), false),
+            "example.com/soft",
+            "x",
+            "PreferNoSchedule",
+        );
+        assert!(node_taints_tolerated(&soft, &[]));
+    }
+
+    /// A host with the capture CPU that the pod can't tolerate can't take it:
+    /// a user restore doesn't tolerate a rollout cohort's taint, so cohort
+    /// nodes don't count for it, while the evacuation that carries the
+    /// toleration does count them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn restore_requirement_counts_only_hosts_whose_taints_the_pod_tolerates()
+    -> Result<(), BoxError> {
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let sandbox_id = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspended").await?;
+        let uri = "s3://space-test/suspend-snapshots/tainted?region=us-east-1";
+        seed_full_snapshot_with_host_cpu(&db.pool, sandbox_id, uri, Some(CASCADE_LAKE)).await?;
+        let mut sandbox = test_sandbox_with_lifecycle("suspended");
+        sandbox.id = sandbox_id;
+        let config = host_cpu_placement_on();
+        let substrate = substrate_with_store_and_nodes(
+            &db.pool,
+            &[
+                node_with_host_cpu("skylake-a", &config, Some(SKYLAKE), false),
+                tainted(
+                    node_with_host_cpu("cascade-lake-cohort", &config, Some(CASCADE_LAKE), false),
+                    "space.pplx.net/rollout-cohort",
+                    "target",
+                    "NoSchedule",
+                ),
+            ],
+            true,
+            config.clone(),
+        );
+
+        assert_eq!(
+            substrate
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(uri), None, None)
+                .await?,
+            None,
+            "a user restore can't land on the only Cascade Lake host"
+        );
+        let tolerations = [PodToleration::equal_no_schedule(
+            "space.pplx.net/rollout-cohort",
+            "target".to_string(),
+        )];
+        let evacuation = PodCreateContext::Restore(RestoreContext::Evacuation {
+            suspend_restore_storage_uri: Some(uri),
+            extra_tolerations: &tolerations,
+            extra_required_affinity: None,
+            stopped_materialization: None,
+        });
+        assert_eq!(
+            substrate
+                .restore_host_cpu_requirement(&sandbox, &evacuation, None, None)
+                .await?
+                .as_ref()
+                .map(HostCpu::as_str),
+            Some(CASCADE_LAKE),
+            "the evacuation tolerates the cohort taint"
+        );
+        Ok(())
+    }
+
+    /// An evacuation's cohort pin is ANDed with the CPU term, so only hosts in
+    /// the target cohort count: a drain into a cohort without the capture CPU
+    /// must not render a term no cohort node can satisfy.
+    #[tokio::test(flavor = "current_thread")]
+    async fn evacuation_requirement_counts_only_hosts_in_the_target_cohort() -> Result<(), BoxError>
+    {
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let sandbox_id = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspended").await?;
+        let uri = "s3://space-test/suspend-snapshots/evacuating?region=us-east-1";
+        seed_full_snapshot_with_host_cpu(&db.pool, sandbox_id, uri, Some(SKYLAKE)).await?;
+        let mut sandbox = test_sandbox_with_lifecycle("suspended");
+        sandbox.id = sandbox_id;
+        let config = host_cpu_placement_on();
+        let cohort = ("space.pplx.net/rollout-cohort", "target");
+        let in_cohort = |name: &str, cpu: &str| {
+            let node = node_with_host_cpu(name, &config, Some(cpu), false);
+            let mut node = (*node).clone();
+            node.metadata
+                .labels
+                .get_or_insert_with(BTreeMap::new)
+                .insert(cohort.0.to_string(), cohort.1.to_string());
+            Arc::new(node)
+        };
+        let evacuation = PodCreateContext::Restore(RestoreContext::Evacuation {
+            suspend_restore_storage_uri: Some(uri),
+            extra_tolerations: &[],
+            extra_required_affinity: Some(cohort),
+            stopped_materialization: None,
+        });
+        let requirement = |nodes: Vec<Arc<Node>>| {
+            let substrate = substrate_with_store_and_nodes(&db.pool, &nodes, true, config.clone());
+            let sandbox = sandbox.clone();
+            let evacuation = &evacuation;
+            async move {
+                substrate
+                    .restore_host_cpu_requirement(&sandbox, evacuation, None, None)
+                    .await
+            }
+        };
+
+        assert_eq!(
+            requirement(vec![
+                node_with_host_cpu("skylake-outside-cohort", &config, Some(SKYLAKE), false),
+                in_cohort("cascade-lake-in-cohort", CASCADE_LAKE),
+            ])
+            .await?,
+            None,
+            "the only Skylake host is outside the target cohort"
+        );
+        assert_eq!(
+            requirement(vec![
+                in_cohort("skylake-in-cohort", SKYLAKE),
+                in_cohort("cascade-lake-in-cohort", CASCADE_LAKE),
+            ])
+            .await?
+            .as_ref()
+            .map(HostCpu::as_str),
+            Some(SKYLAKE)
+        );
+        Ok(())
     }
 
     fn node_with_group_and_services(
@@ -9907,7 +11310,7 @@ mod kubernetes_tests {
         let substrate = substrate_with_node_cache_and_config(&nodes, true, config);
 
         let shortlist =
-            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, &[]);
 
         assert_eq!(
             shortlist.len(),

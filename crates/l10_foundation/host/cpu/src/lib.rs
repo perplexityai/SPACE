@@ -289,6 +289,17 @@ impl HostCpuCompatibility {
                 .get(capture)
                 .is_some_and(|loaders| loaders.contains(host))
     }
+
+    /// Every CPU identity that can load state captured on `capture`: `capture`
+    /// itself plus any configured loaders, sorted and deduplicated.
+    pub fn compatible_loaders(&self, capture: &HostCpu) -> Vec<HostCpu> {
+        let mut allowed = BTreeSet::new();
+        allowed.insert(capture.clone());
+        if let Some(loaders) = self.loaders.get(capture) {
+            allowed.extend(loaders.iter().cloned());
+        }
+        allowed.into_iter().collect()
+    }
 }
 
 #[cfg(test)]
