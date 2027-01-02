@@ -318,6 +318,45 @@ fn cancellation_service() -> ExecutionService {
     service_with_retention(OutputRetention::default())
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn launcher_refusal_applies_to_clones_and_attached_launches() {
+    struct Refuse;
+    impl crate::MacProcessLauncher for Refuse {
+        fn prepare(&self, _: &StartRequest) -> Result<Command, Status> {
+            Err(Status::permission_denied("test refusal"))
+        }
+    }
+    let service = ExecutionService::with_mac_launcher(
+        CancellationToken::new(),
+        ExecutionServiceConfig::default(),
+        Arc::new(Refuse),
+    )
+    .unwrap();
+    let error = service
+        .clone()
+        .start(Request::new(StartRequest {
+            command: vec!["/bin/true".into()],
+            cwd: Some("/".into()),
+            clean_env: true,
+            ..Default::default()
+        }))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.message(), "test refusal");
+    let error = service
+        .attached_command(
+            service.inner.default_operation_user.clone(),
+            0,
+            crate::AttachedProgram::LoginShell,
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+}
+
 fn service_with_retention(output_retention: OutputRetention) -> ExecutionService {
     let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
         .expect("current user lookup")

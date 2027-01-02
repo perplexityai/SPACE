@@ -64,6 +64,8 @@ mod placement;
 mod process;
 mod worker_executable;
 pub use attached::{AttachedChild, AttachedCommand, AttachedProgram};
+#[cfg(target_os = "macos")]
+pub use execution::MacProcessLauncher;
 pub use execution::{
     CreateExecutionServiceError, ExecutionService, ExecutionServiceConfig, LaunchDefaults,
     OutputRetention,
